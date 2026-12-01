@@ -2508,143 +2508,6 @@ body.sandbox-redesign #image-popup-info .popup-book-classification button.genre-
   text-underline-offset: 0.25em;
 }
 
-/* Search cards retain their front layout while their reverse face turns into view. */
-#result .search-card-turn {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  align-self: stretch;
-  width: 100%;
-  min-width: 0;
-  flex: 1 0 auto;
-}
-#result .search-card-front { flex: 1 0 auto; }
-#result .search-card-flip.has-card-back { perspective: 900px; }
-#result .search-card-flip.has-card-back .search-card-turn { transform-style: preserve-3d; }
-#result .search-card-flip.is-flipped .search-card-turn { transform: rotateY(180deg); }
-#result .search-card-flip.list.is-flipped .search-card-turn { min-height: 14rem; }
-#result .search-series-card.list.is-flipped .search-card-turn { min-height: 17rem; }
-#result .search-card-flip :is(.search-card-front, .search-card-back)[inert] { pointer-events: none; }
-#result .search-card-flip.has-card-back :is(.search-card-front, .search-card-back) {
-  -webkit-backface-visibility: hidden;
-  backface-visibility: hidden;
-}
-#result .search-card-flip .search-card-front.book-open-surface { cursor: pointer; }
-#result .search-series-card.is-flipped { cursor: auto; }
-#result .search-series-open {
-  justify-self: start;
-  max-width: 100%;
-  margin: 0;
-  border: 0;
-  padding: 0;
-  background: transparent;
-  box-shadow: none;
-  font-family: var(--font-display);
-  text-align: start;
-}
-#result .search-card-front-actions,
-#result .search-card-back-nav {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-1, 0.25rem);
-}
-body.sandbox-redesign #result :is(.card-view, .list-view) .search-card-front-actions .book-open-cue {
-  flex: 1 1 0;
-  min-width: min-content;
-  width: auto;
-  margin: 0;
-}
-#result .search-card-back-nav { justify-content: space-between; }
-#result .search-card-action {
-  min-height: 44px;
-  padding: var(--space-1, 0.25rem) var(--space-2, 0.5rem);
-  border: 0;
-  border-radius: var(--radius-control, var(--night-radius-control));
-  background: transparent;
-  color: var(--night-accent-strong);
-  font: inherit;
-  font-size: 0.8125rem;
-  white-space: nowrap;
-  cursor: pointer;
-  touch-action: manipulation;
-}
-#result .search-card-action:hover { background: var(--night-panel-strong); }
-#result .search-card-action[hidden] { display: none; }
-#result .search-card-back {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  gap: var(--space-2, 0.5rem);
-  padding: var(--space-2, 0.5rem);
-  border: 1px solid var(--night-line);
-  border-radius: var(--radius-control, var(--night-radius-control));
-  background: var(--night-bg);
-  color: var(--night-text);
-  transform: rotateY(180deg);
-}
-#result .search-card-back-content {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow: auto;
-  overscroll-behavior: contain;
-  padding: var(--space-1, 0.25rem);
-  border-top: 1px solid var(--night-line);
-  overflow-wrap: anywhere;
-}
-#result .search-card-back-content:focus-visible { outline-offset: -2px; }
-#result .search-card-back-identity { overflow-wrap: anywhere; }
-#result .search-card-back-title {
-  display: -webkit-box;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  font-family: var(--font-display, "Yu Mincho", "Hiragino Mincho ProN", serif);
-  font-weight: 700;
-  line-height: 1.45;
-}
-#result .search-card-back-author,
-#result .search-card-back-shelf {
-  margin-top: var(--space-1, 0.25rem);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-#result .search-card-back-author,
-#result .search-card-back-shelf,
-#result .search-card-back-volume {
-  color: var(--night-muted);
-  font-size: 0.8125rem;
-}
-#result :is(.search-card-back-author, .search-card-back-shelf, .search-card-back-volume):empty { display: none; }
-#result .search-card-back-volume label { display: block; }
-#result .search-card-back-volume select {
-  display: block;
-  width: 100%;
-  min-height: 44px;
-  margin-top: var(--space-1, 0.25rem);
-  padding-inline: var(--space-1, 0.25rem);
-  border: 1px solid var(--night-line-strong);
-  border-radius: var(--radius-control, var(--night-radius-control));
-  color: var(--night-text);
-  background: var(--night-bg);
-  font: inherit;
-  text-overflow: ellipsis;
-}
-#result .search-card-back-summary {
-  font-size: 0.875rem;
-  line-height: 1.65;
-  white-space: pre-wrap;
-}
-#result .search-card-retry { display: block; }
-@media (prefers-reduced-motion: no-preference) {
-  body:not(.pwa-quiet-motion) #result .search-card-turn {
-    transition: transform var(--duration-calm, 260ms) var(--ease-standard, ease);
-  }
-}
-
 @media (max-width: 600px) {
   body.sandbox-redesign #searchContainer.centered .button-group {
     grid-template-columns: minmax(0, 1fr) auto auto;
@@ -2701,4 +2564,107 @@ body.sandbox-redesign #result :is(.card-view, .list-view) .search-card-front-act
     overflow: hidden;
     clip-path: inset(50%);
   }
+}
+/* Only the open book detail turns. Its existing cover and information share the front. */
+#image-popup-content.popup-card-enabled { perspective: 1200px; }
+.popup-card-turn,
+.popup-card-front {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: inherit;
+  gap: inherit;
+  min-width: 0;
+  align-items: stretch;
+}
+.popup-card-turn { position: relative; transform-style: preserve-3d; }
+.popup-card-turn.is-back { transform: rotateY(180deg); }
+.popup-card-front,
+.popup-card-back { -webkit-backface-visibility: hidden; backface-visibility: hidden; }
+.popup-card-front[inert],
+.popup-card-back[inert] { pointer-events: none; }
+.popup-card-back {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-sizing: border-box;
+  height: var(--popup-card-height, 100%);
+  min-width: 0;
+  padding: 8px 8px 64px;
+  background: var(--night-bg-raised);
+  color: var(--night-text);
+  transform: rotateY(180deg);
+}
+.popup-card-back-nav { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding-right: 40px; }
+body.sandbox-redesign .popup-card-action {
+  flex: 0 0 auto;
+  min-height: 44px;
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--night-line-strong);
+  border-radius: var(--night-radius-control);
+  background: var(--night-panel);
+  color: var(--night-accent-strong);
+  box-shadow: none;
+  font: inherit;
+  font-size: 14px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+body.sandbox-redesign .popup-card-action[hidden] { display: none; }
+.popup-card-back-title {
+  grid-column: 1 / -1;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-family: var(--font-display);
+  font-size: clamp(18px, 2vw, 26px);
+  font-weight: 700;
+  line-height: 1.5;
+}
+.popup-card-back-identity {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 12px;
+}
+.popup-card-back-author,
+.popup-card-back-location { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--night-muted); font-size: 14px; }
+body.sandbox-redesign .popup-card-summary {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0;
+  padding: 12px 0;
+  border-top: 1px solid var(--night-line);
+  border-radius: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: transparent;
+  color: var(--night-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-align: start;
+  font-size: 15px;
+  line-height: 1.8;
+}
+#image-popup-content.popup-card-is-back { overflow-y: hidden !important; }
+#image-popup-content.popup-card-enabled > .popup-arrow { z-index: 3; }
+body.sandbox-redesign #image-popup-content.popup-card-is-back #popup-prev,
+body.sandbox-redesign #image-popup-content.popup-card-is-back #popup-next {
+  top: auto;
+  bottom: 8px;
+  transform: none !important;
+}
+body.sandbox-redesign #image-popup-content.popup-card-is-back #popup-prev { left: 16px; right: auto; }
+body.sandbox-redesign #image-popup-content.popup-card-is-back #popup-next { right: 16px; left: auto; }
+@media (prefers-reduced-motion: no-preference) {
+  body:not(.pwa-quiet-motion) .popup-card-turn { transition: transform 320ms ease-in-out; }
+}
+@media (max-height: 480px) {
+  .popup-card-back { gap: 6px; padding-top: 0; padding-bottom: 56px; }
+  .popup-card-back-title { -webkit-line-clamp: 2; font-size: 18px; line-height: 1.4; }
+  .popup-card-back-author, .popup-card-back-location { font-size: 12px; }
 }

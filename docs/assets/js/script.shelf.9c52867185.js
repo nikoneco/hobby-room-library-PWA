@@ -1441,11 +1441,16 @@ function createSearchResultSeriesCard_(group, viewMode, displayIndex) {
   const genreMeta = Array.isArray(group && group.genreMeta)
     ? group.genreMeta
     : getSearchResultSeriesGenreMeta_(group);
-  const card = document.createElement('div');
+  const card = document.createElement('button');
+  card.type = 'button';
   card.className = viewMode === 'list'
     ? 'book-card list search-series-card'
     : 'book-card search-series-card';
+  card.setAttribute('aria-label', `${title}。シリーズの所蔵${group.ownedCount || matchCount}冊を見る。検索一致${matchCount}冊`);
   setBookRevealIndex_(card, displayIndex);
+  card.onclick = function() {
+    showSearchResultSeriesPanel_(group);
+  };
 
   const img = document.createElement('img');
   img.className = viewMode === 'list' ? 'list-thumb search-series-cover' : 'book-cover search-series-cover';
@@ -1461,8 +1466,7 @@ function createSearchResultSeriesCard_(group, viewMode, displayIndex) {
   content.className = viewMode === 'list' ? 'search-series-list-content' : 'card-info search-series-info';
   content.innerHTML = `
     <div class="search-series-kicker">${uiIcon_('collection', 'ui-icon-inline')}<span>シリーズ</span></div>
-    <button type="button" class="book-title search-series-open book-open-keyboard-surface" aria-label="${escapeHtml(`${title}。シリーズの所蔵${group.ownedCount || matchCount}冊を見る。検索一致${matchCount}冊`)}">${escapeHtml(title)}</button>
-    ${buildBookAuthorLineHtml_(representativeBook)}
+    <div class="book-title">${escapeHtml(title)}</div>
     <div class="genre-chip-wrap search-series-genres">${buildGenreChips({ genreMeta }, { limit: 3, interactive: false })}</div>
     <div class="search-series-match-count">所蔵 ${group.ownedCount || matchCount}冊・検索一致 ${matchCount}冊</div>
     <div class="book-open-cue${viewMode === 'list' ? ' list-open-cue' : ''}" aria-hidden="true"><span>シリーズ全体を見る</span>${uiIcon_('chevronDown', 'book-open-cue-icon')}</div>
@@ -1479,12 +1483,6 @@ function createSearchResultSeriesCard_(group, viewMode, displayIndex) {
     card.appendChild(content);
   }
 
-  const front = enableSearchResultCardBack_(card, representativeBook, { series: group });
-  card.onclick = function() {
-    if (card.classList.contains('is-flipped')) return;
-    front.querySelector('.search-series-open').focus({ preventScroll: true });
-    showSearchResultSeriesPanel_(group);
-  };
   return card;
 }
 
@@ -1589,6 +1587,7 @@ function showResult(data, searchPerf, restoration) {
       const card = document.createElement('div');
       card.className = 'book-card';
       setBookRevealIndex_(card, idx);
+      setupBookOpenSurface_(card, book, originalIndex, data);
 
       const img = document.createElement('img');
       img.className = 'book-cover';
@@ -1623,10 +1622,6 @@ function showResult(data, searchPerf, restoration) {
       setupBookKeyboardOpenSurface_(info.querySelector('.book-title'), book, originalIndex, data);
 
       card.appendChild(info);
-      const openSurface = presentation
-        ? enableSearchResultCardBack_(card, book, { index: originalIndex, books: data })
-        : card;
-      setupBookOpenSurface_(openSurface, book, originalIndex, data);
       fragment.appendChild(card);
       }
       container.appendChild(fragment);
@@ -1730,7 +1725,6 @@ function showResult(data, searchPerf, restoration) {
         details.style.display = expanded ? 'block' : 'none';
       };
 
-      if (presentation) enableSearchResultCardBack_(card, book, { index: originalIndex, books: data });
       fragment.appendChild(card);
       }
       container.appendChild(fragment);

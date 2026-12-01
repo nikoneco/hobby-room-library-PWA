@@ -169,7 +169,7 @@ const seriesList = element();
 Object.assign(client, { currentDatasetRevision: 'render-revision', popupSeriesRequestGeneration_: 0, popupReturnScrollY: 0,
   document: { body: element(), getElementById: id => { if (!nodes.has(id)) nodes.set(id, element()); return nodes.get(id); },
     createElement: element, createDocumentFragment: () => ({ fragment: true, children: [], appendChild(child) { this.children.push(child); } }) },
-  window: { scrollY: 0 }, setPopupModalOpen_() {},
+  window: { scrollY: 0 }, setPopupModalOpen_() {}, resetPopupCardFlip_() {},
   prioritizeBookDetailPrefetch_(books, options) { prefetchCalls.push({ books, options }); }, clearPopupTouchHandlers_() {},
   escapeHtml: text => String(text), setupBookImageElement_(image, book, options) { imageCalls.push({ image, book, options }); },
   buildExternalLinksHtml: () => '', isCurrentSeriesBook_: () => false, uiIcon_: () => '' });
