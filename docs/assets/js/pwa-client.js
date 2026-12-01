@@ -76,6 +76,8 @@
   let activeRegistration = null;
   let lastUpdateCheckAt = 0;
   let installHintTimer = 0;
+  let shellNeedsRecovery = false;
+  let shellAssetFailed = false;
   let perfHudEnabled = false;
   let perfHudElement = null;
   let perfLog = null;
@@ -90,6 +92,28 @@
       window.matchMedia &&
       window.matchMedia('(display-mode: standalone)').matches
     ) || window.navigator.standalone === true;
+  }
+
+  function isShellHealthy_() {
+    if (shellAssetFailed || !document.body || !window.getComputedStyle(document.body).getPropertyValue('--night-max').trim() ||
+      typeof window.google?.script?.run?.withSuccessHandler !== 'function' ||
+      typeof window.showRandomBooks !== 'function' || typeof window.toggleAdvancedSearch !== 'function') return false;
+    return Array.from(document.querySelectorAll('link[rel="stylesheet"]')).filter(link => new URL(link.href).origin === window.location.origin).every(link => {
+      try { return Boolean(link.sheet && link.sheet.cssRules.length); } catch (error) { return false; }
+    });
+  }
+
+  function notifyShellReady_() {
+    const revision = document.querySelector('meta[name="pwa-shell-revision"]')?.content;
+    const controller = navigator.serviceWorker?.controller;
+    if (!controller) return;
+    if (revision && isShellHealthy_()) {
+      try {
+        if (sessionStorage.getItem('shumiLibrary.shellRecovery.v1') === revision) sessionStorage.removeItem('shumiLibrary.shellRecovery.v1');
+      } catch (error) { /* Storage access must not block a healthy-view notification. */ }
+      controller.postMessage({ type: 'SHELL_READY', revision });
+    }
+    else if (shellNeedsRecovery) controller.postMessage({ type: 'SHELL_STATUS' });
   }
 
   function isIosLike_() {
@@ -273,6 +297,10 @@
 
   function showUpdateBanner_(worker) {
     if (!worker) return;
+    if (shellNeedsRecovery) {
+      applyServiceWorkerUpdate_(worker);
+      return;
+    }
     clearInstallHintTimer_();
     updateWaitingWorker = worker;
 
@@ -304,9 +332,15 @@
   }
 
   function applyServiceWorkerUpdate_(worker) {
-    if (!worker || reloadForUpdate) return;
+    const waiting = activeRegistration?.waiting || worker;
+    if (reloadForUpdate) return;
+    if (!waiting || waiting.state === 'redundant') {
+      requestServiceWorkerUpdate_(true);
+      return;
+    }
     reloadForUpdate = true;
-    worker.postMessage({ type: 'SKIP_WAITING' });
+    if (waiting.state === 'activated') window.location.reload();
+    else waiting.postMessage({ type: 'SKIP_WAITING' });
   }
 
   function syncOnlineState_() {
@@ -1311,6 +1345,10 @@
   };
 
   window.addEventListener('online', syncOnlineState_);
+  window.addEventListener('error', function(event) {
+    const script = event.target;
+    if (script?.tagName === 'SCRIPT' && script.src && new URL(script.src).origin === window.location.origin) shellAssetFailed = true;
+  }, true);
   window.addEventListener('pagehide', function() { cancelSearchPerf_('pagehide'); });
   document.addEventListener('visibilitychange', function() {
     if (document.visibilityState === 'hidden') cancelSearchPerf_('hidden');
@@ -1323,10 +1361,12 @@
   });
   window.addEventListener('appinstalled', dismissInstallPrompt_);
   window.addEventListener('focus', function() {
+    notifyShellReady_();
     requestServiceWorkerUpdate_(false);
   });
   document.addEventListener('visibilitychange', function() {
     if (document.visibilityState === 'visible') {
+      notifyShellReady_();
       requestServiceWorkerUpdate_(false);
     }
   });
@@ -1337,15 +1377,35 @@
     }
   }
   if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', function(event) {
+      if (event.data?.type !== 'CHECK_SHELL') return;
+      if (shellNeedsRecovery && event.data.revision) {
+        if (!reloadForUpdate) {
+          try {
+            const key = 'shumiLibrary.shellRecovery.v1';
+            if (sessionStorage.getItem(key) === event.data.revision) return;
+            sessionStorage.setItem(key, event.data.revision);
+          } catch (error) { return; }
+          reloadForUpdate = true;
+          window.location.reload();
+        }
+      } else {
+        notifyShellReady_();
+      }
+    });
     navigator.serviceWorker.addEventListener('controllerchange', function() {
       if (reloadForUpdate) {
         window.location.reload();
+      } else {
+        notifyShellReady_();
       }
     });
   }
 
   window.addEventListener('DOMContentLoaded', function() {
     syncBodyState_();
+    shellNeedsRecovery = !isShellHealthy_();
+    notifyShellReady_();
     bindSettingsPanel_();
     syncOnlineState_();
     window.setTimeout(showIosInstallHint_, 3500);

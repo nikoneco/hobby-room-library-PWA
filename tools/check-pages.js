@@ -83,8 +83,11 @@ assert(index.includes('id="pwaNetworkBanner"'), 'static index includes offline/n
 assert(gasRunShimAssetMatch, 'static index loads a fingerprinted GAS JSONP shim');
 assert(fs.existsSync(path.join(docs, 'assets', 'js', gasRunShimAssetMatch[1])), 'fingerprinted GAS JSONP shim exists');
 assert(sw.includes(`./assets/js/${gasRunShimAssetMatch[1]}`), 'service worker precaches the fingerprinted GAS JSONP shim');
-assert(index.includes('./assets/js/pwa-client.js'), 'static index loads PWA client');
-assert(index.includes('./assets/css/pwa.css'), 'static index loads PWA CSS');
+assert(/\.\/assets\/js\/pwa-client\.[0-9a-f]{10}\.js/.test(index), 'static index versions the PWA client with its shell');
+assert(/\.\/assets\/css\/pwa\.[0-9a-f]{10}\.css/.test(index), 'static index versions PWA CSS with its shell');
+assert(/\.\/assets\/css\/tokens\.[0-9a-f]{10}\.css/.test(index), 'static index versions its color tokens');
+assert(index.includes('name="pwa-shell-revision"'), 'static index identifies the release snapshot');
+assert(index.includes('width="33" height="33" fill="none" stroke="currentColor"'), 'door icon stays bounded while CSS is unavailable');
 assert(!index.includes('assets/logo.png'), 'hidden legacy logo is not loaded on startup');
 assert(index.includes('id="pwaSettingsButton"'), 'static index includes PWA settings button');
 assert(index.includes('id="pwaSettingsPanel"'), 'static index includes PWA settings panel');
@@ -153,7 +156,7 @@ assert(pagesWorkflow.includes('actions/deploy-pages@v5'), 'Pages workflow deploy
   'style.night-library.css'
 ].forEach(fileName => {
   const source = read(path.join(docs, 'assets', 'css', fileName));
-  const versioned = fileName === 'style.shelf.css' || fileName === 'style.night-library.css';
+  const versioned = true;
   const digest = crypto.createHash('sha256').update(source.replace(/\r\n/g, '\n')).digest('hex').slice(0, 10);
   const linked = versioned ? fileName.replace(/\.css$/, `.${digest}.css`) : fileName;
   assert(index.includes(`href="./assets/css/${linked}"`), `static index references ${linked}`);
@@ -221,7 +224,7 @@ assert(!sw.includes('./assets/logo.png'), 'hidden legacy logo is excluded from p
 assert(sw.includes('./assets/librarian-presence.jpg'), 'service worker caches librarian presence logo');
 assert(!sw.includes('splash-lantern.'), 'hidden splash images are excluded from precache');
 assert(/\.\/assets\/js\/script\.state\.[a-f0-9]{10}\.js/.test(sw), 'service worker caches hashed state script');
-assert(sw.includes('./assets/css/style.responsive.css'), 'service worker caches responsive CSS');
+assert(/\.\/assets\/css\/style\.responsive\.[0-9a-f]{10}\.css/.test(sw), 'service worker caches versioned responsive CSS');
 assert(sw.includes('./assets/icons/icon-lantern-192.png'), 'service worker caches renamed 192px lantern icon');
 assert(sw.includes('./assets/icons/icon-lantern-512.png'), 'service worker caches renamed 512px lantern icon');
 assert(sw.includes('./assets/icons/apple-touch-icon-lantern-180.png'), 'service worker caches renamed apple touch lantern icon');
@@ -229,85 +232,42 @@ assert(sw.includes('SKIP_WAITING'), 'service worker supports update activation')
 assert(sw.includes("const NAVIGATION_FALLBACK = './index.html'"), 'service worker uses cached app shell for offline navigation');
 assert(sw.includes('isAppShellUrl_'), 'service worker recognizes app shell assets');
 assert(sw.includes("if (request.mode === 'navigate')"), 'service worker handles app navigation requests');
-assert(sw.includes('caches.match(cacheKey).then(cached => {'), 'service worker serves cached app shell for navigation');
-assert(sw.includes('return cached || refresh.then'), 'service worker serves app shell cache before network refresh');
+assert(sw.includes('event.respondWith(loadNavigation_(request))'), 'navigation reads its own release snapshot and can recover evicted HTML');
+assert(!sw.includes('caches.match('), 'shell and runtime lookups never search unrelated release caches');
 assert(sw.includes("const CACHE_PREFIX = 'shumi-library-pwa-'"), 'service worker scopes cache cleanup to this app prefix');
-assert(sw.includes('key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME'), 'service worker preserves foreign origin caches');
-assert(sw.includes('function fetchAndRefreshCache_'), 'service worker centralizes stale-while-revalidate updates');
+assert(sw.includes('key.startsWith(CACHE_PREFIX)'), 'service worker preserves foreign origin caches');
+assert(sw.includes('async function validateShell_'), 'worker validates a complete matching shell before installation succeeds');
 assert(sw.includes('event.waitUntil('), 'service worker keeps cache writes alive through waitUntil');
-assert(sw.includes('response || Response.error()'), 'service worker never returns offline HTML for failed asset requests');
+assert(sw.includes('return cached || Response.error()'), 'failed assets never receive an offline HTML response');
 
-{
-  const handlers = {};
-  const deletedCaches = [];
-  const installedRequests = [];
-  const immediate = value => ({
-    then(callback) {
-      return immediate(callback(value));
-    },
-    catch() {
-      return this;
-    }
-  });
-  const serviceWorkerSandbox = {
-    URL,
-    Request,
-    console,
-    Promise: {
-      all(values) {
-        return immediate(values);
-      }
-    },
-    self: {
-      location: { href: 'https://nikoneco.github.io/hobby-room-library-PWA/sw.js' },
-      addEventListener(name, handler) {
-        handlers[name] = handler;
-      },
-      skipWaiting() {},
-      clients: {
-        claim() {
-          return immediate(true);
-        }
-      }
-    },
-    caches: {
-      open() {
-        return immediate({ addAll(requests) { installedRequests.push(...requests); return immediate(true); } });
-      },
-      keys() {
-        return immediate(['shumi-library-pwa-old', 'other-pwa-v1', 'shared-cache']);
-      },
-      delete(key) {
-        deletedCaches.push(key);
-        return immediate(true);
-      }
-    }
-  };
-  vm.createContext(serviceWorkerSandbox);
-  vm.runInContext(sw, serviceWorkerSandbox, { filename: 'sw.js' });
-  const installWaits = [];
-  handlers.install({ waitUntil(work) { installWaits.push(work); } });
-  assert(installWaits.length === 1 && installedRequests.length > 20, 'installation waits for the complete app shell');
-  assert(installedRequests.every(request => request.cache === 'reload'), 'installation bypasses stale HTTP-cached releases for stable shell URLs');
-  assert(installedRequests.some(request => request.url.endsWith('/assets/js/pwa-client.js')), 'installation refreshes the unversioned PWA client');
-  const activateWaits = [];
-  handlers.activate({
-    waitUntil(work) {
-      activateWaits.push(work);
-    }
-  });
-  assert(activateWaits.length === 1, 'service worker activation keeps cleanup work alive');
-  assert(deletedCaches.join(',') === 'shumi-library-pwa-old', 'service worker deletes only its own old cache');
-}
 const buildScript = read(path.join(root, 'tools', 'build-pages.js'));
 assert(buildScript.includes("crypto.createHash('sha256')"), 'build script hashes app shell for service worker cache');
 assert(buildScript.includes('buildAppShellCacheName_'), 'build script derives service worker cache name from app shell');
 assert(buildScript.includes("const CACHE_PREFIX = 'shumi-library-pwa-'"), 'build script emits app-scoped cache cleanup');
-assert(buildScript.includes('fetchAndRefreshCache_'), 'build script emits waitUntil-backed cache refreshes');
+assert(buildScript.includes('validateShell_'), 'build script emits snapshot validation');
 
 const pwaCss = read(path.join(docs, 'assets', 'css', 'pwa.css'));
 const nightCss = read(path.join(docs, 'assets', 'css', 'style.night-library.css'));
 const pwaClient = read(path.join(docs, 'assets', 'js', 'pwa-client.js'));
+{
+  const applyUpdate = pwaClient.match(/  function applyServiceWorkerUpdate_\(worker\) \{[\s\S]*?\n  \}/)[0];
+  const messages = [];
+  const old = { state: 'redundant', postMessage() { throw new Error('obsolete worker must not receive update'); } };
+  const current = { state: 'installed', postMessage(message) { messages.push(message.type); } };
+  const update = { activeRegistration: { waiting: current }, reloadForUpdate: false, requested: 0, reloaded: 0 };
+  update.requestServiceWorkerUpdate_ = () => { update.requested += 1; };
+  update.window = { location: { reload() { update.reloaded += 1; } } };
+  vm.createContext(update);
+  vm.runInContext(applyUpdate, update);
+  update.applyServiceWorkerUpdate_(old);
+  assert(messages.join(',') === 'SKIP_WAITING', 'update uses the latest waiting worker when an older button target was replaced');
+  update.activeRegistration.waiting = null;
+  update.reloadForUpdate = false;
+  update.applyServiceWorkerUpdate_(old);
+  assert(!update.reloadForUpdate && update.requested === 1, 'replaced worker cannot leave the update action permanently locked');
+  update.applyServiceWorkerUpdate_({ state: 'activated' });
+  assert(update.reloaded === 1, 'a worker that activated before the tap reloads directly');
+}
 const gasRunShim = read(path.join(docs, 'assets', 'js', 'gas-run-shim.js'));
 const bootClient = read(path.join(docs, 'assets', 'js', 'script.boot.js'));
 const searchClient = read(path.join(docs, 'assets', 'js', 'script.search.js'));
@@ -665,4 +625,4 @@ sandboxWindow.google.script.run
 assert(failureCode === 'OFFLINE', 'JSONP shim reports offline before script injection');
 assert(sandboxWindow.ShumiLibraryPwa.failures.includes('OFFLINE'), 'JSONP shim notifies PWA offline handler');
 
-console.log('pages checks ok');
+require('./check-pwa-shell-cache')().then(() => console.log('pages checks ok')).catch(error => { console.error(error); process.exitCode = 1; });

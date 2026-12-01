@@ -34,9 +34,12 @@ const jsFiles = [
 
 const jsAssetNames = new Map();
 // These layouts must match the shelf renderer even while an older worker controls the page.
-const versionedStyles = new Set(['style.shelf.css.html', 'style.night-library.css.html']);
+const versionedStyles = new Set(cssFiles);
 const cssAssetNames = new Map();
 let gasRunShimAssetName = 'gas-run-shim.js';
+let pwaClientAssetName = 'pwa-client.js';
+let pwaCssAssetName = 'pwa.css';
+let tokensAssetName = 'tokens.css';
 
 function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
@@ -147,7 +150,7 @@ function buildStaticIndex() {
 
   source = source.replace(
     '</head>',
-    '  <link rel="stylesheet" href="./assets/css/tokens.css">\n  <link rel="stylesheet" href="./assets/css/pwa.css">\n</head>'
+    `  <link rel="stylesheet" href="./assets/css/${tokensAssetName}">\n  <link rel="stylesheet" href="./assets/css/${pwaCssAssetName}">\n</head>`
   );
 
   source = source.replace(/\s*<\?!= getLibrarySearchMatcherScript_\(\); \?>/, '');
@@ -156,7 +159,7 @@ function buildStaticIndex() {
     /\s*<\?!= HtmlService\.createHtmlOutputFromFile\('script\.state\.js\.html'\)\.getContent\(\); \?>/,
     [
       `\n  <script src="./assets/js/${gasRunShimAssetName}"></script>`,
-      '  <script src="./assets/js/pwa-client.js"></script>',
+      `  <script src="./assets/js/${pwaClientAssetName}"></script>`,
       `  <script src="./assets/js/${jsOutName('script.state.js.html')}"></script>`
     ].join('\n')
   );
@@ -264,7 +267,12 @@ function buildStaticIndex() {
   </section>`
   );
 
-  return source;
+  source = source.replace(
+    /(<span class="app-brand-default-mark">\s*)<svg /,
+    '$1<svg width="33" height="33" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" '
+  );
+  const revision = shortHash(source);
+  return source.replace('</head>', `  <meta name="pwa-shell-revision" content="${revision}">\n</head>`);
 }
 
 function cleanupGeneratedJsAssets() {
@@ -280,7 +288,7 @@ function cleanupGeneratedJsAssets() {
 function writeStaticAssets() {
   cleanupGeneratedJsAssets();
 
-  fs.copyFileSync(path.join(root, 'tokens.css'), path.join(cssDir, 'tokens.css'));
+  fs.writeFileSync(path.join(cssDir, 'tokens.css'), readUtf8('tokens.css'), 'utf8');
 
   cssFiles.forEach(fileName => {
     const source = stripWrapper(readUtf8(fileName), 'style');
@@ -4059,6 +4067,8 @@ function writePwaClient() {
   let activeRegistration = null;
   let lastUpdateCheckAt = 0;
   let installHintTimer = 0;
+  let shellNeedsRecovery = false;
+  let shellAssetFailed = false;
   let perfHudEnabled = false;
   let perfHudElement = null;
   let perfLog = null;
@@ -4073,6 +4083,28 @@ function writePwaClient() {
       window.matchMedia &&
       window.matchMedia('(display-mode: standalone)').matches
     ) || window.navigator.standalone === true;
+  }
+
+  function isShellHealthy_() {
+    if (shellAssetFailed || !document.body || !window.getComputedStyle(document.body).getPropertyValue('--night-max').trim() ||
+      typeof window.google?.script?.run?.withSuccessHandler !== 'function' ||
+      typeof window.showRandomBooks !== 'function' || typeof window.toggleAdvancedSearch !== 'function') return false;
+    return Array.from(document.querySelectorAll('link[rel="stylesheet"]')).filter(link => new URL(link.href).origin === window.location.origin).every(link => {
+      try { return Boolean(link.sheet && link.sheet.cssRules.length); } catch (error) { return false; }
+    });
+  }
+
+  function notifyShellReady_() {
+    const revision = document.querySelector('meta[name="pwa-shell-revision"]')?.content;
+    const controller = navigator.serviceWorker?.controller;
+    if (!controller) return;
+    if (revision && isShellHealthy_()) {
+      try {
+        if (sessionStorage.getItem('shumiLibrary.shellRecovery.v1') === revision) sessionStorage.removeItem('shumiLibrary.shellRecovery.v1');
+      } catch (error) { /* Storage access must not block a healthy-view notification. */ }
+      controller.postMessage({ type: 'SHELL_READY', revision });
+    }
+    else if (shellNeedsRecovery) controller.postMessage({ type: 'SHELL_STATUS' });
   }
 
   function isIosLike_() {
@@ -4256,6 +4288,10 @@ function writePwaClient() {
 
   function showUpdateBanner_(worker) {
     if (!worker) return;
+    if (shellNeedsRecovery) {
+      applyServiceWorkerUpdate_(worker);
+      return;
+    }
     clearInstallHintTimer_();
     updateWaitingWorker = worker;
 
@@ -4287,9 +4323,15 @@ function writePwaClient() {
   }
 
   function applyServiceWorkerUpdate_(worker) {
-    if (!worker || reloadForUpdate) return;
+    const waiting = activeRegistration?.waiting || worker;
+    if (reloadForUpdate) return;
+    if (!waiting || waiting.state === 'redundant') {
+      requestServiceWorkerUpdate_(true);
+      return;
+    }
     reloadForUpdate = true;
-    worker.postMessage({ type: 'SKIP_WAITING' });
+    if (waiting.state === 'activated') window.location.reload();
+    else waiting.postMessage({ type: 'SKIP_WAITING' });
   }
 
   function syncOnlineState_() {
@@ -5294,6 +5336,10 @@ function writePwaClient() {
   };
 
   window.addEventListener('online', syncOnlineState_);
+  window.addEventListener('error', function(event) {
+    const script = event.target;
+    if (script?.tagName === 'SCRIPT' && script.src && new URL(script.src).origin === window.location.origin) shellAssetFailed = true;
+  }, true);
   window.addEventListener('pagehide', function() { cancelSearchPerf_('pagehide'); });
   document.addEventListener('visibilitychange', function() {
     if (document.visibilityState === 'hidden') cancelSearchPerf_('hidden');
@@ -5306,10 +5352,12 @@ function writePwaClient() {
   });
   window.addEventListener('appinstalled', dismissInstallPrompt_);
   window.addEventListener('focus', function() {
+    notifyShellReady_();
     requestServiceWorkerUpdate_(false);
   });
   document.addEventListener('visibilitychange', function() {
     if (document.visibilityState === 'visible') {
+      notifyShellReady_();
       requestServiceWorkerUpdate_(false);
     }
   });
@@ -5320,15 +5368,35 @@ function writePwaClient() {
     }
   }
   if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', function(event) {
+      if (event.data?.type !== 'CHECK_SHELL') return;
+      if (shellNeedsRecovery && event.data.revision) {
+        if (!reloadForUpdate) {
+          try {
+            const key = 'shumiLibrary.shellRecovery.v1';
+            if (sessionStorage.getItem(key) === event.data.revision) return;
+            sessionStorage.setItem(key, event.data.revision);
+          } catch (error) { return; }
+          reloadForUpdate = true;
+          window.location.reload();
+        }
+      } else {
+        notifyShellReady_();
+      }
+    });
     navigator.serviceWorker.addEventListener('controllerchange', function() {
       if (reloadForUpdate) {
         window.location.reload();
+      } else {
+        notifyShellReady_();
       }
     });
   }
 
   window.addEventListener('DOMContentLoaded', function() {
     syncBodyState_();
+    shellNeedsRecovery = !isShellHealthy_();
+    notifyShellReady_();
     bindSettingsPanel_();
     syncOnlineState_();
     window.setTimeout(showIosInstallHint_, 3500);
@@ -5439,7 +5507,7 @@ function writePwaFiles() {
   <meta name="theme-color" content="#0a1217">
   <meta name="color-scheme" content="dark light">
   <title>オフライン | 趣味部屋図書館</title>
-  <link rel="stylesheet" href="./assets/css/pwa.css">
+  <link rel="stylesheet" href="./assets/css/${pwaCssAssetName}">
   <style>
     :root {
       --offline-bg: #0a1217;
@@ -5659,30 +5727,35 @@ function writePwaFiles() {
   './offline.html',
   './manifest.webmanifest',
   ...cssFiles.map(fileName => './assets/css/' + cssOutName(fileName)),
-  './assets/css/tokens.css',
-  './assets/css/pwa.css',
+  './assets/css/' + tokensAssetName,
+  './assets/css/' + pwaCssAssetName,
   './assets/librarian-presence.jpg',
   './assets/room-map.webp',
   './assets/room-map-librarian.webp',
   './assets/js/' + gasRunShimAssetName,
   './assets/js/pwa-client.js',
+  './assets/js/' + pwaClientAssetName,
   ...jsFiles.map(fileName => './assets/js/' + jsOutName(fileName)),
   './assets/icons/icon-lantern-192.png',
   './assets/icons/icon-lantern-512.png',
   './assets/icons/apple-touch-icon-lantern-180.png'
   ];
   const cacheName = buildAppShellCacheName_(appShell);
+  const shellRevision = fs.readFileSync(path.join(docsDir, 'index.html'), 'utf8').match(/name="pwa-shell-revision" content="([a-f0-9]+)"/)[1];
   const appShellSource = appShell.map(entry => `  ${JSON.stringify(entry)}`).join(',\n');
 
   const sw = `
 const CACHE_NAME = ${JSON.stringify(cacheName)};
 const CACHE_PREFIX = 'shumi-library-pwa-';
+const SHELL_REVISION = ${JSON.stringify(shellRevision)};
 const APP_SHELL = [
 ${appShellSource}
 ];
 const NAVIGATION_FALLBACK = './index.html';
 const OFFLINE_FALLBACK = './offline.html';
 const APP_SHELL_URLS = new Set(APP_SHELL.map(path => new URL(path, self.location.href).href));
+const APP_BASE = new URL('./', self.location.href);
+const clientRevisions = new Map();
 
 function getCacheKey_(url) {
   const copy = new URL(url.href);
@@ -5695,83 +5768,133 @@ function isAppShellUrl_(url) {
   return APP_SHELL_URLS.has(getCacheKey_(url));
 }
 
-function putCache_(cacheKey, response) {
-  if (!response || !response.ok) return Promise.resolve();
-  const copy = response.clone();
-  return caches.open(CACHE_NAME).then(cache => cache.put(cacheKey, copy));
+function isImmutableAssetUrl_(url) {
+  return (url.pathname.startsWith(APP_BASE.pathname + 'assets/css/') ||
+    url.pathname.startsWith(APP_BASE.pathname + 'assets/js/')) &&
+    /\\.[0-9a-f]{10}\\.(css|js)$/.test(url.pathname);
 }
 
-function fetchAndRefreshCache_(event, cacheKey, request) {
-  return fetch(request).then(response => {
-    event.waitUntil(
-      putCache_(cacheKey, response)
-        .catch(error => console.warn('Service Worker cache update failed:', error))
-    );
-    return response;
-  });
+async function validImmutableResponse_(url, response) {
+  if (!response || !response.ok) return false;
+  const match = url.pathname.match(/\\.([0-9a-f]{10})\\.(css|js)$/);
+  const mime = response.headers.get('content-type') || '';
+  if (!match || (match[2] === 'css' ? !mime.includes('text/css') : !/javascript|ecmascript/.test(mime))) return false;
+  const digest = await crypto.subtle.digest('SHA-256', await response.clone().arrayBuffer());
+  const hash = Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, '0')).join('');
+  return hash.startsWith(match[1]);
+}
+
+async function validateShell_(cache) {
+  const index = await cache.match(new URL(NAVIGATION_FALLBACK, self.location.href).href);
+  if (!index || !(await index.text()).includes('name="pwa-shell-revision" content="' + SHELL_REVISION + '"')) {
+    throw new Error('App shell revision does not match this worker');
+  }
+  await Promise.all(APP_SHELL.filter(path => isImmutableAssetUrl_(new URL(path, self.location.href))).map(async path => {
+    const url = new URL(path, self.location.href);
+    if (!await validImmutableResponse_(url, await cache.match(url.href))) throw new Error('App shell asset integrity mismatch: ' + path);
+  }));
+}
+
+async function appClients_() {
+  return (await self.clients.matchAll({ type: 'window', includeUncontrolled: true }))
+    .filter(client => client.url && new URL(client.url).origin === APP_BASE.origin && new URL(client.url).pathname.startsWith(APP_BASE.pathname));
+}
+
+async function cleanupOldShells_() {
+  if (self.registration?.installing || self.registration?.waiting) return;
+  const clients = await appClients_();
+  if (clients.some(client => clientRevisions.get(client.id) !== SHELL_REVISION)) return;
+  const index = await matchCurrent_(new URL(NAVIGATION_FALLBACK, self.location.href).href);
+  if (!index || !(await index.text()).includes('content="' + SHELL_REVISION + '"')) return;
+  const names = await caches.keys();
+  const current = names.indexOf(CACHE_NAME);
+  for (const name of names.filter((key, i) => i < current && key.startsWith(CACHE_PREFIX))) {
+    if (self.registration?.installing || self.registration?.waiting) return;
+    await caches.delete(name);
+  }
 }
 
 self.addEventListener('install', event => {
-  event.waitUntil(
-    caches.open(CACHE_NAME)
-      // Stable shell URLs must not copy an older release from the HTTP cache.
-      .then(cache => cache.addAll(APP_SHELL.map(url => new Request(new URL(url, self.location.href), { cache: 'reload' }))))
-  );
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE_NAME);
+    await cache.addAll(APP_SHELL.map(path => new Request(new URL(path, self.location.href), { cache: 'reload' })));
+    await validateShell_(cache);
+  })());
 });
 
 self.addEventListener('message', event => {
   if (event.data && event.data.type === 'SKIP_WAITING') {
     self.skipWaiting();
+  } else if (event.data?.type === 'SHELL_READY' && event.source?.id) {
+    clientRevisions.set(event.source.id, event.data.revision);
+    event.waitUntil(cleanupOldShells_());
+  } else if (event.data?.type === 'SHELL_STATUS') {
+    event.source?.postMessage({ type: 'CHECK_SHELL', revision: SHELL_REVISION });
   }
 });
 
 self.addEventListener('activate', event => {
-  event.waitUntil(
-    caches.keys()
-      .then(keys => Promise.all(keys
-        .filter(key => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME)
-        .map(key => caches.delete(key))
-      ))
-      .then(() => self.clients.claim())
-  );
+  event.waitUntil((async () => {
+    await self.clients.claim();
+    for (const client of await appClients_()) client.postMessage({ type: 'CHECK_SHELL', revision: SHELL_REVISION });
+    await cleanupOldShells_();
+  })());
 });
+
+async function matchCurrent_(cacheKey) {
+  return (await caches.open(CACHE_NAME)).match(cacheKey);
+}
+
+async function historicalAsset_(url) {
+  for (const name of (await caches.keys()).reverse()) {
+    if (!name.startsWith(CACHE_PREFIX) || name === CACHE_NAME) continue;
+    const cached = await (await caches.open(name)).match(getCacheKey_(url));
+    if (await validImmutableResponse_(url, cached)) return cached;
+  }
+}
+
+async function loadAsset_(request, url, immutable) {
+  const key = getCacheKey_(url);
+  const cached = await matchCurrent_(key) || (immutable && await historicalAsset_(url));
+  if (cached && (immutable || isAppShellUrl_(url))) return cached;
+  try {
+    const response = await fetch(request);
+    if (!response.ok) return cached || response;
+    if (immutable && !await validImmutableResponse_(url, response)) return cached || Response.error();
+    if (immutable || !isAppShellUrl_(url)) {
+      await (await caches.open(CACHE_NAME)).put(key, response.clone())
+        .catch(error => console.warn('Service Worker cache write failed:', error));
+    }
+    return response;
+  } catch (error) {
+    return cached || Response.error();
+  }
+}
+
+async function loadNavigation_(request) {
+  const cached = await matchCurrent_(new URL(NAVIGATION_FALLBACK, self.location.href).href);
+  if (cached) return cached;
+  try {
+    const response = await fetch(new Request(request, { cache: 'reload' }));
+    if (response.ok && (response.headers.get('content-type') || '').includes('text/html')) return response;
+  } catch (error) { /* The offline page remains available if the index was evicted. */ }
+  return await matchCurrent_(new URL(OFFLINE_FALLBACK, self.location.href).href) || Response.error();
+}
 
 self.addEventListener('fetch', event => {
   const request = event.request;
   const url = new URL(request.url);
 
-  if (request.method !== 'GET' || url.origin !== self.location.origin) {
+  if (request.method !== 'GET' || url.origin !== self.location.origin || !url.pathname.startsWith(APP_BASE.pathname)) {
     return;
   }
 
   if (request.mode === 'navigate') {
-    const cacheKey = new URL(NAVIGATION_FALLBACK, self.location.href).href;
-    event.respondWith(
-      caches.match(cacheKey).then(cached => {
-        const refresh = fetchAndRefreshCache_(event, cacheKey, request)
-          .catch(() => null);
-        return cached || refresh.then(response => response || caches.match(OFFLINE_FALLBACK));
-      })
-    );
+    event.respondWith(loadNavigation_(request));
     return;
   }
 
-  if (isAppShellUrl_(url)) {
-    const cacheKey = getCacheKey_(url);
-    event.respondWith(
-      caches.match(cacheKey).then(cached => {
-        const refresh = fetchAndRefreshCache_(event, cacheKey, request)
-          .catch(() => null);
-        return cached || refresh.then(response => response || Response.error());
-      })
-    );
-    return;
-  }
-
-  event.respondWith(
-    fetchAndRefreshCache_(event, getCacheKey_(url), request)
-      .catch(() => caches.match(getCacheKey_(url)).then(cached => cached || Response.error()))
-  );
+  event.respondWith(loadAsset_(request, url, isImmutableAssetUrl_(url)));
 });
 `.trim();
 
@@ -5786,7 +5909,9 @@ function getAppShellFilePath_(entry) {
 function buildAppShellCacheName_(appShell) {
   const hash = crypto.createHash('sha256');
   // A new installation policy gets a separate cache from already active workers.
-  hash.update('app-shell-install-reload-v1\0');
+  hash.update('app-shell-snapshot-v2\0');
+  hash.update(writePwaFiles.toString().replace(/\r\n/g, '\n'));
+  hash.update('\0');
 
   appShell.forEach(entry => {
     const filePath = getAppShellFilePath_(entry);
@@ -5984,9 +6109,12 @@ function main() {
   prepareStaticAssetNames();
   writeStaticAssets();
   writePwaCss();
+  pwaCssAssetName = writeVersionedAsset(cssDir, 'pwa.css');
+  tokensAssetName = writeVersionedAsset(cssDir, 'tokens.css');
   writeGasRunShim();
   gasRunShimAssetName = writeVersionedAsset(jsDir, 'gas-run-shim.js');
   writePwaClient();
+  pwaClientAssetName = writeVersionedAsset(jsDir, 'pwa-client.js');
   writeIcons();
   fs.writeFileSync(path.join(docsDir, 'index.html'), buildStaticIndex(), 'utf8');
   writePwaFiles();
