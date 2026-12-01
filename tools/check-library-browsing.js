@@ -71,6 +71,65 @@ function fixture() {
 }
 
 {
+  const { context, elements } = fixture();
+  let open = true;
+  let closing = false;
+  elements.set('advancedSearchArea', {
+    style: { display: 'block' },
+    getAttribute: () => open ? 'false' : 'true',
+    classList: { contains: name => name === 'is-closing' && closing }
+  });
+  const rail = { dataset: { ready: 'true' } };
+  const cta = { style: {} };
+  elements.set('quickBrowseRail', rail);
+  context.document.querySelector = selector => selector === '.bookshelf-cta-wrap' ? cta : null;
+  context.syncBookshelfCtaVisibility_();
+  assert.equal(rail.hidden, true);
+  open = false;
+  closing = true;
+  context.syncBookshelfCtaVisibility_();
+  assert.equal(rail.hidden, true, 'home suggestions stay hidden while the filter folds away');
+  assert.equal(cta.style.display, 'none', 'the home CTA waits for the closing frame too');
+  closing = false;
+  context.syncBookshelfCtaVisibility_();
+  assert.equal(rail.hidden, false, 'suggestions return after the panel is gone');
+  assert.equal(cta.style.display, '');
+}
+
+{
+  const { context, run, elements } = fixture();
+  let shellHeight = 400;
+  const classes = new Set();
+  const properties = new Map();
+  const area = {
+    style: { display: 'block', removeProperty() {} },
+    classList: {
+      contains: name => classes.has(name),
+      toggle(name, value) { value ? classes.add(name) : classes.delete(name); },
+      add: name => classes.add(name)
+    },
+    contains: () => false,
+    setAttribute() {},
+    getAttribute: () => 'false',
+    animate: () => ({ finished: new Promise(() => {}), cancel() {} })
+  };
+  elements.set('advancedSearchArea', area);
+  elements.set('searchContainer', {
+    classList: { contains: name => name === 'centered' },
+    style: { setProperty: (key, value) => properties.set(key, value), removeProperty: key => properties.delete(key) },
+    getBoundingClientRect: () => ({ height: shellHeight })
+  });
+  context.window.getComputedStyle = () => ({ height: '12px', paddingTop: '1px', paddingBottom: '0px', borderTopWidth: '0px' });
+  context.oldOpening = { cancel() { shellHeight = 900; } };
+  run('advancedSearchMotion_ = oldOpening');
+  context.setAdvancedSearchPanelOpen_(false, true);
+  assert.equal(properties.get('--advanced-search-closing-height'), '400px', 'reverse uses the visible shell height before cancel reveals expanded layout');
+  context.setAdvancedSearchPanelOpen_(true, true);
+  assert.equal(properties.get('--advanced-search-closing-height'), '400px', 'opening reversal keeps the shell while the visible start frame is small');
+  assert(classes.has('is-layout-held'));
+}
+
+{
   const { context, run, elements } = fixture();
   const classes = new Set(['result-fade']);
   const result = {

@@ -2023,6 +2023,17 @@ body.sandbox-redesign #advancedSearchArea {
   overscroll-behavior-y: contain;
 }
 body.sandbox-redesign #advancedSearchArea.is-revealing { overflow: hidden; }
+body.sandbox-redesign #searchContainer.centered {
+  transition-property: background-color, border-color, box-shadow;
+}
+body.sandbox-redesign #searchContainer.centered:has(#advancedSearchArea.is-layout-held) {
+  min-height: var(--advanced-search-closing-height);
+  justify-content: flex-start;
+  align-content: start;
+}
+body.sandbox-redesign #searchContainer.centered:has(#advancedSearchArea.is-layout-held) .search-form {
+  align-self: start;
+}
 body.sandbox-redesign #searchContainer,
 body.sandbox-redesign #result { overflow-anchor: none; }
 
@@ -2594,6 +2605,9 @@ body.sandbox-redesign #image-popup-info .popup-book-classification button.genre-
 }
 
 /* The dialog is a transparent scene. Each rotating face owns its frame and paper. */
+body.pwa-shell.sandbox-redesign.modal-open:has(#image-popup-content.popup-card-enabled) {
+  height: auto;
+}
 body.sandbox-redesign.shelf-popup-open:has(#image-popup-content.popup-card-enabled) #result {
   visibility: visible;
 }

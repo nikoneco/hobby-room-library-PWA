@@ -1043,6 +1043,10 @@ function isAdvancedOpen() {
   return Boolean(area && area.style.display !== 'none' && area.getAttribute('aria-hidden') !== 'true');
 }
 
+function isAdvancedSearchPanelVisible_() {
+  return isAdvancedOpen() || Boolean(document.getElementById('advancedSearchArea')?.classList.contains('is-closing'));
+}
+
 let advancedSearchMotion_ = null;
 let advancedSearchMotionBound_ = false;
 
@@ -1086,9 +1090,21 @@ function setAdvancedSearchPanelOpen_(open, animate) {
     return Object.fromEntries(['height', 'paddingTop', 'paddingBottom', 'borderTopWidth'].map(key => [key, style[key]]));
   };
   const collapsed = { height: '0px', paddingTop: '0px', paddingBottom: '0px', borderTopWidth: '0px' };
+  const shouldAnimate = Boolean(animate && !reduceAdvancedSearchMotion_() && typeof area.animate === 'function');
+  const container = document.getElementById('searchContainer');
+  const keepClosingLayout = shouldAnimate && area.classList.contains('is-layout-held');
   const from = area.style.display === 'none' ? collapsed : box();
+  const closingHeight = !open && shouldAnimate && container?.classList.contains('centered')
+    ? container.getBoundingClientRect().height : null;
   if (advancedSearchMotion_) advancedSearchMotion_.cancel();
   advancedSearchMotion_ = null;
+  if (closingHeight !== null) {
+    container.style.setProperty('--advanced-search-closing-height', `${closingHeight}px`);
+  } else if (!keepClosingLayout) {
+    container?.style.removeProperty('--advanced-search-closing-height');
+  }
+  area.classList.toggle('is-layout-held', closingHeight !== null || keepClosingLayout);
+  area.classList.toggle('is-closing', !open && shouldAnimate);
   if (!open && area.contains(document.activeElement)) document.getElementById('advancedToggleBtn')?.focus({ preventScroll: true });
   area.style.display = 'block';
   area.setAttribute('aria-hidden', open ? 'false' : 'true');
@@ -1098,10 +1114,12 @@ function setAdvancedSearchPanelOpen_(open, animate) {
   sizeAdvancedSearchPanel_();
   const finish = () => {
     area.style.display = open ? 'block' : 'none';
-    area.classList.remove('is-revealing');
+    area.classList.remove('is-revealing', 'is-closing', 'is-layout-held');
+    container?.style.removeProperty('--advanced-search-closing-height');
     area.inert = !open;
+    syncBookshelfCtaVisibility_();
   };
-  if (!animate || reduceAdvancedSearchMotion_() || typeof area.animate !== 'function') {
+  if (!shouldAnimate) {
     finish();
     return;
   }
@@ -1171,7 +1189,7 @@ function closeAdvancedSearchPanel_() {
 function syncBookshelfCtaVisibility_() {
   const bookshelfCta = document.querySelector('.bookshelf-cta-wrap');
   if (bookshelfCta) {
-    bookshelfCta.style.display = isAdvancedOpen() ? 'none' : '';
+    bookshelfCta.style.display = isAdvancedSearchPanelVisible_() ? 'none' : '';
   }
   syncQuickBrowseRailVisibility_();
 }
@@ -1270,7 +1288,7 @@ function syncQuickBrowseRailVisibility_() {
   if (!rail) return;
 
   const ready = rail.dataset.ready === 'true';
-  rail.hidden = !ready || isAdvancedOpen();
+  rail.hidden = !ready || isAdvancedSearchPanelVisible_();
 }
 
 function renderQuickBrowseRail_(options) {
