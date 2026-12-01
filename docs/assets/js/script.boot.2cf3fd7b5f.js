@@ -239,7 +239,7 @@ function focusSearchEntry_() {
     }
   }, 180);
 
-  syncMobileAppDockState_('focus-search');
+  syncMobileAppDockState_();
 }
 
 function returnToTopPage_() {
@@ -248,6 +248,7 @@ function returnToTopPage_() {
 }
 
 function getMobileAppDockActiveAction_() {
+  if (lastResultKind === 'none' && !Array.isArray(lastResult)) return 'top';
   if (searchStatusState && searchStatusState.mode === 'random') return 'random';
   if (currentViewMode === 'shelf') return '';
   return 'focus-search';
@@ -325,7 +326,7 @@ function renderMobileDockStatus_(status, hasResults) {
   status.appendChild(modeSpan);
 }
 
-function syncMobileAppDockState_(activeAction) {
+function syncMobileAppDockState_() {
   const dock = document.getElementById('mobileAppDock');
   if (!dock) return;
 
@@ -338,7 +339,7 @@ function syncMobileAppDockState_(activeAction) {
     document.body.classList.toggle('mobile-dock-has-results', hasResults);
   }
 
-  const active = activeAction || getMobileAppDockActiveAction_();
+  const active = getMobileAppDockActiveAction_();
   dock.querySelectorAll('.mobile-app-dock-btn').forEach(btn => {
     const isActive = (btn.dataset.action || '') === active;
     btn.classList.toggle('active', isActive);

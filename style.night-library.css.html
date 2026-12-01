@@ -76,7 +76,7 @@ body.sandbox-redesign {
 
   margin: 0;
   min-height: 100dvh;
-  overflow-x: hidden;
+  overflow-x: clip;
   background: var(--night-bg);
   color: var(--night-text);
   font-family: "Yu Gothic UI", "BIZ UDPGothic", Aptos, "Noto Sans JP", system-ui, sans-serif;
@@ -1610,7 +1610,7 @@ body.sandbox-redesign .mobile-dock-view-btn[aria-pressed="true"] {
     gap: 0;
     min-width: 0;
     padding: calc(4rem + env(safe-area-inset-top)) 0.8rem 1rem;
-    overflow-x: hidden;
+    overflow-x: clip;
     box-shadow: none;
   }
 
@@ -1861,7 +1861,7 @@ body.sandbox-redesign #viewToggle { gap: 0; padding: 0; background: transparent;
 body.sandbox-redesign #viewToggle .toggle-label { display: inline; font-size: 12px; }
 body.sandbox-redesign #viewToggle .toggle-btn { min-height: 40px; padding: 8px 12px; background: transparent; box-shadow: none; }
 body.sandbox-redesign #viewToggle .toggle-btn.active { color: var(--night-accent-strong); background: var(--night-panel); }
-body.sandbox-redesign #searchContainer.shrink { position: relative; padding-top: 16px; padding-bottom: 12px; box-shadow: none; }
+body.sandbox-redesign #searchContainer.shrink { position: sticky; align-items: start; padding-top: 16px; padding-bottom: 12px; box-shadow: none; }
 body.sandbox-redesign #searchContainer.shrink .search-form { padding: 0; }
 body.sandbox-redesign #searchContainer.shrink .bookshelf-cta-wrap { display: none; }
 body.sandbox-redesign #searchContainer .search-status-chip,
@@ -2009,6 +2009,22 @@ body.sandbox-redesign #mobileAppDock button:focus-visible {
   outline-offset: -2px;
   transition: none;
 }
+
+body.sandbox-redesign #mobileAppDock .mobile-app-dock-btn:not(.active):is(:hover, :focus-visible) {
+  color: var(--night-muted);
+  background: transparent;
+  box-shadow: none;
+  border-color: var(--night-line);
+}
+
+body.sandbox-redesign #advancedSearchArea {
+  max-height: var(--advanced-search-max-height, none);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+body.sandbox-redesign #advancedSearchArea.is-revealing { overflow: hidden; }
+body.sandbox-redesign #searchContainer,
+body.sandbox-redesign #result { overflow-anchor: none; }
 
 /* The inline filter action owns search while the conditions are open. */
 body.sandbox-redesign:has(#advancedToggleBtn[aria-expanded="true"]) #mobileAppDock,

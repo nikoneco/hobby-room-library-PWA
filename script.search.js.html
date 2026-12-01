@@ -1041,7 +1041,82 @@ function highlightMatch(text, input) {
 
 function isAdvancedOpen() {
   const area = document.getElementById('advancedSearchArea');
-  return area && area.style.display !== 'none';
+  return Boolean(area && area.style.display !== 'none' && area.getAttribute('aria-hidden') !== 'true');
+}
+
+let advancedSearchMotion_ = null;
+let advancedSearchMotionBound_ = false;
+
+function reduceAdvancedSearchMotion_() {
+  return document.body.classList.contains('pwa-quiet-motion') ||
+    (typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+}
+
+function sizeAdvancedSearchPanel_() {
+  const area = document.getElementById('advancedSearchArea');
+  const container = document.getElementById('searchContainer');
+  if (!area || !container) return;
+  area.style.removeProperty('--advanced-search-max-height');
+  if (!container.classList.contains('shrink') || area.style.display === 'none') return;
+  const viewport = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+  const toggle = document.getElementById('viewToggle');
+  const available = viewport - Math.max(0, area.getBoundingClientRect().top) - (toggle?.getBoundingClientRect().height || 0) - 24;
+  area.style.setProperty('--advanced-search-max-height', `${Math.max(80, available)}px`);
+}
+
+function bindAdvancedSearchMotion_() {
+  if (advancedSearchMotionBound_) return;
+  advancedSearchMotionBound_ = true;
+  const settle = () => {
+    if (advancedSearchMotion_ && reduceAdvancedSearchMotion_()) setAdvancedSearchPanelOpen_(isAdvancedOpen());
+  };
+  const media = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)');
+  if (media?.addEventListener) media.addEventListener('change', settle);
+  else if (media?.addListener) media.addListener(settle);
+  if (typeof MutationObserver === 'function') new MutationObserver(settle).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+  window.addEventListener('resize', sizeAdvancedSearchPanel_);
+  window.visualViewport?.addEventListener('resize', sizeAdvancedSearchPanel_);
+}
+
+function setAdvancedSearchPanelOpen_(open, animate) {
+  const area = document.getElementById('advancedSearchArea');
+  if (!area) return;
+  bindAdvancedSearchMotion_();
+  const box = () => {
+    const style = window.getComputedStyle(area);
+    return Object.fromEntries(['height', 'paddingTop', 'paddingBottom', 'borderTopWidth'].map(key => [key, style[key]]));
+  };
+  const collapsed = { height: '0px', paddingTop: '0px', paddingBottom: '0px', borderTopWidth: '0px' };
+  const from = area.style.display === 'none' ? collapsed : box();
+  if (advancedSearchMotion_) advancedSearchMotion_.cancel();
+  advancedSearchMotion_ = null;
+  if (!open && area.contains(document.activeElement)) document.getElementById('advancedToggleBtn')?.focus({ preventScroll: true });
+  area.style.display = 'block';
+  area.setAttribute('aria-hidden', open ? 'false' : 'true');
+  area.inert = !open;
+  setAdvancedToggleButtonState_(open);
+  syncBookshelfCtaVisibility_();
+  sizeAdvancedSearchPanel_();
+  const finish = () => {
+    area.style.display = open ? 'block' : 'none';
+    area.classList.remove('is-revealing');
+    area.inert = !open;
+  };
+  if (!animate || reduceAdvancedSearchMotion_() || typeof area.animate !== 'function') {
+    finish();
+    return;
+  }
+  const expanded = box();
+  area.classList.add('is-revealing');
+  area.inert = true;
+  const animation = area.animate([from, open ? expanded : collapsed], { duration: 180, easing: 'ease-in-out', fill: 'both' });
+  advancedSearchMotion_ = animation;
+  animation.finished.then(() => {
+    if (advancedSearchMotion_ !== animation) return;
+    advancedSearchMotion_ = null;
+    animation.cancel();
+    finish();
+  }).catch(() => {});
 }
 
 function setAdvancedToggleButtonState_(open) {
@@ -1061,18 +1136,12 @@ function toggleAdvancedSearch() {
   const area = document.getElementById('advancedSearchArea');
   if (!area) return;
 
-  const opening = area.style.display === 'none' || area.style.display === '';
+  const opening = !isAdvancedOpen();
   if (opening) {
-    area.style.display = 'block';
-    area.setAttribute('aria-hidden', 'false');
-    setAdvancedToggleButtonState_(true);
     const more = document.getElementById('filterMore');
     if (more && getExtraFilterCount_()) more.open = true;
-  } else {
-    closeAdvancedSearchPanel_();
   }
-
-  syncBookshelfCtaVisibility_();
+  setAdvancedSearchPanelOpen_(opening, true);
 
   const preservingAppliedStatus =
     searchStatusState.visible &&
@@ -1097,14 +1166,7 @@ function syncExtraFilterLabel_() {
 }
 
 function closeAdvancedSearchPanel_() {
-  const area = document.getElementById('advancedSearchArea');
-
-  if (area) {
-    area.style.display = 'none';
-    area.setAttribute('aria-hidden', 'true');
-  }
-  setAdvancedToggleButtonState_(false);
-  syncBookshelfCtaVisibility_();
+  setAdvancedSearchPanelOpen_(false);
 }
 
 function syncBookshelfCtaVisibility_() {
@@ -1482,12 +1544,7 @@ function returnToDiscoverySource_() {
   });
   syncReleasedRangeOptions_();
   syncSearchInputClearButtons_();
-  const area = document.getElementById('advancedSearchArea');
-  if (area) {
-    area.style.display = source.advancedOpen ? 'block' : 'none';
-    area.setAttribute('aria-hidden', source.advancedOpen ? 'false' : 'true');
-  }
-  setAdvancedToggleButtonState_(source.advancedOpen);
+  setAdvancedSearchPanelOpen_(source.advancedOpen);
   const filterMore = document.getElementById('filterMore');
   if (filterMore) filterMore.open = source.filterMoreOpen;
   syncExtraFilterLabel_();
@@ -2528,6 +2585,16 @@ function showSearchFailure_(retry) {
   renderSearchStatus_();
 }
 
+function resetNewResultViewport_() {
+  const container = document.getElementById('searchContainer');
+  if (container) {
+    container.classList.remove('centered', 'compact');
+    container.classList.add('shrink');
+  }
+  compactLocked = false;
+  window.scrollTo({ top: 0, behavior: 'instant' });
+}
+
 function search() {
   const requestGeneration = beginResultRequest_('search');
   hideAllSuggest();
@@ -2545,9 +2612,7 @@ function search() {
 
     resetViewModeForNewResults_();
 
-    const container = document.getElementById('searchContainer');
-    container.classList.remove('centered');
-    container.classList.add('shrink');
+    resetNewResultViewport_();
     document.getElementById('viewToggle').style.display = 'flex';
     showSpinner('条件に合う棚を探しています', { kind: 'advanced' });
 
@@ -2594,9 +2659,7 @@ function search() {
 
   resetViewModeForNewResults_();
 
-  const container = document.getElementById('searchContainer');
-  container.classList.remove('centered');
-  container.classList.add('shrink');
+  resetNewResultViewport_();
   document.getElementById('viewToggle').style.display = 'flex';
   showSpinner('本棚を探しています', { kind: 'search' });
 
@@ -2626,6 +2689,8 @@ function showRandomBooks() {
   clearSearchFormValuesForBrowse_();
   closeAdvancedSearchPanel_();
 
+  resetNewResultViewport_();
+
   showSpinner('棚から10冊抜き出しています', { kind: 'random' });
   google.script.run
     .withSuccessHandler(function(data) {
@@ -2636,9 +2701,6 @@ function showRandomBooks() {
       showResult(data);
       showSearchStatusResult_('random', data.length, {});
       document.getElementById('viewToggle').style.display = 'flex';
-      const container = document.getElementById('searchContainer');
-      container.classList.remove('centered');
-      container.classList.add('shrink');
     })
     .withFailureHandler(function(err) {
       if (!isCurrentResultRequest_(requestGeneration)) return;
