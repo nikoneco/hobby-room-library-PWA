@@ -211,8 +211,8 @@ function buildStaticIndex() {
       </label>
       <label class="pwa-settings-row pwa-settings-toggle-row">
         <span>
-          <span class="pwa-settings-row-title">静かな演出</span>
-          <span class="pwa-settings-row-note">結果表示や詳細表示に控えめな余韻を足します</span>
+          <span class="pwa-settings-row-title">大きな動きを減らす</span>
+          <span class="pwa-settings-row-note">ONにするとカードの回転など大きな動きを抑えます。OSの動き低減も優先します</span>
         </span>
         <input id="pwaQuietMotion" type="checkbox">
         <span class="pwa-mini-switch" aria-hidden="true"></span>
@@ -2281,22 +2281,17 @@ body.pwa-shell .toggle-btn.active {
 }
 
 body.pwa-quiet-motion .result-fade.show {
-  transition-duration: 360ms;
-  transition-timing-function: cubic-bezier(.18,.86,.22,1);
+  transition: none;
 }
 
 body.pwa-quiet-motion .result-fade.show .book-card,
 body.pwa-quiet-motion .result-fade.show .shelf-book {
-  animation-duration: 360ms;
-  animation-delay: calc(var(--book-reveal-index, 0) * 34ms);
+  animation: none;
 }
 
 body.pwa-quiet-motion #image-popup-content {
-  transition:
-    transform 220ms cubic-bezier(.18,.86,.22,1),
-    opacity 220ms ease,
-    border-color 180ms ease,
-    box-shadow 180ms ease;
+  animation: none;
+  transition: opacity 170ms ease;
 }
 
 body.pwa-quiet-motion .book-cover.book-image-loaded,
@@ -2304,7 +2299,7 @@ body.pwa-quiet-motion .list-thumb.book-image-loaded,
 body.pwa-quiet-motion .shelf-book-cover.book-image-loaded,
 body.pwa-quiet-motion #image-popup-img.book-image-loaded,
 body.pwa-quiet-motion #cover-fullscreen-img.book-image-loaded {
-  animation-duration: 360ms;
+  animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

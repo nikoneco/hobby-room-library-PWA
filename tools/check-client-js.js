@@ -1227,14 +1227,17 @@ assert(
 {
   const modalSource = clientScriptSources[clientScriptFiles.indexOf('script.modal.js.html')];
   const popupStart = modalSource.indexOf('function showPopup(');
-  const popupEnd = modalSource.indexOf('appendPopupSummaryAccordion_', popupStart);
+  const popupEnd = modalSource.indexOf('const locationMap =', popupStart);
   const popupMarkupSource = popupStart >= 0 && popupEnd > popupStart
     ? modalSource.slice(popupStart, popupEnd)
     : '';
   assert(
     popupMarkupSource.includes('buildGenreChips(renderBook)') &&
-      popupMarkupSource.indexOf('popup-book-location') < popupMarkupSource.indexOf('buildPopupDetailLoadingHtml_'),
-    'popup shows local genres immediately and prioritizes location before synopsis loading'
+      popupMarkupSource.includes('popup-book-location') &&
+      popupMarkupSource.includes('<section class="popup-book-bibliography"') &&
+      !popupMarkupSource.includes('popup-summary-section') &&
+      !popupMarkupSource.includes('<details class="popup-book-bibliography"'),
+    'book front keeps local genres and location, shows bibliography permanently, and reserves synopsis for the back'
   );
   assert(
     modalSource.includes('if (targetBook.detailLoaded !== false) return;'),

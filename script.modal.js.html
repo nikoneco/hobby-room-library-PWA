@@ -97,7 +97,7 @@ function buildSimilarBooksHtml_(book) {
 }
 
 function similarPopupScroll_() {
-  return ['image-popup-content', 'image-popup-info'].map(id => {
+  return ['image-popup-content', 'image-popup-info', 'popup-card-front-body'].map(id => {
     const element = document.getElementById(id);
     return { id, top: element ? element.scrollTop : 0 };
   });
@@ -209,6 +209,15 @@ function shouldIgnoreBookOpenSurfaceClick_(target) {
     target.closest('button, a, input, select, textarea, label, .summary-text, .genre-chip')
   );
 }
+
+document.addEventListener('click', function(event) {
+  if (document.body.classList.contains('modal-open')) return;
+  const target = event.target;
+  if (!target?.closest || shouldIgnoreBookOpenSurfaceClick_(target)) return;
+  const card = target.closest('#result .book-card');
+  if (!card || !target.closest('.book-open-surface, .book-open-keyboard-surface, .book-cover, .list-thumb')) return;
+  card.querySelector('.book-open-keyboard-surface')?.focus({ preventScroll: true });
+}, true);
 
 function shouldHandlePopupArrowKey_(event) {
   if (event.defaultPrevented || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return false;
@@ -477,10 +486,10 @@ function setupPopupNavButton_(button, targetIndex, directionLabel) {
 function updatePopupNavPlacement_() {
   const popupContent = document.getElementById('image-popup-content');
   const img = document.getElementById('image-popup-img');
-  if (!popupContent || !img || img.style.display === 'none' || popupContent.classList.contains('popup-card-is-back')) return;
+  if (!popupContent || !img || img.style.display === 'none' || popupCardFlip_) return;
 
   window.requestAnimationFrame(function() {
-    if (popupContent.classList.contains('popup-card-is-back') || popupCardFlip_?.turn.getAnimations().some(animation => animation.transitionProperty === 'transform' && animation.playState === 'running')) return;
+    if (popupCardFlip_) return;
     const contentRect = popupContent.getBoundingClientRect();
     const imgRect = img.getBoundingClientRect();
     if (!contentRect.height || !imgRect.height) return;
@@ -2090,6 +2099,7 @@ function notifySeriesPanelRequestResult_(error) {
 
 function openSeriesPanel(sourceBook) {
   if (!sourceBook || !sourceBook.seriesKeyAuto) return;
+  resetPopupCardFlip_();
   const requestGeneration = ++popupSeriesRequestGeneration_;
   const requestRevision = currentDatasetRevision;
 
@@ -2490,16 +2500,10 @@ function resetPopupCardFlip_() {
   popupCardFlip_ = null;
   if (state.back.contains(bookLocationShelfMapOpener_)) closeBookLocationShelfMap_();
   state.front.inert = false;
+  const body = state.front.querySelector('.popup-card-front-body');
+  body.replaceWith(...body.childNodes);
   state.turn.replaceWith(...state.front.childNodes);
   document.getElementById('image-popup-content').classList.remove('popup-card-enabled', 'popup-card-is-back');
-}
-
-function sizePopupCardBack_() {
-  if (!popupCardFlip_) return;
-  const panel = document.getElementById('image-popup-content');
-  const style = getComputedStyle(panel);
-  const height = panel.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
-  popupCardFlip_.turn.style.setProperty('--popup-card-height', `${Math.max(160, height)}px`);
 }
 
 function turnPopupCard_(showBack) {
@@ -2509,7 +2513,6 @@ function turnPopupCard_(showBack) {
   const info = document.getElementById('image-popup-info');
   if (showBack) {
     state.frontScroll = [panel.scrollTop, info.scrollTop];
-    sizePopupCardBack_();
     updatePopupCardBack_(state.book);
     panel.scrollTop = 0;
   }
@@ -2525,7 +2528,6 @@ function turnPopupCard_(showBack) {
   outgoing.setAttribute('aria-hidden', 'true');
   if (!showBack && state.frontScroll) {
     [panel.scrollTop, info.scrollTop] = state.frontScroll;
-    updatePopupNavPlacement_();
   }
 }
 
@@ -2537,16 +2539,11 @@ function updatePopupCardBack_(book) {
   title.title = title.textContent = book.title || '(タイトルなし)';
   const author = state.back.querySelector('.popup-card-back-author');
   author.title = author.textContent = hasDisplayValue_(book.author) ? book.author : '著者未登録';
-  state.back.querySelector('.popup-card-back-location').textContent = `置き場所 ${formatShelfLabel_(book) || '配置未定'}`;
   const summary = state.back.querySelector('.popup-card-summary');
   const retryHadFocus = summary.contains(document.activeElement);
-  const map = state.back.querySelector('[data-popup-card-map]');
   const stale = state.revision !== String(currentDatasetRevision || '');
-  map.hidden = stale || !canShowBookLocationShelfMap_(book);
-  if (stale && bookLocationShelfMapOpener_ === map) {
-    closeBookLocationShelfMap_();
-    state.back.querySelector('[data-popup-card-front]').focus({ preventScroll: true });
-  }
+  state.back.querySelector('[data-popup-card-prev]').hidden = popupIndex <= 0;
+  state.back.querySelector('[data-popup-card-next]').hidden = popupIndex >= popupData.length - 1;
   if (retryHadFocus) summary.focus({ preventScroll: true });
   summary.textContent = stale
     ? '蔵書情報が更新されました。もう一度検索してください。'
@@ -2575,53 +2572,53 @@ function mountPopupCardFlip_(book) {
   if (!popupCardFlip_) {
     const turn = document.createElement('div');
     turn.className = 'popup-card-turn';
-    turn.addEventListener('transitionend', function(event) {
-      if (event.target === turn && event.propertyName === 'transform' && !turn.classList.contains('is-back')) updatePopupNavPlacement_();
-    });
     const front = document.createElement('div');
     front.className = 'popup-card-front';
-    const image = document.getElementById('image-popup-img');
-    panel.insertBefore(turn, image);
-    front.append(image, info);
+    front.append(...panel.childNodes);
+    const body = document.createElement('div');
+    body.id = 'popup-card-front-body';
+    body.className = 'popup-card-front-body';
+    body.append(front.querySelector('#image-popup-img'), info);
+    front.appendChild(body);
     const back = document.createElement('div');
     back.className = 'popup-card-back';
     back.inert = true;
     back.setAttribute('aria-hidden', 'true');
     back.innerHTML = `
       <div class="popup-card-back-nav">
-        <button type="button" class="popup-card-action" data-popup-card-front>表に戻る <span aria-hidden="true">↻</span></button>
-        <button type="button" class="popup-card-action" data-popup-card-map aria-haspopup="dialog">棚マップ</button>
+        <button type="button" class="popup-card-action" data-popup-card-front>本の情報に戻る</button>
+        <button type="button" class="popup-card-action popup-card-close" data-popup-card-close aria-label="閉じる">×</button>
       </div>
       <div class="popup-card-back-identity">
         <div class="popup-card-back-title"></div>
         <div class="popup-card-back-author"></div>
-        <div class="popup-card-back-location"></div>
       </div>
       <div class="popup-card-summary popup-summary-text" role="region" aria-label="あらすじ" tabindex="0" aria-live="polite"></div>
+      <div class="popup-card-back-footer">
+        <button type="button" class="popup-card-action" data-popup-card-prev>前の本</button>
+        <button type="button" class="popup-card-action" data-popup-card-next>次の本</button>
+      </div>
     `;
     turn.append(front, back);
+    panel.appendChild(turn);
     panel.classList.add('popup-card-enabled');
     popupCardFlip_ = { identity, revision: String(book.seriesCountRevision ?? currentDatasetRevision ?? ''), book, turn, front, back };
     back.querySelector('[data-popup-card-front]').onclick = () => turnPopupCard_(false);
-    const map = back.querySelector('[data-popup-card-map]');
-    map.onclick = function() {
-      updatePopupCardBack_(popupCardFlip_.book);
-      if (!map.hidden) openBookLocationShelfMap_(popupCardFlip_.book, map);
-    };
+    back.querySelector('[data-popup-card-close]').onclick = () => document.getElementById('image-popup-close').onclick();
+    back.querySelector('[data-popup-card-prev]').onclick = () => popupMove(-1);
+    back.querySelector('[data-popup-card-next]').onclick = () => popupMove(1);
   }
   const flip = document.createElement('button');
   flip.type = 'button';
   flip.className = 'popup-card-action';
   flip.setAttribute('data-popup-card-back', '');
-  flip.textContent = '裏面 ↻';
-  flip.setAttribute('aria-label', 'この本の裏面を表示');
+  flip.textContent = 'あらすじ';
+  flip.setAttribute('aria-label', 'あらすじ');
   flip.onclick = () => turnPopupCard_(true);
   info.querySelector('.popup-book-head').after(flip);
   updatePopupCardBack_(book);
-  sizePopupCardBack_();
 }
 
-window.addEventListener('resize', sizePopupCardBack_);
 document.addEventListener('shumi-library-local-index-ready', function() {
   if (popupCardFlip_) updatePopupCardBack_(popupCardFlip_.book);
 });
@@ -2725,29 +2722,27 @@ function showPopup(book, index, dataArr, seriesContext, options) {
         <div class="popup-book-head">
           <div class="popup-book-title">${escapeHtml(renderBook.title || '(タイトルなし)')}</div>
           ${buildPopupBookLeadHtml_(renderBook)}
+          <div class="popup-book-owned">${Number(renderBook.volume) > 0 ? `${escapeHtml(getSeriesVolumeLabel_(renderBook))} ` : ''}${Number(renderBook.seriesCount) > 0 ? `所蔵 ${Number(renderBook.seriesCount)}冊` : ''}</div>
           <div class="popup-book-location">
             <span>置き場所</span><strong>${escapeHtml(formatShelfLabel_(renderBook) || '配置未定')}</strong>
             ${canShowBookLocationShelfMap_(renderBook) ? '<button type="button" class="popup-location-map-btn" data-book-location-map aria-haspopup="dialog">地図で見る</button>' : ''}
           </div>
         </div>
-      <div class="popup-summary-section"></div>
-      ${buildPopupDetailLoadingHtml_(renderBook)}
       ${genreChips ? `<section class="popup-book-classification" aria-label="この分類の本を探す">
         <div class="popup-classification-label">この分類の本を探す</div>
         <div class="genre-chip-wrap popup">${genreChips}</div>
       </section>` : ''}
       ${buildBookMemoHtml_(renderBook)}
-      <details class="popup-book-bibliography">
-        <summary>書誌情報</summary>
+      <section class="popup-book-bibliography" aria-label="書誌情報">
+        <h3>書誌情報</h3>
         ${buildPopupBibliographyHtml_(renderBook)}
-      </details>
+      </section>
       ${buildSimilarBooksHtml_(renderBook)}
       ${actionsHtml}
       <div class="popup-position">${popupIndex + 1} / ${popupData.length}</div>
     </div>
   `;
 
-  appendPopupSummaryAccordion_(info.querySelector('.popup-summary-section'), renderBook);
   const locationMap = info.querySelector('.popup-location-map-btn');
   if (locationMap) locationMap.onclick = () => openBookLocationShelfMap_(renderBook, locationMap);
   bindPopupDetailRetry_(info, sourceBook);
@@ -2851,6 +2846,7 @@ function popupMove(diff, options) {
   const currentContent = document.getElementById('image-popup-content');
   const useTransitionClone = Boolean(
     currentContent &&
+    !popupCardFlip_ &&
     document.body.classList.contains('modal-open') &&
     (popupOptions.useTransitionClone || isShelfPopupContext_(popupData))
   );
