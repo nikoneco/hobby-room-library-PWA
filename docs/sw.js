@@ -1,4 +1,4 @@
-const CACHE_NAME = "shumi-library-pwa-74bd2ce0abfb";
+const CACHE_NAME = "shumi-library-pwa-01b6d20171cd";
 const CACHE_PREFIX = 'shumi-library-pwa-';
 const APP_SHELL = [
   "./",
@@ -12,7 +12,7 @@ const APP_SHELL = [
   "./assets/css/style.modern-modal.css",
   "./assets/css/style.modern-shelf.css",
   "./assets/css/style.responsive.css",
-  "./assets/css/style.night-library.aa69722712.css",
+  "./assets/css/style.night-library.0884b806af.css",
   "./assets/css/tokens.css",
   "./assets/css/pwa.css",
   "./assets/librarian-presence.jpg",
@@ -25,7 +25,7 @@ const APP_SHELL = [
   "./assets/js/script.search.b8c823ccc4.js",
   "./assets/js/script.render.ddfbafa62d.js",
   "./assets/js/script.shelf.9c52867185.js",
-  "./assets/js/script.modal.7a82d64adf.js",
+  "./assets/js/script.modal.63335adfe8.js",
   "./assets/js/script.boot.b5c905556d.js",
   "./assets/icons/icon-lantern-192.png",
   "./assets/icons/icon-lantern-512.png",

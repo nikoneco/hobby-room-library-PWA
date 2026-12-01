@@ -1550,4 +1550,6 @@ assertEqual(sandbox.getSeriesVolumeLabel_({volume:10,title:'シリーズ 10'}), 
 assertEqual(sandbox.getSeriesVolumeLabel_({volume:0,title:'旅行記 下'}), '下巻', 'part label takes precedence');
 assertEqual(sandbox.getSeriesVolumeLabel_({volume:0,title:'番外編'}), '番外編', 'unknown volume does not invent a number');
 assert(sandbox.buildPopupBibliographyHtml_({isbn:'<unsafe>',price:'660円'}).includes('&lt;unsafe&gt;'), 'bibliography escapes source values');
-console.log('client js checks ok');
+require('./check-popup-card-flip')()
+  .then(() => console.log('client js checks ok'))
+  .catch(error => { console.error(error); process.exitCode = 1; });

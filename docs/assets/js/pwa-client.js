@@ -1034,14 +1034,18 @@
   function moveSensitiveToggleToSettings_() {
     const target = document.getElementById('pwaSensitiveSetting');
     const toggle = document.querySelector('.sensitive-toggle');
-    if (!target || !toggle) return;
+    const input = toggle && toggle.querySelector('#sensitiveToggle');
+    if (!target || !input) return;
 
-    const row = document.createElement('div');
-    row.className = 'pwa-settings-row';
+    const row = document.createElement('label');
+    row.className = 'pwa-settings-row pwa-settings-toggle-row';
+    row.htmlFor = input.id;
 
-    const text = document.createElement('div');
-    const title = document.createElement('p');
-    const note = document.createElement('p');
+    const text = document.createElement('span');
+    const title = document.createElement('span');
+    const note = document.createElement('span');
+    title.id = 'pwaSensitiveTitle';
+    note.id = 'pwaSensitiveNote';
     title.className = 'pwa-settings-row-title';
     note.className = 'pwa-settings-row-note';
     title.textContent = 'センシティブ';
@@ -1049,8 +1053,13 @@
     text.appendChild(title);
     text.appendChild(note);
 
-    row.appendChild(text);
-    row.appendChild(toggle);
+    input.setAttribute('aria-labelledby', title.id);
+    input.setAttribute('aria-describedby', note.id);
+    const control = document.createElement('span');
+    control.className = 'pwa-mini-switch';
+    control.setAttribute('aria-hidden', 'true');
+    row.append(text, input, control);
+    toggle.remove();
     target.appendChild(row);
   }
 

@@ -242,7 +242,9 @@ function focusPopupIfNeeded_() {
   const cover = document.getElementById('cover-fullscreen-overlay');
   const popup = document.getElementById('image-popup-content');
   const active = cover && cover.style.display === 'flex' ? cover : popup;
-  if (!active || !document.body.classList.contains('modal-open') || active.contains(document.activeElement)) return;
+  if (!active || !document.body.classList.contains('modal-open')) return;
+  if (active.contains(document.activeElement) && document.activeElement !== active) return;
+  if (active === popup && document.activeElement === active && popupCardFlip_ && popupCardFlip_.turning) return;
   const close = active.querySelector('button');
   (close || active).focus({ preventScroll: true });
 }
@@ -256,7 +258,7 @@ document.addEventListener('keydown', function(event) {
     .filter(el => !el.disabled && el.tabIndex >= 0 && !el.closest('[inert]') && el.getClientRects().length);
   const first = items[0] || active;
   const last = items[items.length - 1] || active;
-  if (!active.contains(document.activeElement) || (event.shiftKey && document.activeElement === first) || (!event.shiftKey && document.activeElement === last)) {
+  if (document.activeElement === active || !active.contains(document.activeElement) || (event.shiftKey && document.activeElement === first) || (!event.shiftKey && document.activeElement === last)) {
     event.preventDefault();
     (event.shiftKey ? last : first).focus({ preventScroll: true });
   }
@@ -2493,12 +2495,106 @@ function sortSeriesBooksForDisplay_(books) {
 }
 
 let popupCardFlip_ = null;
+let popupCardMotionBound_ = false;
+
+function shouldReducePopupCardMotion_() {
+  return document.body.classList.contains('pwa-quiet-motion') ||
+    (typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+}
+
+function savePopupCardScroll_(state) {
+  if (state.showingBack) {
+    if (!state.back.hidden) state.backScroll = state.back.querySelector('.popup-card-summary').scrollTop;
+  } else if (!state.front.hidden) {
+    state.frontScroll = similarPopupScroll_();
+  }
+}
+
+function focusPopupCardFace_(state) {
+  const panel = document.getElementById('image-popup-content');
+  if (document.activeElement !== panel) return;
+  const face = state.showingBack ? state.back : state.front;
+  face.querySelector(state.showingBack ? '[data-popup-card-front]' : '[data-popup-card-back]')?.focus({ preventScroll: true });
+}
+
+function showPopupCardFace_(state, showBack, interactive) {
+  const incoming = showBack ? state.back : state.front;
+  const outgoing = showBack ? state.front : state.back;
+  const wasHidden = incoming.hidden;
+  outgoing.inert = true;
+  outgoing.setAttribute('aria-hidden', 'true');
+  outgoing.hidden = true;
+  incoming.hidden = false;
+  incoming.inert = !interactive;
+  incoming.setAttribute('aria-hidden', interactive ? 'false' : 'true');
+  state.showingBack = showBack;
+  state.turn.classList.toggle('is-back', showBack);
+  document.getElementById('image-popup-content').classList.toggle('popup-card-is-back', showBack);
+  if (wasHidden) {
+    if (showBack) state.back.querySelector('.popup-card-summary').scrollTop = state.backScroll || 0;
+    else if (state.frontScroll) restoreSimilarPopupScroll_(state.frontScroll);
+  }
+  if (interactive) focusPopupCardFace_(state);
+}
+
+function cancelPopupCardTurn_(state) {
+  state.generation += 1;
+  if (state.animation) state.animation.cancel();
+  state.animation = null;
+  state.turning = false;
+}
+
+function finishPopupCardTurn_(state, showBack) {
+  savePopupCardScroll_(state);
+  cancelPopupCardTurn_(state);
+  state.targetBack = showBack;
+  state.turn.style.transform = 'rotateY(0deg)';
+  showPopupCardFace_(state, showBack, true);
+}
+
+function bindPopupCardMotion_() {
+  if (popupCardMotionBound_) return;
+  popupCardMotionBound_ = true;
+  const settle = function() {
+    const state = popupCardFlip_;
+    if (state && state.turning && shouldReducePopupCardMotion_()) finishPopupCardTurn_(state, state.targetBack);
+  };
+  if (typeof window.matchMedia === 'function') {
+    const media = window.matchMedia('(prefers-reduced-motion: reduce)');
+    if (typeof media.addEventListener === 'function') media.addEventListener('change', settle);
+    else if (typeof media.addListener === 'function') media.addListener(settle);
+  }
+  if (typeof MutationObserver === 'function') {
+    new MutationObserver(settle).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+  }
+}
+
+async function animatePopupCardHalf_(state, from, to, duration, generation, easing) {
+  state.turn.style.transform = `rotateY(${from}deg)`;
+  if (duration < 1) {
+    state.turn.style.transform = `rotateY(${to}deg)`;
+    return true;
+  }
+  const animation = state.turn.animate(
+    [{ transform: `rotateY(${from}deg)` }, { transform: `rotateY(${to}deg)` }],
+    { duration, easing, fill: 'both' }
+  );
+  state.animation = animation;
+  try { await animation.finished; } catch (error) { return false; }
+  if (popupCardFlip_ !== state || state.generation !== generation) return false;
+  state.turn.style.transform = `rotateY(${to}deg)`;
+  state.animation = null;
+  animation.cancel();
+  return true;
+}
 
 function resetPopupCardFlip_() {
   if (!popupCardFlip_) return;
   const state = popupCardFlip_;
   popupCardFlip_ = null;
-  if (state.back.contains(bookLocationShelfMapOpener_)) closeBookLocationShelfMap_();
+  cancelPopupCardTurn_(state);
+  if (isBookLocationShelfMapOpen_()) closeBookLocationShelfMap_();
+  state.front.hidden = false;
   state.front.inert = false;
   const body = state.front.querySelector('.popup-card-front-body');
   body.replaceWith(...body.childNodes);
@@ -2506,29 +2602,40 @@ function resetPopupCardFlip_() {
   document.getElementById('image-popup-content').classList.remove('popup-card-enabled', 'popup-card-is-back');
 }
 
-function turnPopupCard_(showBack) {
+async function turnPopupCard_(showBack) {
   const state = popupCardFlip_;
-  if (!state) return;
+  if (!state || (state.turning && state.targetBack === showBack)) return;
   const panel = document.getElementById('image-popup-content');
-  const info = document.getElementById('image-popup-info');
-  if (showBack) {
-    state.frontScroll = [panel.scrollTop, info.scrollTop];
-    updatePopupCardBack_(state.book);
-    panel.scrollTop = 0;
+  let angle = 0;
+  try {
+    const matrix = new DOMMatrix(window.getComputedStyle(state.turn).transform);
+    angle = Math.max(-90, Math.min(90, Math.atan2(matrix.m31, matrix.m11) * 180 / Math.PI));
+  } catch (error) { /* An untransformed card starts at zero. */ }
+  savePopupCardScroll_(state);
+  cancelPopupCardTurn_(state);
+  const generation = state.generation;
+  const isCurrent = () => popupCardFlip_ === state && state.generation === generation;
+  state.targetBack = showBack;
+  if (state.turn.contains(document.activeElement)) panel.focus({ preventScroll: true });
+  if (showBack) updatePopupCardBack_(state.book);
+  if (shouldReducePopupCardMotion_() || typeof state.turn.animate !== 'function') {
+    finishPopupCardTurn_(state, showBack);
+    return;
   }
-  const incoming = showBack ? state.back : state.front;
-  const outgoing = showBack ? state.front : state.back;
-  incoming.inert = false;
-  incoming.setAttribute('aria-hidden', 'false');
-  state.turn.classList.toggle('is-back', showBack);
-  panel.classList.toggle('popup-card-is-back', showBack);
-  const focus = showBack ? state.back.querySelector('[data-popup-card-front]') : info.querySelector('[data-popup-card-back]');
-  focus?.focus({ preventScroll: true });
-  outgoing.inert = true;
-  outgoing.setAttribute('aria-hidden', 'true');
-  if (!showBack && state.frontScroll) {
-    [panel.scrollTop, info.scrollTop] = state.frontScroll;
+  state.turning = true;
+  const current = state.showingBack ? state.back : state.front;
+  current.inert = true;
+  current.setAttribute('aria-hidden', 'true');
+  if (state.showingBack !== showBack) {
+    const edge = showBack ? 90 : -90;
+    if (!await animatePopupCardHalf_(state, angle, edge, Math.abs(edge - angle) * 2, generation, 'ease-in') || !isCurrent()) return;
+    showPopupCardFace_(state, showBack, true);
+    if (!await animatePopupCardHalf_(state, -edge, 0, 180, generation, 'ease-out') || !isCurrent()) return;
+  } else {
+    if (!await animatePopupCardHalf_(state, angle, 0, Math.abs(angle) * 2, generation, 'ease-out') || !isCurrent()) return;
   }
+  state.turning = false;
+  showPopupCardFace_(state, showBack, true);
 }
 
 function updatePopupCardBack_(book) {
@@ -2540,6 +2647,7 @@ function updatePopupCardBack_(book) {
   const author = state.back.querySelector('.popup-card-back-author');
   author.title = author.textContent = hasDisplayValue_(book.author) ? book.author : '著者未登録';
   const summary = state.back.querySelector('.popup-card-summary');
+  const summaryScroll = state.back.hidden ? state.backScroll || 0 : summary.scrollTop;
   const retryHadFocus = summary.contains(document.activeElement);
   const stale = state.revision !== String(currentDatasetRevision || '');
   state.back.querySelector('[data-popup-card-prev]').hidden = popupIndex <= 0;
@@ -2550,6 +2658,8 @@ function updatePopupCardBack_(book) {
     : hasDisplayValue_(book.summary) ? book.summary
       : book.detailLoaded === false ? book.detailError || 'あらすじを読み込んでいます。'
         : 'あらすじは未登録です。';
+  state.backScroll = summaryScroll;
+  if (!state.back.hidden) summary.scrollTop = summaryScroll;
   if (!stale && book.detailLoaded === false && book.detailError) {
     const retry = document.createElement('button');
     retry.type = 'button';
@@ -2574,7 +2684,8 @@ function mountPopupCardFlip_(book) {
     turn.className = 'popup-card-turn';
     const front = document.createElement('div');
     front.className = 'popup-card-front';
-    front.append(...panel.childNodes);
+    const close = document.getElementById('image-popup-close');
+    front.append(...Array.from(panel.childNodes).filter(child => child !== close));
     const body = document.createElement('div');
     body.id = 'popup-card-front-body';
     body.className = 'popup-card-front-body';
@@ -2582,12 +2693,12 @@ function mountPopupCardFlip_(book) {
     front.appendChild(body);
     const back = document.createElement('div');
     back.className = 'popup-card-back';
+    back.hidden = true;
     back.inert = true;
     back.setAttribute('aria-hidden', 'true');
     back.innerHTML = `
       <div class="popup-card-back-nav">
         <button type="button" class="popup-card-action" data-popup-card-front>本の情報に戻る</button>
-        <button type="button" class="popup-card-action popup-card-close" data-popup-card-close aria-label="閉じる">×</button>
       </div>
       <div class="popup-card-back-identity">
         <div class="popup-card-back-title"></div>
@@ -2602,9 +2713,10 @@ function mountPopupCardFlip_(book) {
     turn.append(front, back);
     panel.appendChild(turn);
     panel.classList.add('popup-card-enabled');
-    popupCardFlip_ = { identity, revision: String(book.seriesCountRevision ?? currentDatasetRevision ?? ''), book, turn, front, back };
+    popupCardFlip_ = { identity, revision: String(book.seriesCountRevision ?? currentDatasetRevision ?? ''), book, turn, front, back,
+      generation: 0, animation: null, turning: false, showingBack: false, targetBack: false };
+    bindPopupCardMotion_();
     back.querySelector('[data-popup-card-front]').onclick = () => turnPopupCard_(false);
-    back.querySelector('[data-popup-card-close]').onclick = () => document.getElementById('image-popup-close').onclick();
     back.querySelector('[data-popup-card-prev]').onclick = () => popupMove(-1);
     back.querySelector('[data-popup-card-next]').onclick = () => popupMove(1);
   }
@@ -2624,8 +2736,9 @@ document.addEventListener('shumi-library-local-index-ready', function() {
 });
 
 function showPopup(book, index, dataArr, seriesContext, options) {
-  const similarScroll = isBookPopupOpen_() && similarBookIdentity_(popupData[popupIndex]) === similarBookIdentity_(book)
-    ? similarPopupScroll_() : null;
+  const sameCard = popupCardFlip_ && popupCardFlip_.identity === similarBookIdentity_(book);
+  const similarScroll = isBookPopupOpen_() && sameCard
+    ? popupCardFlip_.front.hidden ? popupCardFlip_.frontScroll : similarPopupScroll_() : null;
   const popupDisclosures = similarScroll ? captureDiscoveryPopupDisclosures_() : null;
   const similarFocus = similarScroll && document.activeElement;
   const similarFocusSelector = similarFocus && similarFocus.matches('.popup-discovery-book')
@@ -2778,7 +2891,8 @@ function showPopup(book, index, dataArr, seriesContext, options) {
   bindSimilarBooks_(renderBook);
   if (similarScroll) {
     restoreDiscoveryPopupDisclosures_(popupDisclosures);
-    restoreSimilarPopupScroll_(similarScroll);
+    if (popupCardFlip_ && popupCardFlip_.front.hidden) popupCardFlip_.frontScroll = similarScroll;
+    else restoreSimilarPopupScroll_(similarScroll);
   }
   if (similarFocusSelector) {
     const focusTarget = info.querySelector(similarFocusSelector);
