@@ -270,6 +270,211 @@ function appendSummaryAccordion_(chipWrap, book) {
   chipWrap.insertAdjacentElement('afterend', summaryText);
 }
 
+function createSearchCardTurnButton_(label) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'search-card-action search-card-turn-button';
+  button.innerHTML = `${label} <span aria-hidden="true">↻</span>`;
+  return button;
+}
+
+function enableSearchResultCardBack_(card, book, options) {
+  const opt = options || {};
+  const sourceRevision = String(opt.series?.seriesCountRevision ?? book.seriesCountRevision ?? currentDatasetRevision ?? '');
+  const title = opt.series ? getSearchResultSeriesTitle_(opt.series) : book.title || '(タイトルなし)';
+  const turn = document.createElement('div');
+  turn.className = 'search-card-turn';
+  const front = document.createElement('div');
+  front.className = 'search-card-front';
+  front.append(...card.childNodes);
+  turn.appendChild(front);
+  card.appendChild(turn);
+  card.classList.add('search-card-flip');
+
+  const cue = front.querySelector('.book-open-cue');
+  const actions = document.createElement('div');
+  actions.className = 'search-card-front-actions';
+  const openBack = createSearchCardTurnButton_('裏面');
+  openBack.setAttribute('aria-label', `${title}の裏面を表示`);
+  cue.before(actions);
+  actions.append(cue, openBack);
+
+  let back;
+  function returnToFront() {
+    front.inert = false;
+    card.classList.remove('is-flipped');
+    openBack.focus({ preventScroll: true });
+    back.face.inert = true;
+  }
+
+  openBack.onclick = function(event) {
+    event.stopPropagation();
+    if (!back) {
+      back = createSearchResultCardBack_(book, title, opt, returnToFront, sourceRevision);
+      turn.appendChild(back.face);
+      card.classList.add('has-card-back');
+      back.load();
+    }
+    back.checkRevision();
+    back.face.inert = false;
+    card.classList.add('is-flipped');
+    back.returnButton.focus({ preventScroll: true });
+    front.inert = true;
+  };
+  return front;
+}
+
+function createSearchResultCardBack_(book, title, options, returnToFront, sourceRevision) {
+  const face = document.createElement('div');
+  face.className = 'search-card-back';
+  face.inert = true;
+  face.innerHTML = `
+    <div class="search-card-back-nav"></div>
+    <div class="search-card-back-identity">
+      <div class="search-card-back-title"></div>
+      <div class="search-card-back-author"></div>
+      <div class="search-card-back-shelf"></div>
+    </div>
+    <div class="search-card-back-volume"></div>
+    <div class="search-card-back-content" role="region" aria-label="あらすじ" tabindex="0">
+      <div class="search-card-back-summary" aria-live="polite"></div>
+    </div>
+  `;
+
+  const nav = face.querySelector('.search-card-back-nav');
+  const content = face.querySelector('.search-card-back-content');
+  const heading = face.querySelector('.search-card-back-title');
+  const author = face.querySelector('.search-card-back-author');
+  const shelf = face.querySelector('.search-card-back-shelf');
+  const volumeControl = face.querySelector('.search-card-back-volume');
+  const summary = face.querySelector('.search-card-back-summary');
+  const returnButton = createSearchCardTurnButton_('表面');
+  returnButton.setAttribute('aria-label', `${title}の表面に戻る`);
+  returnButton.onclick = function(event) {
+    event.stopPropagation();
+    returnToFront();
+  };
+  const mapButton = document.createElement('button');
+  mapButton.type = 'button';
+  mapButton.className = 'search-card-action';
+  mapButton.textContent = '棚マップ';
+  mapButton.setAttribute('aria-haspopup', 'dialog');
+  nav.append(returnButton, mapButton);
+
+  let detailRequest = 0;
+  function showBookIdentity(selectedBook, selectedTitle) {
+    heading.title = heading.textContent = selectedTitle;
+    author.title = author.textContent = hasDisplayValue_(selectedBook.author) ? String(selectedBook.author).trim() : '';
+  }
+
+  function showLocation(selectedBook) {
+    mapButton.hidden = !selectedBook || !canShowBookLocationShelfMap_(selectedBook);
+    mapButton.onclick = mapButton.hidden ? null : () => {
+      if (checkRevision()) openBookLocationShelfMap_(selectedBook, mapButton);
+    };
+    shelf.textContent = selectedBook && mapButton.hidden ? `所在棚 ${formatShelfLabel_(selectedBook) || '未登録'}` : '';
+    shelf.title = shelf.textContent;
+  }
+
+  function showSummary(text, retryLoad) {
+    const hadRetryFocus = summary.contains(document.activeElement);
+    if (hadRetryFocus) content.focus({ preventScroll: true });
+    summary.textContent = text;
+    if (!retryLoad) return;
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'search-card-action search-card-retry';
+    retry.textContent = '再読み込み';
+    retry.onclick = retryLoad;
+    summary.appendChild(retry);
+  }
+
+  function checkRevision() {
+    if (sourceRevision === String(currentDatasetRevision || '')) return true;
+    detailRequest += 1;
+    if (bookLocationShelfMapOpener_ === mapButton) closeBookLocationShelfMap_();
+    const hadFocus = face.contains(document.activeElement);
+    showLocation(null);
+    volumeControl.replaceChildren();
+    showSummary('蔵書情報が更新されました。もう一度検索してください。');
+    if (hadFocus) returnButton.focus({ preventScroll: true });
+    return false;
+  }
+  face.addEventListener('search-card-revision-check', checkRevision);
+
+  function loadVolume(selectedBook, index, books) {
+    if (!checkRevision()) return;
+    const request = ++detailRequest;
+    content.scrollTop = 0;
+    showBookIdentity(selectedBook, selectedBook.title || title);
+    showLocation(selectedBook);
+    if (hasDisplayValue_(selectedBook.summary) || !shouldFetchDeferredBookDetails_(selectedBook, { force: true })) {
+      showSummary(hasDisplayValue_(selectedBook.summary) ? selectedBook.summary : 'あらすじは未登録です。');
+      return;
+    }
+
+    showSummary('あらすじを読み込んでいます。');
+    fetchDeferredBookDetails_(selectedBook, index, books, null, {
+      onDone(detail) {
+        if (request !== detailRequest || !face.isConnected || !checkRevision()) return;
+        if (detail) {
+          showBookIdentity(detail, detail.title || title);
+          showLocation(detail);
+          showSummary(hasDisplayValue_(detail.summary) ? detail.summary : 'あらすじは未登録です。');
+        } else {
+          showSummary(selectedBook.detailError || 'あらすじを取得できませんでした。', () => loadVolume(selectedBook, index, books));
+        }
+      }
+    });
+  }
+
+  function loadSeries() {
+    if (!checkRevision()) return;
+    const group = options.series;
+    showBookIdentity(book, title);
+    showLocation(null);
+    showSummary('所蔵巻を読み込んでいます。');
+    fetchSeriesBooks_(group.key || book.seriesKeyAuto, getExpectedSeriesBooksCount_(book, group), function(books) {
+      if (!face.isConnected || !checkRevision()) return;
+      const items = sortSeriesBooksForDisplay_(books);
+      const label = document.createElement('label');
+      label.textContent = '巻を選ぶ';
+      const select = document.createElement('select');
+      items.forEach((item, index) => {
+        const option = document.createElement('option');
+        option.value = index;
+        const volume = getSeriesVolumeLabel_(item);
+        option.textContent = volume === item.title ? volume : `${volume} ${item.title}`;
+        select.appendChild(option);
+      });
+      select.selectedIndex = Math.max(0, items.findIndex(item => isCurrentSeriesBook_(book, item)));
+      select.onchange = function() {
+        const index = select.selectedIndex;
+        if (items[index]) loadVolume(items[index], index, items);
+      };
+      label.appendChild(select);
+      volumeControl.replaceChildren(label);
+      select.onchange();
+    }, function() {
+      if (!face.isConnected || !checkRevision()) return;
+      showSummary('所蔵巻を取得できませんでした。', loadSeries);
+    });
+  }
+
+  return {
+    face,
+    returnButton,
+    checkRevision,
+    load: options.series ? loadSeries : () => loadVolume(book, options.index, options.books)
+  };
+}
+
+document.addEventListener('shumi-library-local-index-ready', function() {
+  document.querySelectorAll('.search-card-back').forEach(face => {
+    face.dispatchEvent(new Event('search-card-revision-check'));
+  });
+});
+
 function appendPopupSummaryAccordion_(container, book) {
   if (!container || !book) return;
   if (!hasDisplayValue_(book.summary)) {
