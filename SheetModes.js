@@ -6,9 +6,8 @@ const LIBRARY_MODE_COMMANDS_ = ['ISBN入力モード', '入力モード終了', 
 
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('図書館')
-    .addItem('A1の操作を有効にする（初回設定）', 'setupLibraryModeControls_')
-    .addSeparator()
     .addItem('ISBN入力モード', 'startLibraryInputFromMenu_')
+    .addItem('新刊登録後処理', 'enrichNewBooksAfterImport')
     .addItem('入力モード終了', 'finishLibraryInputFromMenu_')
     .addItem('Filter初期化', 'resetLibraryFilterFromMenu_')
     .addSeparator()
@@ -17,6 +16,7 @@ function onOpen() {
     .addToUi();
 }
 
+// Manual setup for a spreadsheet copy or a missing installable edit trigger.
 function setupLibraryModeControls_() {
   const ss = SpreadsheetApp.getActive();
   // Requires the bound spreadsheet UI, never a public Web App/API entry point.
