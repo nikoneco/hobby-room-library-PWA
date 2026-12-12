@@ -6,15 +6,7 @@ const root = path.resolve(__dirname, '..');
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 
 // Evaluate the actual generator without writing generated docs or using a network.
-const build = read('tools/build-pages.js');
-const start = build.indexOf('function writeGasRunShim() {');
-const end = build.indexOf('function writePwaClient()', start);
-assert(start >= 0 && end > start, 'JSONP generator boundary exists');
-let fixtureShim;
-vm.runInNewContext(build.slice(start, end) + '\nwriteGasRunShim();', {
-  root, fs: { readFileSync: fs.readFileSync, writeFileSync(file, content) { fixtureShim = content; } }, path,
-  jsDir: '/fixture', gasEndpoint: 'https://example.invalid/exec'
-});
+const fixtureShim = require('./page-sources').gasRunShimSource('https://example.invalid/exec');
 assert(fixtureShim.includes('ShumiLibraryBookDetailApi'));
 
 // Reuse the existing simulated DOM/timers; production modal and shim remain intact.

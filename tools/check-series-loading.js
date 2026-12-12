@@ -77,7 +77,7 @@ function harness() {
     };
   })();`), c);
   c.google = window.google;
-  ['state', 'images', 'search', 'render', 'shelf', 'modal'].forEach(name => vm.runInContext(read('script.' + name + '.js.html')
+  ['state', 'images', 'search', 'render', 'shelf', 'modal'].forEach(name => vm.runInContext(require('./client-sources').readClientScript('script.' + name + '.js.html')
     .replace(/^\s*<script>\s*/, '').replace(/\s*<\/script>\s*$/, ''), c));
   ['prioritizeBookDetailPrefetch_', 'clearPopupTouchHandlers_', 'focusPopupIfNeeded_',
     'setShelfPopupPerformanceMode_', 'resumeBookDetailPrefetchQueue_'].forEach(name => { c[name] = () => {}; });
@@ -127,6 +127,70 @@ for (const [key, , titles] of seriesFixtures) {
     result[0].books[0].title = 'Caller edit';
   }
   assert.equal(booksFor(h, key)[0].title, titles[0], 'caller mutations never corrupt the index/cache');
+}
+
+// Both lists should return to the last detail, even if it changed by swipe
+// and the books have since been sorted, cloned or loaded again after an error.
+for (const entry of ['search', 'detail']) {
+  const h = harness(); h.activate();
+  const items = booksFor(h), sourceBook = items[0], lastBook = { ...items[2] };
+  const group = { key: sourceBook.seriesKeyAuto, books: [sourceBook], ownedCount: items.length };
+  const series = { sourceBook, items, returnContext: { index: 7, data: [sourceBook] } };
+  if (entry === 'search') Object.assign(series, { kind: 'search-result', group });
+  const direct = h.c.buildPopupActionsHtml(lastBook, null);
+  const fromSeries = h.c.buildPopupActionsHtml(lastBook, series);
+  assert.match(direct, /このシリーズを見る（4冊）/);
+  assert.doesNotMatch(direct, /シリーズ一覧へ戻る/);
+  assert.match(fromSeries, /シリーズ一覧へ戻る/);
+  assert.doesNotMatch(fromSeries, /このシリーズを見る/);
+  assert.match(fromSeries, /Googleで新刊検索/);
+
+  const info = h.document.getElementById('image-popup-info');
+  const create = h.document.createElement;
+  let focused, centered, buttons, opened;
+  const button = () => Object.assign(create(), {
+    isConnected: true,
+    setAttribute(name, value) { this[name] = value; },
+    focus(options) { assert(options.preventScroll); focused = this; },
+    scrollIntoView(options) { assert.equal(options.inline, 'center'); assert.equal(options.block, 'center'); centered = this; }
+  });
+  h.document.createElement = tag => tag === 'button' ? button() : create(tag);
+  h.document.createDocumentFragment = create;
+  info.querySelector = selector => selector === '.search-result-series-list' ? {
+    appendChild(fragment) { this.children = buttons = fragment.children; }
+  } : null;
+  info.querySelectorAll = selector => selector === '.series-list-item'
+    ? (buttons = items.map(button)) : [];
+  h.c.setupBookImageElement_ = () => {};
+  h.c.showPopup = (...args) => { opened = args; };
+  h.window.seriesFixture.setFreshness('failed');
+  h.c.setPopupModalOpen_(true);
+  h.c.attachPopupActionHandlers(lastBook, series);
+  h.nodes.get('popup-series-back-btn').onclick({ stopPropagation() {} });
+  if (entry === 'search') {
+    h.reply(h.requests[0], null, 'retry');
+    h.nodes.get('series-panel-retry').onclick();
+    h.reply(h.requests[1], items);
+    assert.equal(buttons.filter(b => b['aria-current'] === 'true' && b.classList.contains('is-current')).length, 1);
+    assert.equal(buttons[1]['aria-current'], 'true');
+    assert.equal(buttons[1].title, lastBook.title);
+  } else {
+    assert.match(info.innerHTML, /series-list-item is-current" aria-current="true" data-series-index="1"/);
+  }
+  h.advance(16);
+  assert.equal(focused, buttons[1]);
+  assert.equal(centered, buttons[1]);
+  if (entry === 'detail') {
+    h.nodes.get('series-panel-back-detail').onclick({ stopPropagation() {} });
+    assert.equal(opened[0], sourceBook, 'the original entry point is preserved separately');
+    assert.equal(opened[1], series.returnContext.index);
+  }
+  focused = centered = null;
+  h.c.returnToPopupSeriesPanel_(lastBook, series);
+  h.c.setPopupModalOpen_(false);
+  h.advance(16);
+  assert.equal(focused, null, 'closing before the animation frame cancels focus');
+  assert.equal(centered, null, 'closing before the animation frame cancels scrolling');
 }
 
 const fallbackCases = [

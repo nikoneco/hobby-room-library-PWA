@@ -25,7 +25,7 @@ const pwaCssForMenu = read(path.join(docs, 'assets', 'css', 'pwa.css'));
 const pwaClientForMenu = read(path.join(docs, 'assets', 'js', 'pwa-client.js'));
 const shelfClientForMenu = read(path.join(docs, 'assets', 'js', 'script.shelf.js'));
 const serverSource = read(path.join(root, 'Webアプリ.js'));
-const buildPagesSource = read(path.join(root, 'tools', 'build-pages.js'));
+const shimTemplate = require('./page-sources').readPage('gas-run-shim.js');
 const gasRunShimAssetMatch = index.match(/\.\/assets\/js\/(gas-run-shim\.[0-9a-f]{10}\.js)/);
 
 [
@@ -244,7 +244,7 @@ const buildScript = read(path.join(root, 'tools', 'build-pages.js'));
 assert(buildScript.includes("crypto.createHash('sha256')"), 'build script hashes app shell for service worker cache');
 assert(buildScript.includes('buildAppShellCacheName_'), 'build script derives service worker cache name from app shell');
 assert(buildScript.includes("const CACHE_PREFIX = 'shumi-library-pwa-'"), 'build script emits app-scoped cache cleanup');
-assert(buildScript.includes('validateShell_'), 'build script emits snapshot validation');
+assert(require('./page-sources').readPage('service-worker.js').includes('validateShell_'), 'build script emits snapshot validation');
 
 const pwaCss = read(path.join(docs, 'assets', 'css', 'pwa.css'));
 const nightCss = read(path.join(docs, 'assets', 'css', 'style.night-library.css'));
@@ -406,7 +406,7 @@ assert(gasRunShim.includes("window.addEventListener('online'"), 'Pages client ch
 assert(gasRunShim.includes('LOCAL_INDEX_CHECK_INTERVAL_MS'), 'Pages client periodically checks the local index while active');
 assert(gasRunShim.includes('const LOCAL_INDEX_SCHEMA_VERSION = 7'), 'Pages client invalidates the previous local-index schema');
 const serverIndexVersion = Number((serverSource.match(/LOCAL_LIBRARY_INDEX_VERSION_\s*=\s*(\d+)/) || [])[1]);
-const pagesIndexVersion = Number((buildPagesSource.match(/LOCAL_INDEX_SCHEMA_VERSION\s*=\s*(\d+)/) || [])[1]);
+const pagesIndexVersion = Number((shimTemplate.match(/LOCAL_INDEX_SCHEMA_VERSION\s*=\s*(\d+)/) || [])[1]);
 assert(serverIndexVersion === pagesIndexVersion && serverIndexVersion === 7, 'GAS and Pages use the same series-order-aware local-index schema');
 assert(gasRunShim.includes("'detailMedia'"), 'Pages JSONP and local-search shim forwards the media filter');
 assert(gasRunShim.includes('genres.media.includes(criteria.media)'), 'Pages local search applies the media filter');

@@ -20,8 +20,7 @@ const modernModalStyleSource = fs.readFileSync(path.join(root, 'style.modern-mod
 const modernShelfStyleSource = fs.readFileSync(path.join(root, 'style.modern-shelf.css.html'), 'utf8');
 const buildPagesSource = fs.readFileSync(path.join(root, 'tools', 'build-pages.js'), 'utf8');
 const clientScriptSources = clientScriptFiles
-  .map(fileName => fs
-    .readFileSync(path.join(root, fileName), 'utf8')
+  .map(fileName => require('./client-sources').readClientScript(fileName)
     .replace(/^\s*<script>\s*/, '')
     .replace(/\s*<\/script>\s*$/, ''));
 const matcherServer = vm.createContext({});
@@ -376,7 +375,7 @@ assert(
     buildPagesSource.includes('PWA_REMOVE_START:series-status-home') &&
     buildPagesSource.includes('id="pwaSeriesStatusEntry"') &&
     buildPagesSource.includes('data-action="series-status"') &&
-    buildPagesSource.includes("setSettingsOpen_(false);") &&
+    require('./page-sources').readPage('pwa-client.js').includes("setSettingsOpen_(false);") &&
     clientScriptSources[clientScriptFiles.indexOf('script.shelf.js.html')].includes('function showSeriesInventoryStatus()') &&
     clientScriptSources[clientScriptFiles.indexOf('script.shelf.js.html')].includes('シリーズ所蔵状況') &&
     modernShelfStyleSource.includes('.series-status-view'),
@@ -1199,7 +1198,7 @@ assertEqual(sandbox.getSearchStatusCountText_(), '1シリーズ・7冊', 'search
 
 {
   const modalSource = clientScriptSources[clientScriptFiles.indexOf('script.modal.js.html')];
-  const searchSeriesStart = modalSource.indexOf('function showSearchResultSeriesPanel_(group)');
+  const searchSeriesStart = modalSource.indexOf('function showSearchResultSeriesPanel_(group, returnBook)');
   const nextSeriesFunction = modalSource.indexOf('function showSeriesPanel(', searchSeriesStart);
   const searchSeriesSource = searchSeriesStart >= 0 && nextSeriesFunction > searchSeriesStart
     ? modalSource.slice(searchSeriesStart, nextSeriesFunction)
@@ -1214,7 +1213,7 @@ assertEqual(sandbox.getSearchStatusCountText_(), '1シリーズ・7冊', 'search
   );
   assert(
     modalSource.includes("seriesContext.kind === 'search-result'") &&
-      modalSource.includes('showSearchResultSeriesPanel_(seriesContext.group);'),
+      modalSource.includes('showSearchResultSeriesPanel_(seriesContext.group, book);'),
     'book detail returns to the full series popup opened from search'
   );
 }

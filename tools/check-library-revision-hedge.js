@@ -6,15 +6,7 @@ const root = path.resolve(__dirname, '..');
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 
 // Execute the actual shim generator without writing docs or calling any endpoint.
-const build = read('tools/build-pages.js');
-const start = build.indexOf('function writeGasRunShim() {');
-const end = build.indexOf('function writePwaClient()', start);
-assert(start >= 0 && end > start);
-let fixtureShim;
-vm.runInNewContext(build.slice(start, end) + '\nwriteGasRunShim();', {
-  root, fs: { readFileSync: fs.readFileSync, writeFileSync(file, content) { fixtureShim = content; } }, path,
-  jsDir: '/fixture', gasEndpoint: 'https://example.invalid/exec'
-});
+let fixtureShim = require('./page-sources').gasRunShimSource('https://example.invalid/exec');
 // Expose private entry points only to the VM, following the series-loading fixture.
 fixtureShim = fixtureShim.replace(/\}\)\(\);\s*$/, `
   window.revisionFixture = {

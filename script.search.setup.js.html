@@ -1,0 +1,259 @@
+<script>
+let popupIndex = 0;
+let popupData = [];
+let popupSeriesContext = null;
+
+let SUGGEST_DATA = { titles: [], yomis: [], authors: [] };
+let normalizedSuggestionCache_ = null;
+let ADVANCED_OPTIONS = {
+  publishers: [],
+  storyGenres: [],
+  themeGenres: [],
+  moodGenres: [],
+  statusGenres: [],
+  mediaGenres: [],
+  releaseYears: []
+};
+
+let currentSuggestList = {
+  keyword: [],
+  detailTitle: []
+};
+let currentSuggestIndex = {
+  keyword: -1,
+  detailTitle: -1
+};
+let searchStatusState = {
+  visible: false,
+  mode: 'none',
+  resultCount: 0,
+  chips: [],
+  removingChipKey: '',
+  message: '',
+  seriesGroupCount: 0,
+  params: null
+};
+let searchPreviewState_ = null;
+let submittedSearchParams_ = null;
+let advancedSearchSession_ = null;
+
+let PREVIEW_INDEX = [];
+let PREVIEW_INDEX_READY = false;
+let PREVIEW_COUNT_REQUEST_SEQ = 0;
+let PREVIEW_COUNT_DEBOUNCE_TIMER = null;
+let QUICK_BROWSE_COUNTS = null;
+let quickBrowseCandidateCache = null;
+let quickBrowseLastSignature = '';
+let appliedLocalSearchMetadata = null;
+let discoverySource = null;
+let localBookshelfSnapshot = null;
+const BOOKSHELF_INDEX_WAIT_MS_ = 1500;
+
+const QUICK_BROWSE_CONFIG = [
+  {
+    field: 'detailMedia',
+    source: 'mediaGenres',
+    genreKey: 'media',
+    label: '媒体'
+  },
+  {
+    field: 'detailMood',
+    source: 'moodGenres',
+    genreKey: 'mood',
+    label: '雰囲気'
+  },
+  {
+    field: 'detailTheme',
+    source: 'themeGenres',
+    genreKey: 'theme',
+    label: '題材'
+  },
+  {
+    field: 'detailStory',
+    source: 'storyGenres',
+    genreKey: 'story',
+    label: 'ストーリー'
+  },
+  {
+    field: 'detailStatus',
+    source: 'statusGenres',
+    genreKey: 'status',
+    label: '状況'
+  }
+];
+
+function hiraToKana(str) {
+  return (str || '').replace(/[\u3041-\u3096]/g, function(match) {
+    return String.fromCharCode(match.charCodeAt(0) + 0x60);
+  });
+}
+
+function normalizeKana(str) {
+  return String(str || '').normalize("NFKC").toLowerCase()
+    .replace(/[\u30a1-\u30f6]/g, function(match) {
+      return String.fromCharCode(match.charCodeAt(0) - 0x60);
+    })
+    .replace(/[\s【】「」『』（）()・:：\-–—~～・,，.。！？!?[\]{}]/g, '');
+}
+
+// K列はパイプで明示された人物だけを分ける。旧データの句読点などは名前の一部。
+function parseBookContributors_(value) {
+  const seen = new Set();
+  return String(value == null ? '' : value).split('|').map(name => name.trim()).filter(name => {
+    if (!name) return false;
+    const key = normalizeKana(name) || name;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function normalizeContributorSuggestions_(data) {
+  const source = data || getEmptySuggestData_();
+  return Object.assign({}, source, {
+    authors: Array.from(new Set((Array.isArray(source.authors) ? source.authors : [])
+      .flatMap(parseBookContributors_)))
+  });
+}
+
+const SEARCH_CONDITION_KEYS = [
+  'keyword',
+  'detailTitle',
+  'detailYomi',
+  'detailAuthor',
+  'detailPublisher',
+  'detailMedia',
+  'detailStory',
+  'detailTheme',
+  'detailMood',
+  'detailStatus',
+  'detailReleasedFromYear',
+  'detailReleasedFromMonth',
+  'detailReleasedToYear',
+  'detailReleasedToMonth'
+];
+
+const ADVANCED_SEARCH_CONDITION_KEYS = SEARCH_CONDITION_KEYS.filter(key => key !== 'keyword');
+
+function createEmptySearchParams_() {
+  return SEARCH_CONDITION_KEYS.reduce((params, key) => {
+    params[key] = '';
+    return params;
+  }, {});
+}
+
+function normalizeSearchParams_(params) {
+  const source = params || {};
+  return SEARCH_CONDITION_KEYS.reduce((normalized, key) => {
+    normalized[key] = String(source[key] || '').trim();
+    return normalized;
+  }, {});
+}
+
+function buildClientSearchCriteria_(params) {
+  const normalized = normalizeSearchParams_(params);
+  const matcher = window.ShumiLibrarySearchMatcher;
+  return {
+    params: normalized,
+    matchKeyword: matcher.prepareKeyword(normalized.keyword),
+    matchTitle: matcher.prepareTitle(normalized.detailTitle),
+    matchYomi: matcher.prepareTitle(normalized.detailYomi),
+    nAuthor: normalizeKana(normalized.detailAuthor),
+    selectedPublisher: normalized.detailPublisher,
+    selectedMedia: normalized.detailMedia,
+    selectedStory: normalized.detailStory,
+    selectedTheme: normalized.detailTheme,
+    selectedMood: normalized.detailMood,
+    selectedStatus: normalized.detailStatus,
+    fromYm: normalizeReleasedYmClient_(
+      normalized.detailReleasedFromYear,
+      normalized.detailReleasedFromMonth,
+      true
+    ),
+    toYm: normalizeReleasedYmClient_(
+      normalized.detailReleasedToYear,
+      normalized.detailReleasedToMonth,
+      false
+    )
+  };
+}
+
+function getDefaultPreviewIndexItem_() {
+  return {
+    title: '',
+    yomi: '',
+    author: '',
+    searchKey: '',
+    publisher: '',
+    releasedYm: 0,
+    genres: { story: [], theme: [], mood: [], status: [], media: [] }
+  };
+}
+
+function hasGenreSearchCriteria_(criteria) {
+  const c = criteria || {};
+  return Boolean(
+    String(c.selectedStory || '').trim() ||
+    String(c.selectedTheme || '').trim() ||
+    String(c.selectedMood || '').trim() ||
+    String(c.selectedStatus || '').trim() ||
+    String(c.selectedMedia || '').trim()
+  );
+}
+
+function hasExplicitSensitiveGenreSearch_(criteria) {
+  const c = criteria || {};
+  return String(c.selectedTheme || '').trim() === SENSITIVE_THEME_NAME;
+}
+
+function isSensitiveSearchIndexItem_(idx) {
+  if (idx && idx.isSensitive === true) return true;
+
+  const genres = idx && idx.genres ? idx.genres : {};
+  return ['story', 'theme', 'mood', 'status', 'media'].some(category => {
+    const values = Array.isArray(genres[category]) ? genres[category] : [];
+    return values.some(value => String(value || '').trim() === SENSITIVE_THEME_NAME);
+  });
+}
+
+function matchesSensitiveGenrePolicy_(idx, criteria) {
+  if (!isSensitiveSearchIndexItem_(idx)) return true;
+  if (!hasGenreSearchCriteria_(criteria)) return true;
+  return hasExplicitSensitiveGenreSearch_(criteria);
+}
+
+function matchesSearchCriteria_(idx, criteria) {
+  const item = idx || getDefaultPreviewIndexItem_();
+  const c = criteria || buildClientSearchCriteria_({});
+
+  if ((c.matchKeyword && !c.matchKeyword(item)) ||
+      (c.matchTitle && !c.matchTitle(item)) ||
+      (c.matchYomi && !c.matchYomi(item))) return false;
+  const authorMatch = !c.nAuthor || (item.author && item.author.includes(c.nAuthor)) ||
+    (Array.isArray(item.contributors) && item.contributors.some(name => name.includes(c.nAuthor)));
+  const publisherMatch = !c.selectedPublisher || item.publisher === c.selectedPublisher;
+  const storyMatch = !c.selectedStory || (item.genres.story || []).includes(c.selectedStory);
+  const themeMatch = !c.selectedTheme || (item.genres.theme || []).includes(c.selectedTheme);
+  const moodMatch = !c.selectedMood || (item.genres.mood || []).includes(c.selectedMood);
+  const statusMatch = !c.selectedStatus || (item.genres.status || []).includes(c.selectedStatus);
+  const mediaMatch = !c.selectedMedia || (item.genres.media || []).includes(c.selectedMedia);
+  const sensitiveGenreMatch = matchesSensitiveGenrePolicy_(item, c);
+
+  const releasedYm = Number(item.releasedYm || 0);
+  const releasedFromMatch = !c.fromYm || (releasedYm && releasedYm >= c.fromYm);
+  const releasedToMatch = !c.toYm || (releasedYm && releasedYm <= c.toYm);
+
+  return Boolean(
+    authorMatch &&
+    publisherMatch &&
+    storyMatch &&
+    themeMatch &&
+    moodMatch &&
+    statusMatch &&
+    mediaMatch &&
+    sensitiveGenreMatch &&
+    releasedFromMatch &&
+    releasedToMatch
+  );
+}
+</script>

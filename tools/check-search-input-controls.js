@@ -29,7 +29,7 @@ document = {
   querySelectorAll: selector => selector === '[data-action]' ? submitButtons : []
 };
 const c = vm.createContext({ document, window: {}, Event, Date: { now: () => now }, console, setTimeout: fn => timers.push(fn) });
-const source = fs.readFileSync(path.join(root, 'script.search.js.html'), 'utf8').replace(/^\s*<script>\s*/, '').replace(/\s*<\/script>\s*$/, '');
+const source = require('./client-sources').readClientScript('script.search.js.html').replace(/^\s*<script>\s*/, '').replace(/\s*<\/script>\s*$/, '');
 vm.runInContext(source, c);
 c.search = () => { searches++; };
 c.hideAllSuggest = () => ['keyword-suggest', 'detailTitle-suggest'].forEach(id => { nodes.get(id).style.display = 'none'; });

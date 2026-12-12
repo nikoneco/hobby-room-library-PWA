@@ -1,16 +1,9 @@
-const fs = require('node:fs');
-const path = require('node:path');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-const root = path.resolve(__dirname, '..');
-const build = fs.readFileSync(path.join(root, 'tools/build-pages.js'), 'utf8');
-const generated = {};
-for (const [name, next] of [['writeGasRunShim', 'writePwaClient'], ['writePwaClient', 'writePwaFiles']]) {
-  vm.runInNewContext(build.slice(build.indexOf('function ' + name + '()'), build.indexOf('function ' + next + '()')) + '\n' + name + '();', {
-    root, fs: { readFileSync: fs.readFileSync, writeFileSync(file, content) { generated[path.basename(file)] = content; } },
-    path, jsDir: '/fixture', gasEndpoint: 'https://example.invalid/exec'
-  });
-}
+const generated = {
+  'gas-run-shim.js': require('./page-sources').gasRunShimSource('https://example.invalid/exec'),
+  'pwa-client.js': require('./page-sources').readPage('pwa-client.js')
+};
 const KEY = 'shumiLibrary.searchPerf.v1';
 function harness(enabled = true, stored = []) {
   let now = 0, sequence = 0, mutations = 0, writes = 0;

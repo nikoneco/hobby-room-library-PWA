@@ -397,9 +397,7 @@ function buildPopupActionsHtml(book, seriesContext) {
         ${uiIcon_('back', 'ui-icon-inline')}<span>シリーズ一覧へ戻る</span>
       </button>
     `);
-  }
-
-  if (shouldShowSeriesButton(book)) {
+  } else if (shouldShowSeriesButton(book)) {
     parts.push(`
       <button type="button" id="popup-series-btn" class="popup-action-btn primary">
         ${uiIcon_('collection', 'ui-icon-inline')}<span>このシリーズを見る（${Number(book.seriesCount || 0)}冊）</span>
@@ -443,9 +441,9 @@ function returnToPopupSeriesPanel_(book, seriesContext) {
   clearPopupNeighborDetailTimer_();
   clearPopupImagePrefetchTimer_();
   if (seriesContext.kind === 'search-result' && seriesContext.group) {
-    showSearchResultSeriesPanel_(seriesContext.group);
+    showSearchResultSeriesPanel_(seriesContext.group, book);
   } else {
-    showSeriesPanel(seriesContext.sourceBook || book, seriesContext.items, seriesContext.returnContext || null);
+    showSeriesPanel(seriesContext.sourceBook || book, seriesContext.items, seriesContext.returnContext || null, book);
   }
   return true;
 }
@@ -2170,7 +2168,17 @@ function isCompleteSearchResultSeries_(group, books) {
   return isCompleteSeriesBooks_(key, books, expected);
 }
 
-function showSearchResultSeriesPanel_(group) {
+function restoreSeriesBookFocus_(button) {
+  if (!button) return;
+  const generation = popupSeriesRequestGeneration_;
+  window.requestAnimationFrame(function() {
+    if (generation !== popupSeriesRequestGeneration_ || !button.isConnected || !isSeriesPopupOpen_()) return;
+    button.focus({ preventScroll: true });
+    button.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  });
+}
+
+function showSearchResultSeriesPanel_(group, returnBook) {
   if (!group || !Array.isArray(group.books) || !group.books.length) return;
   resetPopupCardFlip_();
   const sourceBook = group.representativeBook || group.books[0];
@@ -2201,23 +2209,23 @@ function showSearchResultSeriesPanel_(group) {
   focusPopupIfNeeded_();
   const showFailure = function(error) {
     if (requestGeneration !== popupSeriesRequestGeneration_) return;
-    if (requestRevision !== currentDatasetRevision) { showSearchResultSeriesPanel_(group); return; }
+    if (requestRevision !== currentDatasetRevision) { showSearchResultSeriesPanel_(group, returnBook); return; }
     notifySeriesPanelRequestResult_(error);
     info.innerHTML = '<div class="series-panel"><div class="series-panel-title">シリーズ一覧を取得できませんでした</div><div class="series-panel-subtitle">' + escapeHtml(error && error.message || '通信状態を確認して、もう一度お試しください。') + '</div><button type="button" id="series-panel-retry" class="popup-action-btn">もう一度読み込む</button></div>';
-    document.getElementById('series-panel-retry').onclick = () => showSearchResultSeriesPanel_(group);
+    document.getElementById('series-panel-retry').onclick = () => showSearchResultSeriesPanel_(group, returnBook);
     focusPopupIfNeeded_();
   };
   fetchSeriesBooks_(group.key || sourceBook.seriesKeyAuto,
     getExpectedSeriesBooksCount_(sourceBook, group), function(books) {
     if (requestGeneration !== popupSeriesRequestGeneration_) return;
-    if (requestRevision !== currentDatasetRevision) { showSearchResultSeriesPanel_(group); return; }
+    if (requestRevision !== currentDatasetRevision) { showSearchResultSeriesPanel_(group, returnBook); return; }
     if (!isCompleteSearchResultSeries_(group, books)) { showFailure(); return; }
     notifySeriesPanelRequestResult_();
-    renderSearchResultSeriesPanel_(group, books);
+    renderSearchResultSeriesPanel_(group, books, returnBook);
   }, showFailure);
 }
 
-function renderSearchResultSeriesPanel_(group, seriesBooks) {
+function renderSearchResultSeriesPanel_(group, seriesBooks, returnBook) {
   if (!group || !Array.isArray(group.books) || !group.books.length) return;
   resetPopupCardFlip_();
   popupSeriesRequestGeneration_ += 1;
@@ -2262,10 +2270,15 @@ function renderSearchResultSeriesPanel_(group, seriesBooks) {
   const list = info.querySelector('.search-result-series-list');
   if (list) {
     const fragment = document.createDocumentFragment();
+    const currentIndex = returnBook ? items.findIndex(item => isCurrentSeriesBook_(returnBook, item)) : -1;
     items.forEach((book, idx) => {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'search-result-series-book';
+      if (idx === currentIndex) {
+        button.classList.add('is-current');
+        button.setAttribute('aria-current', 'true');
+      }
       button.setAttribute('aria-label', `${book && book.title ? book.title : '検索一致巻'}の詳細を開く`);
 
       const cover = document.createElement('img');
@@ -2296,6 +2309,7 @@ function renderSearchResultSeriesPanel_(group, seriesBooks) {
       fragment.appendChild(button);
     });
     list.appendChild(fragment);
+    if (currentIndex >= 0) restoreSeriesBookFocus_(list.children[currentIndex]);
   }
 
   function closeSearchResultSeriesPanel_() {
@@ -2318,7 +2332,7 @@ function renderSearchResultSeriesPanel_(group, seriesBooks) {
   };
 }
 
-function showSeriesPanel(sourceBook, seriesBooks, returnContext) {
+function showSeriesPanel(sourceBook, seriesBooks, returnContext, returnBook) {
   resetPopupCardFlip_();
   const overlay = document.getElementById('image-popup-overlay');
   const popupContent = document.getElementById('image-popup-content');
@@ -2336,18 +2350,20 @@ function showSeriesPanel(sourceBook, seriesBooks, returnContext) {
   if (popupContent) {
     popupContent.classList.add('series-mode');
     popupContent.classList.remove('search-result-series-mode');
+    popupContent.setAttribute('aria-label', `${sourceTitle}のシリーズ一覧`);
   }
   prioritizeBookDetailPrefetch_(items, { priority: true, allowModal: true });
   prevBtn.style.display = 'none';
   nextBtn.style.display = 'none';
   clearPopupTouchHandlers_();
 
+  const currentIndex = items.findIndex(item => isCurrentSeriesBook_(returnBook || sourceBook, item));
   const listHtml = items.length
     ? items.map((item, idx) => {
-      const isCurrent = isCurrentSeriesBook_(sourceBook, item);
+      const isCurrent = idx === currentIndex;
       const badgeLabel = getSeriesListBadgeLabel_(item, idx);
       return `
-        <button type="button" class="series-list-item${isCurrent ? ' is-current' : ''}" data-series-index="${idx}" aria-label="${escapeHtml(item.title || 'シリーズ内の本')} の詳細を開く">
+        <button type="button" class="series-list-item${isCurrent ? ' is-current' : ''}"${isCurrent ? ' aria-current="true"' : ''} data-series-index="${idx}" aria-label="${escapeHtml(item.title || 'シリーズ内の本')} の詳細を開く">
           <span class="series-volume-label">${escapeHtml(getSeriesVolumeLabel_(item))}</span>
           <span class="series-list-title" data-series-label="${escapeHtml(badgeLabel)}">${escapeHtml(item.title || '(タイトルなし)')}</span>
         </button>
@@ -2379,7 +2395,9 @@ function showSeriesPanel(sourceBook, seriesBooks, returnContext) {
     };
   }
 
-  info.querySelectorAll('.series-list-item').forEach(btn => {
+  const buttons = info.querySelectorAll('.series-list-item');
+  if (returnBook && currentIndex >= 0) restoreSeriesBookFocus_(buttons[currentIndex]);
+  buttons.forEach(btn => {
     btn.onclick = function(e) {
       e.stopPropagation();
       const idx = Number(btn.getAttribute('data-series-index'));

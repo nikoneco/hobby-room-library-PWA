@@ -70,6 +70,10 @@ assert(/id="searchContainer" class="search-container centered"[\s\S]*id="mobileA
   'the home form precedes the mobile dock');
 assert(/#searchContainer\.centered\s*~\s*#mobileAppDock\s*\{[^}]*display:\s*none/.test(combinedCss),
   'hide the duplicate dock only on the home screen so it cannot intercept the bookshelf button');
+assert(/@media\s*\(max-width:\s*600px\)\s*\{[\s\S]*?#searchContainer\.shrink\.compact:not\(\.shelf-immersive-active\)\s*\+\s*\.mobile-search-header-space\s*\{[^}]*display:\s*block/.test(combinedCss),
+  'reserve the previous search header height only during mobile result compaction');
+assert(/#searchContainer\.shrink\.compact:not\([^)]*\)\s*:is\([^)]*#searchStatusChips,\s*#searchStatusLibrarianNote\)\s*\{[^}]*display:\s*none/.test(combinedCss),
+  'show supplementary search status when the mobile header is expanded');
 
 [
   /\.spinner-panel\b/,

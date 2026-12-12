@@ -1,0 +1,502 @@
+<script>
+function getRoomMapShelfConfigs_() {
+  // Pixel bounds and mascot centers on room-map.webp (1464 × 1075).
+  return [
+    { key: '1', label: '①', x: 1160, y: 63, w: 258, h: 117, librarian: [1176, 271] },
+    { key: '2', label: '②', x: 737, y: 62, w: 116, h: 187, edge: 'right', librarian: [965, 155] },
+    { key: '3', label: '③', x: 737, y: 257, w: 116, h: 194, edge: 'right', librarian: [965, 354] },
+    { key: '4', label: '④', x: 608, y: 460, w: 245, h: 103, edge: 'bottom', librarian: [730, 700] },
+    { key: '5', label: '⑤', x: 608, y: 257, w: 118, h: 194, edge: 'left', librarian: [495, 354] },
+    { key: '6', label: '⑥', x: 608, y: 62, w: 118, h: 187, edge: 'left', librarian: [495, 155] },
+    { key: '7', label: '⑦', x: 243, y: 64, w: 189, h: 116, edge: 'wall-right', librarian: [338, 315] },
+    { key: '8', label: '⑧', x: 43, y: 64, w: 192, h: 116, edge: 'wall-left', librarian: [140, 315] },
+    { key: 'PC横', label: 'PC横', groupKey: '__pcside__', x: 1150, y: 456, w: 269, h: 100, edge: 'pc', librarian: [1024, 505] }
+  ];
+}
+
+function getRoomMapGroupIndex_(groups, config) {
+  const groupKey = config.groupKey || `normal:${config.label}`;
+  return (groups || []).findIndex(group => group && group.key === groupKey);
+}
+
+function getRoomMapGroupCount_(group) {
+  return Number(group?.count || getShelfGroupBookCount_(group));
+}
+
+function getShelfRoomMapStats_(groups) {
+  const configs = getRoomMapShelfConfigs_();
+  const stats = {
+    shelves: configs.length,
+    activeShelves: 0,
+    mappedBooks: 0
+  };
+
+  configs.forEach(config => {
+    const index = getRoomMapGroupIndex_(groups, config);
+    const count = getRoomMapGroupCount_(groups?.[index]);
+    if (count > 0) {
+      stats.activeShelves += 1;
+      stats.mappedBooks += count;
+    }
+  });
+
+  return stats;
+}
+
+function formatShelfRoomMapMeta_(stats) {
+  const safeStats = stats || { activeShelves: 0, shelves: 0, mappedBooks: 0 };
+  return `${safeStats.activeShelves}/${safeStats.shelves}棚 ${safeStats.mappedBooks}冊`;
+}
+
+function scrollToRoomMapShelf_(target) {
+  shelfRoomMapSelection_ = target;
+  syncActiveShelfNavigation_(target.id);
+  scrollToShelfGroup_(target);
+  const heading = target.querySelector('.bookshelf-group-title');
+  if (heading) {
+    heading.tabIndex = -1;
+    heading.focus({ preventScroll: true });
+  }
+}
+
+function scrollToShelfGroup_(target) {
+  const jumpGeneration = ++shelfJumpGeneration;
+  if (shelfRoomMapSelection_ !== target) shelfRoomMapSelection_ = null;
+  bookshelfPendingRestoreScroll = false;
+  const requestGeneration = resultRequestGeneration;
+  const renderRunId = shelfRenderRunId;
+  const header = document.getElementById('searchContainer');
+  if (header?.classList.contains('shelf-view-active') && window.matchMedia?.('(max-width: 600px)').matches) {
+    target.style.scrollMarginTop = Math.ceil(header.getBoundingClientRect().height + 8) + 'px';
+  }
+  target.scrollIntoView({ behavior: 'instant', block: 'start' });
+  function alignAfterLayout_(remaining) {
+    window.requestAnimationFrame(function() {
+      if (jumpGeneration !== shelfJumpGeneration || !isCurrentResultRequest_(requestGeneration) || renderRunId !== shelfRenderRunId || !target.isConnected) return;
+      target.scrollIntoView({ behavior: 'instant', block: 'start' });
+      if (remaining > 0) alignAfterLayout_(remaining - 1);
+    });
+  }
+  alignAfterLayout_(2);
+}
+
+function cancelShelfJump_() {
+  shelfJumpGeneration += 1;
+}
+
+window.addEventListener('wheel', cancelShelfJump_, { passive: true });
+window.addEventListener('touchstart', cancelShelfJump_, { passive: true });
+
+function setRoomMapBoxStyle_(el, config) {
+  el.style.left = `${config.x / 1464 * 100}%`;
+  el.style.top = `${config.y / 1075 * 100}%`;
+  el.style.width = `${config.w / 1464 * 100}%`;
+  el.style.height = `${config.h / 1075 * 100}%`;
+}
+
+function syncRoomMapCurrent_(root, target) {
+  root.querySelectorAll('.room-map-shelf[data-shelf-target], .room-map-index-button[data-shelf-target]').forEach(button => {
+    button.setAttribute('aria-current', button.dataset.shelfTarget === target?.id ? 'location' : 'false');
+  });
+  const label = target?.querySelector('.bookshelf-group-label')?.textContent.trim();
+  root.querySelectorAll('.room-map-current').forEach(status => {
+    const text = label ? `現在：${label}` : '';
+    if (status.textContent !== text) status.textContent = text;
+    status.hidden = !label;
+  });
+}
+
+function showRoomMapLibrarian_(content, targetId, position) {
+  content.querySelector('.room-map-librarian')?.remove();
+  if (!targetId || !document.body.classList.contains('pwa-shell')) return;
+
+  const librarian = document.createElement('img');
+  librarian.className = 'room-map-librarian';
+  librarian.src = './assets/room-map-librarian.webp';
+  librarian.width = 168;
+  librarian.height = 240;
+  librarian.alt = '';
+  librarian.setAttribute('aria-hidden', 'true');
+  librarian.draggable = false;
+  if (position) {
+    const [x, y] = position;
+    librarian.style.left = `${x / 1464 * 100}%`;
+    librarian.style.top = `${y / 1075 * 100}%`;
+    content.querySelector('.shelf-room-map-canvas').append(librarian);
+  } else {
+    content.querySelector('.room-map-action-details').prepend(librarian);
+  }
+}
+
+function setRoomMapDestination_(content, targetId, description, librarianPosition) {
+  content.querySelectorAll('button[aria-pressed]').forEach(button => {
+    button.setAttribute('aria-pressed', String(Boolean(targetId && button.dataset.shelfTarget === targetId)));
+  });
+  const move = content.querySelector('.room-map-move');
+  if ((move.dataset.shelfTarget || '') !== (targetId || '')) {
+    showRoomMapLibrarian_(content, targetId, librarianPosition);
+  }
+  move.dataset.shelfTarget = targetId || '';
+  move.disabled = !targetId;
+  const status = content.querySelector('.room-map-destination');
+  const text = description ? `移動先：${description}` : '移動先の棚を選んでください';
+  if (status.textContent !== text) status.textContent = text;
+}
+
+function createShelfRoomMapCanvas_() {
+  const canvas = document.createElement('div');
+  canvas.className = 'shelf-room-map-canvas';
+  canvas.setAttribute('role', 'group');
+  canvas.setAttribute('aria-label', '趣味部屋の本棚配置マップ');
+
+  const doujin = document.createElement('div');
+  doujin.className = 'room-map-doujin';
+  doujin.setAttribute('aria-hidden', 'true');
+  doujin.innerHTML = '<span>同人</span>';
+  setRoomMapBoxStyle_(doujin, { x: 583, y: 884, w: 289, h: 133 });
+  canvas.appendChild(doujin);
+
+  const entrance = document.createElement('span');
+  entrance.className = 'room-map-entrance';
+  entrance.textContent = '入口';
+  canvas.appendChild(entrance);
+  return canvas;
+}
+
+function decorateRoomMapMarker_(marker, config) {
+  if (config.edge) marker.dataset.mapEdge = config.edge;
+  marker.innerHTML = `<span class="room-map-pin">${config.key === 'PC横' ? 'PC' : escapeHtml(config.key)}</span>`;
+  setRoomMapBoxStyle_(marker, config);
+}
+
+function createShelfRoomMapContent_(groups, options) {
+  const opt = options || {};
+  const content = document.createElement('div');
+  content.className = 'shelf-room-map-content';
+  const viewport = document.createElement('div');
+  viewport.className = opt.modal ? 'shelf-room-map-viewport modal' : 'shelf-room-map-viewport';
+  const canvas = createShelfRoomMapCanvas_();
+
+  const directory = document.createElement('div');
+  directory.className = 'room-map-directory';
+  directory.setAttribute('role', 'group');
+  directory.setAttribute('aria-label', '移動先の棚');
+  directory.innerHTML = `
+    <p class="room-map-directory-title">棚を選ぶ</p>
+    <div class="room-map-directory-grid"></div>
+    <div class="room-map-directory-grid room-map-directory-extra"></div>
+    <p class="room-map-directory-note">同人本棚は地図上の目印</p>
+  `;
+  const grid = directory.querySelector('.room-map-directory-grid');
+  const extraGrid = directory.querySelector('.room-map-directory-extra');
+  const extraShelves = [
+    { key: '未登録', label: '未登録', groupKey: '__unknown__' },
+    { key: '茨城', label: '茨城', groupKey: '__ibaraki__' }
+  ];
+
+  [...getRoomMapShelfConfigs_(), ...extraShelves].forEach(config => {
+    const onMap = Boolean(config.w);
+    const targetIndex = getRoomMapGroupIndex_(groups, config);
+    const count = getRoomMapGroupCount_(groups?.[targetIndex]);
+    const name = onMap && config.key !== 'PC横' ? `${config.label} 本棚` : config.label;
+    const description = `${name}（${count}冊）`;
+    const targetId = targetIndex >= 0 ? getShelfNavTargetId_(targetIndex) : '';
+    function createButton(className) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = className;
+      button.disabled = !targetId;
+      button.setAttribute('aria-pressed', 'false');
+      if (targetId) {
+        button.dataset.shelfTarget = targetId;
+        button.onclick = () => setRoomMapDestination_(content, targetId, description, config.librarian);
+      }
+      button.setAttribute('aria-label', count ? description : `${name}は登録なし`);
+      return button;
+    }
+
+    const entry = createButton('room-map-index-button');
+    entry.innerHTML = `
+      <span class="room-map-index-label${config.key.length > 1 ? ' is-word' : ''}">${escapeHtml(config.key)}</span>
+      <span class="room-map-shelf-count">${count}<small>冊</small></span>
+    `;
+    (onMap ? grid : extraGrid).appendChild(entry);
+    if (!onMap) return;
+
+    const marker = createButton('room-map-shelf');
+    // Keep one sequential tab stop per shelf, in the directory.
+    marker.tabIndex = -1;
+    decorateRoomMapMarker_(marker, config);
+
+    // Highlight the corresponding map position when navigating the directory.
+    const showMarker = () => marker.classList.add('is-linked');
+    const clearMarker = () => marker.classList.remove('is-linked');
+    entry.addEventListener('focus', showMarker);
+    entry.addEventListener('blur', clearMarker);
+    entry.addEventListener('pointerenter', showMarker);
+    entry.addEventListener('pointerleave', clearMarker);
+    canvas.appendChild(marker);
+  });
+
+  viewport.append(canvas, directory);
+  const actions = document.createElement('div');
+  actions.className = 'room-map-actions';
+  actions.innerHTML = `
+    <div class="room-map-action-details">
+      <div>
+        <p class="room-map-destination" role="status" aria-atomic="true">移動先の棚を選んでください</p>
+        <p class="room-map-current" hidden></p>
+      </div>
+    </div>
+    <button class="room-map-move" type="button" disabled>移動する</button>
+  `;
+  const move = actions.querySelector('.room-map-move');
+  move.onclick = function() {
+    const target = document.getElementById(move.dataset.shelfTarget || '');
+    if (move.disabled || !target) return;
+    if (opt.modal) closeShelfRoomMapOverlay_();
+    else setRoomMapDestination_(content);
+    scrollToRoomMapShelf_(target);
+  };
+  content.append(viewport, actions);
+  syncRoomMapCurrent_(content, document.querySelector('.bookshelf-group.is-active'));
+  return content;
+}
+
+function renderShelfRoomMap_(groups) {
+  const stats = getShelfRoomMapStats_(groups);
+  const details = document.createElement('details');
+  details.className = 'shelf-room-map';
+
+  const summary = document.createElement('summary');
+  summary.className = 'shelf-room-map-summary';
+
+  const summaryLabel = document.createElement('span');
+  summaryLabel.className = 'shelf-room-map-summary-label';
+  summaryLabel.textContent = '趣味部屋マップを開く';
+  summary.appendChild(summaryLabel);
+
+  const summaryMeta = document.createElement('span');
+  summaryMeta.className = 'shelf-room-map-summary-meta';
+  summaryMeta.textContent = formatShelfRoomMapMeta_(stats);
+  summary.appendChild(summaryMeta);
+
+  details.appendChild(summary);
+
+  const content = createShelfRoomMapContent_(groups);
+  details.addEventListener('toggle', function() {
+    summaryLabel.textContent = details.open
+      ? '趣味部屋マップを閉じる'
+      : '趣味部屋マップを開く';
+    if (!details.open) setRoomMapDestination_(content);
+  });
+
+  details.appendChild(content);
+  return details;
+}
+
+function renderShelfRoomMapFloatingLauncher_() {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'shelf-room-map-fab';
+  button.setAttribute('aria-label', '趣味部屋マップを開く');
+  button.innerHTML = `${uiIcon_('map', 'shelf-room-map-fab-icon')}<span class="shelf-room-map-fab-label">マップ</span>`;
+  button.onclick = function() {
+      openShelfRoomMapOverlay_(button);
+  };
+  return button;
+}
+
+let shelfRoomMapOpener_ = null;
+
+function unmountShelfRoomMapPortal_() {
+  shelfRoomMapOpener_ = null;
+  document.querySelectorAll('.shelf-room-map-fab, .shelf-room-map-overlay:not(.shelf-room-map-book-location)').forEach(el => {
+    if (el && el.parentNode) {
+      el.parentNode.removeChild(el);
+    }
+  });
+  document.body.classList.remove('shelf-room-map-modal-open');
+}
+
+function mountShelfRoomMapPortal_(groups) {
+  unmountShelfRoomMapPortal_();
+
+  if (!isShelfImmersiveMode || !Array.isArray(groups) || !groups.length) {
+    return;
+  }
+
+  document.body.appendChild(renderShelfRoomMapFloatingLauncher_());
+  document.body.appendChild(renderShelfRoomMapOverlay_(groups));
+}
+
+function renderShelfRoomMapOverlay_(groups, location) {
+  const overlay = document.createElement(location ? 'dialog' : 'div');
+  overlay.className = 'shelf-room-map-overlay';
+  if (location) overlay.classList.add('shelf-room-map-book-location');
+  else overlay.hidden = true;
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-modal', 'true');
+  const titleText = location ? 'この本の置き場所' : '趣味部屋マップ';
+  overlay.setAttribute('aria-label', titleText);
+  if (!location) overlay.tabIndex = -1;
+
+  const panel = document.createElement('div');
+  panel.className = 'shelf-room-map-modal-panel';
+  panel.onclick = function(e) {
+    e.stopPropagation();
+  };
+
+  const header = document.createElement('div');
+  header.className = 'shelf-room-map-modal-header';
+
+  const titleBlock = document.createElement('div');
+  titleBlock.className = 'shelf-room-map-modal-title-block';
+
+  const title = document.createElement('div');
+  title.className = 'shelf-room-map-modal-title';
+  title.textContent = titleText;
+  titleBlock.appendChild(title);
+
+  const meta = document.createElement('div');
+  meta.className = 'shelf-room-map-modal-meta';
+  if (location) {
+    meta.id = 'book-location-shelf-map-description';
+    meta.textContent = location.description;
+    overlay.setAttribute('aria-describedby', meta.id);
+  } else {
+    const stats = getShelfRoomMapStats_(groups);
+    meta.textContent = `${stats.mappedBooks.toLocaleString('ja-JP')}冊・${stats.activeShelves}棚`;
+  }
+  titleBlock.appendChild(meta);
+
+  header.appendChild(titleBlock);
+
+  const closeButton = document.createElement('button');
+  closeButton.type = 'button';
+  closeButton.className = 'shelf-room-map-modal-close';
+  closeButton.setAttribute('aria-label', '趣味部屋マップを閉じる');
+  closeButton.innerHTML = uiIcon_('close');
+  const close = location ? closeBookLocationShelfMap_ : closeShelfRoomMapOverlay_;
+  closeButton.onclick = close;
+  header.appendChild(closeButton);
+  panel.appendChild(header);
+
+  if (location) {
+    const viewport = document.createElement('div');
+    viewport.className = 'shelf-room-map-viewport modal';
+    const canvas = createShelfRoomMapCanvas_();
+    canvas.setAttribute('aria-hidden', 'true');
+    const marker = document.createElement('span');
+    marker.className = 'room-map-shelf room-map-location-marker';
+    decorateRoomMapMarker_(marker, location.config);
+    canvas.appendChild(marker);
+    viewport.appendChild(canvas);
+    panel.appendChild(viewport);
+  } else {
+    panel.appendChild(createShelfRoomMapContent_(groups, { modal: true }));
+  }
+
+  overlay.onclick = close;
+  overlay.onkeydown = function(e) {
+    if (location) e.stopPropagation();
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      close();
+    } else if (e.key === 'Tab') {
+      const buttons = panel.querySelectorAll('button:not(:disabled):not([tabindex="-1"])');
+      const first = buttons[0];
+      const last = buttons[buttons.length - 1];
+      if (e.shiftKey ? document.activeElement === first : document.activeElement === last) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      }
+    }
+  };
+
+  overlay.appendChild(panel);
+  return overlay;
+}
+
+let bookLocationShelfMap_ = null;
+let bookLocationShelfMapOpener_ = null;
+
+function getBookLocationShelfMapConfig_(position) {
+  return getRoomMapShelfConfigs_().find(config =>
+    (position.type === 'pcside' && config.key === 'PC横') ||
+    (position.type === 'normal' && Number(config.key) === position.groupSort));
+}
+
+function canShowBookLocationShelfMap_(book) {
+  return Boolean(getBookLocationShelfMapConfig_(parseBookshelfPosition_(book)));
+}
+
+function isBookLocationShelfMapOpen_() {
+  return Boolean(bookLocationShelfMap_?.open);
+}
+
+function openBookLocationShelfMap_(book, opener) {
+  if (isBookLocationShelfMapOpen_()) return true;
+  const position = parseBookshelfPosition_(book);
+  const config = getBookLocationShelfMapConfig_(position);
+  if (!config) return false;
+
+  const description = position.levelKey === '__unknown__'
+    ? position.sectionLabel
+    : `${position.sectionLabel}・${position.levelLabel}`;
+  const dialog = renderShelfRoomMapOverlay_(null, { config, description });
+  if (typeof dialog.showModal !== 'function') return false;
+  bookLocationShelfMap_ = dialog;
+  bookLocationShelfMapOpener_ = opener;
+  dialog.addEventListener('cancel', event => {
+    event.preventDefault();
+    closeBookLocationShelfMap_();
+  });
+  dialog.querySelector('.shelf-room-map-modal-close').autofocus = true;
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  return true;
+}
+
+function closeBookLocationShelfMap_() {
+  if (!bookLocationShelfMap_) return;
+  const dialog = bookLocationShelfMap_;
+  const opener = bookLocationShelfMapOpener_;
+  bookLocationShelfMap_ = null;
+  bookLocationShelfMapOpener_ = null;
+  dialog.close();
+  dialog.remove();
+  const focus = opener?.isConnected ? opener : document.querySelector('#image-popup-info [data-book-location-map]');
+  (focus || document.getElementById('image-popup-close'))?.focus({ preventScroll: true });
+}
+
+function openShelfRoomMapOverlay_(opener) {
+  const overlay = document.querySelector('.shelf-room-map-overlay:not(.shelf-room-map-book-location)');
+  if (!overlay || !overlay.hidden) return;
+  shelfRoomMapOpener_ = opener || document.activeElement;
+  overlay.hidden = false;
+  overlay.querySelector('.shelf-room-map-viewport').scrollTop = 0;
+  overlay.classList.add('open');
+  document.body.classList.add('shelf-room-map-modal-open');
+
+  const closeButton = overlay.querySelector('.shelf-room-map-modal-close');
+  if (closeButton && typeof closeButton.focus === 'function') {
+    closeButton.focus({ preventScroll: true });
+  } else if (typeof overlay.focus === 'function') {
+    overlay.focus({ preventScroll: true });
+  }
+}
+
+function closeShelfRoomMapOverlay_() {
+  const overlay = document.querySelector('.shelf-room-map-overlay:not(.shelf-room-map-book-location)');
+  if (!overlay || overlay.hidden) return;
+  overlay.classList.remove('open');
+  overlay.hidden = true;
+  setRoomMapDestination_(overlay.querySelector('.shelf-room-map-content'));
+  document.body.classList.remove('shelf-room-map-modal-open');
+  if (shelfRoomMapOpener_ && shelfRoomMapOpener_.isConnected) {
+    shelfRoomMapOpener_.focus({ preventScroll: true });
+  }
+  shelfRoomMapOpener_ = null;
+}
+</script>

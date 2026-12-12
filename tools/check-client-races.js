@@ -1,8 +1,5 @@
-const fs = require('node:fs');
-const path = require('node:path');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-const root = path.resolve(__dirname, '..');
 const files = ['state', 'images', 'search', 'render', 'shelf', 'modal', 'boot'];
 
 function client() {
@@ -32,7 +29,7 @@ function client() {
     },
     google: { script: { run: {} } }, alert: text => alerts.push(text)
   });
-  files.forEach(name => vm.runInContext(fs.readFileSync(path.join(root, `script.${name}.js.html`), 'utf8')
+  files.forEach(name => vm.runInContext(require('./client-sources').readClientScript(`script.${name}.js.html`)
     .replace(/^\s*<script>\s*/, '').replace(/\s*<\/script>\s*$/, ''), c));
   ['hideAllSuggest', 'resetViewModeForNewResults_', 'resetViewModeToCardForNewSearch_',
     'showSpinner', 'hideSpinner', 'showSearchStatusResult_', 'setRandomRerollLoading_',

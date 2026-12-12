@@ -1,8 +1,6 @@
-const fs = require('node:fs');
-const path = require('node:path');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync(path.join(__dirname, '..', 'script.modal.js.html'), 'utf8')
+const source = require('./client-sources').readClientScript('script.modal.js.html')
   .replace(/^\s*<script>\s*/, '').split('function shouldIgnoreBookOpenSurfaceClick_')[0];
 const context = vm.createContext({ isSensitiveBook_: book => Boolean(book.isSensitive), console });
 vm.runInContext(source, context);

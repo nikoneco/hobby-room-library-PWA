@@ -1,0 +1,379 @@
+<script>
+function sanitizeBookshelfCacheBook_(book) {
+  if (!book || typeof book !== 'object') return null;
+
+  return {
+    rowIndex: book.rowIndex,
+    bookId: book.bookId || '',
+    detailLoaded: false,
+    title: book.title || '',
+    author: book.author || '',
+    contributors: parseBookContributors_(Array.isArray(book.contributors)
+      ? book.contributors.join('|')
+      : book.author),
+    volume: typeof book.volume === 'number' && Number.isFinite(book.volume) ? book.volume : 0,
+    isbn: book.isbn || '',
+    shelf: book.shelf || '',
+    location: book.location || '',
+    isSensitive: Boolean(book.isSensitive),
+    fallbackImg: book.fallbackImg || '',
+    fallbackImageSource: book.fallbackImageSource || ''
+  };
+}
+
+function readBookshelfCache_() {
+  try {
+    if (!window.localStorage) return null;
+    const raw = window.localStorage.getItem(BOOKSHELF_CACHE_KEY);
+    if (!raw) return null;
+
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.books)) return null;
+
+    const savedAt = Number(parsed.savedAt || 0);
+    if (!savedAt || Date.now() - savedAt > BOOKSHELF_CACHE_TTL_MS) {
+      window.localStorage.removeItem(BOOKSHELF_CACHE_KEY);
+      return null;
+    }
+
+    const books = parsed.books
+      .map(sanitizeBookshelfCacheBook_)
+      .filter(Boolean);
+    if (!books.length) return null;
+
+    return {
+      savedAt,
+      books
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+function writeBookshelfCache_(books) {
+  try {
+    if (!window.localStorage || !Array.isArray(books) || !books.length) return;
+    const payload = {
+      savedAt: Date.now(),
+      books: books
+        .map(sanitizeBookshelfCacheBook_)
+        .filter(Boolean)
+    };
+    window.localStorage.setItem(BOOKSHELF_CACHE_KEY, JSON.stringify(payload));
+  } catch (e) {
+    // 容量不足やプライベートモードでは通常通信だけで動かす。
+  }
+}
+
+function readBookshelfScrollState_() {
+  try {
+    if (!window.localStorage) return null;
+    const raw = window.localStorage.getItem(BOOKSHELF_SCROLL_STATE_KEY);
+    if (!raw) return null;
+
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+
+    const savedAt = Number(parsed.savedAt || 0);
+    const scrollY = Math.max(0, Number(parsed.scrollY || 0));
+    if (!savedAt || Date.now() - savedAt > BOOKSHELF_SCROLL_STATE_TTL_MS) {
+      window.localStorage.removeItem(BOOKSHELF_SCROLL_STATE_KEY);
+      return null;
+    }
+    if (scrollY < 120) return null;
+
+    return { savedAt, scrollY };
+  } catch (e) {
+    return null;
+  }
+}
+
+function saveCurrentBookshelfScroll_() {
+  try {
+    if (!window.localStorage) return;
+    if (currentViewMode !== 'shelf' || !isShelfImmersiveMode) return;
+    if (!Array.isArray(lastResult) || !lastResult.length) return;
+
+    window.localStorage.setItem(BOOKSHELF_SCROLL_STATE_KEY, JSON.stringify({
+      savedAt: Date.now(),
+      scrollY: Math.max(0, Math.round(window.scrollY || 0))
+    }));
+  } catch (e) {
+    // 保存できない環境では毎回先頭から表示するだけにする。
+  }
+}
+
+function scheduleBookshelfScrollSave_() {
+  if (bookshelfScrollSaveTimer) return;
+  bookshelfScrollSaveTimer = window.setTimeout(function() {
+    bookshelfScrollSaveTimer = 0;
+    saveCurrentBookshelfScroll_();
+  }, 450);
+}
+
+function bindBookshelfScrollMemory_() {
+  window.addEventListener('scroll', scheduleBookshelfScrollSave_, { passive: true });
+  window.addEventListener('pagehide', saveCurrentBookshelfScroll_);
+  window.addEventListener('beforeunload', saveCurrentBookshelfScroll_);
+}
+
+function restoreBookshelfScroll_() {
+  const requestGeneration = resultRequestGeneration;
+  const jumpGeneration = shelfJumpGeneration;
+  const state = readBookshelfScrollState_();
+  if (!state) {
+    scrollToBookshelfTop_();
+    return;
+  }
+
+  window.requestAnimationFrame(function() {
+    if (!isCurrentResultRequest_(requestGeneration) || jumpGeneration !== shelfJumpGeneration) return;
+    const maxY = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    const targetY = Math.min(state.scrollY, maxY);
+    window.scrollTo({ top: targetY, behavior: 'auto' });
+  });
+}
+
+function areBookshelfSnapshotsEqual_(previous, next) {
+  if (!Array.isArray(previous) || !Array.isArray(next) || previous.length !== next.length) return false;
+  const fields = ['rowIndex', 'bookId', 'title', 'author', 'volume', 'isbn', 'shelf', 'location', 'isSensitive', 'fallbackImg', 'fallbackImageSource'];
+  const contributorsKey = book => JSON.stringify(Array.isArray(book.contributors)
+    ? book.contributors
+    : parseBookContributors_(book.author));
+  return previous.every((book, index) => {
+    const other = next[index];
+    return book && other && fields.every(field => String(book[field] ?? '') === String(other[field] ?? '')) &&
+      contributorsKey(book) === contributorsKey(other);
+  });
+}
+
+function getUsableLocalBookshelfRevision_() {
+  const manager = window.ShumiLibraryLocalIndex;
+  if (!manager || !manager.isReady() ||
+      (manager.getFreshnessState() !== 'fresh' && navigator.onLine !== false)) return '';
+  return String(manager.getRevision() || '');
+}
+
+function showAllBookshelf() {
+  const requestGeneration = beginResultRequest_();
+  const initialJumpGeneration = shelfJumpGeneration;
+  const alreadyViewingShelf = lastResultKind === 'shelf' && isShelfImmersiveMode;
+  try {
+    clearSearchFormValuesForBrowse_();
+    closeAdvancedSearchPanel_();
+
+    const container = document.getElementById('searchContainer');
+    if (container) {
+      container.classList.remove('centered');
+      container.classList.add('shrink');
+    }
+
+    const viewToggle = document.getElementById('viewToggle');
+    if (viewToggle) viewToggle.style.display = 'flex';
+
+    currentViewMode = 'shelf';
+    isShelfImmersiveMode = true;
+    isCardView = false;
+    resultViewModeChangedLocally = true;
+    updateViewToggleButtons_();
+
+    const localRevision = getUsableLocalBookshelfRevision_();
+    let cachedBookshelf = localRevision ? null : readBookshelfCache_();
+    let renderedFromCache = false;
+    let canRetry = true;
+
+    function finishBookshelfLoad_(loadedBooks, options) {
+      if (!isCurrentResultRequest_(requestGeneration)) return;
+      const opt = options || {};
+      const resultBooks = Array.isArray(loadedBooks) ? loadedBooks : [];
+      if (!resultBooks.length && renderedFromCache) return;
+
+      bookshelfPendingRestoreScroll = Boolean(opt.restoreScroll);
+      lastResultKind = 'shelf';
+      lastResult = resultBooks;
+      showResult(resultBooks);
+      showSearchStatusResult_('shelf', resultBooks.length, opt.statusParams || {});
+      if (opt.restoreScroll) {
+        return;
+      }
+      if (!opt.keepScroll) scrollToBookshelfTop_();
+    }
+
+    function failBookshelfLoad_(err) {
+      if (!isCurrentResultRequest_(requestGeneration)) return;
+      console.error('showAllBookshelf failed:', err);
+      if (localRevision && !renderedFromCache) {
+        cachedBookshelf = readBookshelfCache_();
+        if (cachedBookshelf) {
+          renderedFromCache = true;
+          finishBookshelfLoad_(cachedBookshelf.books, {
+            restoreScroll: true,
+            statusParams: { source: 'cache', refreshFailed: true }
+          });
+          return;
+        }
+      }
+      if (renderedFromCache && Array.isArray(lastResult)) {
+        showSearchStatusResult_('shelf', lastResult.length, { source: 'cache', refreshFailed: true });
+        return;
+      }
+      hideSpinner();
+      alert('本棚表示の読み込み中にエラーが発生しました。時間をおいて再度お試しください。');
+    }
+
+    function renderLocalBookshelfSnapshot_(revision) {
+      if (!revision || !localBookshelfSnapshot || localBookshelfSnapshot.revision !== revision) return false;
+      if (alreadyViewingShelf && lastResult === localBookshelfSnapshot.books) {
+        hideSpinner();
+        showSearchStatusResult_('shelf', lastResult.length, {});
+      } else {
+        finishBookshelfLoad_(localBookshelfSnapshot.books, { restoreScroll: true });
+      }
+      return true;
+    }
+
+    if (renderLocalBookshelfSnapshot_(localRevision)) return;
+
+    if (cachedBookshelf) {
+      renderedFromCache = true;
+      finishBookshelfLoad_(cachedBookshelf.books, {
+        fromCache: true,
+        restoreScroll: true,
+        statusParams: { source: 'cache', refreshing: true }
+      });
+    } else {
+      showSpinner('本棚を広げています', { kind: 'shelf' });
+    }
+
+    function retryBookshelf_(revision) {
+      if (!canRetry) return false;
+      canRetry = false;
+      if (!renderLocalBookshelfSnapshot_(revision)) requestBookshelf_(revision);
+      return true;
+    }
+
+    function handleBookshelfLoad_(payload, meta, requestedRevision) {
+      if (!isCurrentResultRequest_(requestGeneration)) return;
+      if (!Array.isArray(payload)) {
+        failBookshelfLoad_(new Error('Bookshelf API returned an unexpected payload.'));
+        return;
+      }
+
+      if (requestedRevision && meta && meta.source === 'local') {
+        const usableRevision = getUsableLocalBookshelfRevision_();
+        if (usableRevision !== requestedRevision) {
+          if (!retryBookshelf_(usableRevision)) failBookshelfLoad_(new Error('Bookshelf revision changed while loading.'));
+          return;
+        }
+        localBookshelfSnapshot = { revision: requestedRevision, books: payload };
+        const manager = window.ShumiLibraryLocalIndex;
+        if (typeof manager.getPersistenceState !== 'function' || manager.getPersistenceState() !== 'saved') {
+          writeBookshelfCache_(payload);
+        }
+        finishBookshelfLoad_(payload, { restoreScroll: true });
+        return;
+      }
+
+      if (renderedFromCache && areBookshelfSnapshotsEqual_(cachedBookshelf.books, payload)) {
+        showSearchStatusResult_('shelf', lastResult.length, { source: 'cache' });
+        return;
+      }
+      writeBookshelfCache_(payload);
+      // Keep an opened book/map or a user-selected shelf in place. The fresh
+      // cache will be used on the next visit instead of interrupting this one.
+      if (renderedFromCache && (
+        document.body.classList.contains('modal-open') ||
+        document.body.classList.contains('shelf-room-map-modal-open') ||
+        initialJumpGeneration !== shelfJumpGeneration
+      )) {
+        showSearchStatusResult_('shelf', lastResult.length, { source: 'cache' });
+        return;
+      }
+      finishBookshelfLoad_(payload, {
+        restoreScroll: Boolean(localRevision && !renderedFromCache),
+        keepScroll: renderedFromCache,
+        statusParams: { source: 'network' }
+      });
+    }
+
+    function requestBookshelf_(revision) {
+      google.script.run
+        .withSuccessHandler(function(payload, meta) {
+          handleBookshelfLoad_(payload, meta, revision);
+        })
+        .withFailureHandler(function(error) {
+          if (!isCurrentResultRequest_(requestGeneration)) return;
+          const usableRevision = getUsableLocalBookshelfRevision_();
+          if (usableRevision && usableRevision !== revision && retryBookshelf_(usableRevision)) return;
+          failBookshelfLoad_(error);
+        })
+        .getBookshelfBooks();
+    }
+
+    const manager = window.ShumiLibraryLocalIndex;
+    if (!localRevision && !cachedBookshelf && manager && !manager.isReady() &&
+        typeof manager.whenLoaded === 'function') {
+      let waitingForIndex = true;
+      const timer = window.setTimeout(continueAfterLocalLoad_, BOOKSHELF_INDEX_WAIT_MS_);
+
+      function continueAfterLocalLoad_() {
+        if (!waitingForIndex) return;
+        waitingForIndex = false;
+        window.clearTimeout(timer);
+        if (!isCurrentResultRequest_(requestGeneration)) return;
+        const usableRevision = getUsableLocalBookshelfRevision_();
+        if (!renderLocalBookshelfSnapshot_(usableRevision)) requestBookshelf_(usableRevision);
+      }
+
+      Promise.resolve().then(() => manager.whenLoaded()).then(continueAfterLocalLoad_, continueAfterLocalLoad_);
+      return;
+    }
+
+    requestBookshelf_(localRevision);
+  } catch (e) {
+    console.error('showAllBookshelf client error:', e);
+    hideSpinner();
+    alert('本棚表示の準備中にエラーが発生しました。Consoleを確認してください。');
+  }
+}
+
+// HtmlService内の inline onclick から確実に呼べるよう、明示的に window へ公開する。
+window.showAllBookshelf = showAllBookshelf;
+
+function scrollToBookshelfTop_() {
+  const requestGeneration = resultRequestGeneration;
+  window.requestAnimationFrame(function() {
+    if (!isCurrentResultRequest_(requestGeneration)) return;
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  });
+}
+
+function resetSearch() {
+  beginResultRequest_();
+  hideSpinner();
+  document.getElementById('keyword').value = '';
+  clearAdvancedFields();
+
+  closeAdvancedSearchPanel_();
+
+  resetResultRenderQueue_();
+  disconnectShelfScrollSpy_();
+  unmountShelfRoomMapPortal_();
+  document.getElementById('result').innerHTML = '';
+  document.getElementById('viewToggle').style.display = 'none';
+
+  const container = document.getElementById('searchContainer');
+  container.classList.remove('shrink');
+  container.classList.add('centered');
+  resetViewModeToCardForNewSearch_();
+
+  lastResult = null;
+  lastResultKind = 'none';
+  currentSearchResultPresentationStats = null;
+  hideSearchStatus_();
+  if (typeof syncMobileAppDockState_ === 'function') syncMobileAppDockState_();
+  hideAllSuggest();
+  syncSearchStatusPreviewFromForm_();
+  syncQuickBrowseRailVisibility_();
+}
+</script>

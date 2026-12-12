@@ -1,0 +1,391 @@
+<script>
+function getEmptySuggestData_() {
+  return {
+    titles: [],
+    yomis: [],
+    authors: [],
+    genres: []
+  };
+}
+
+function getEmptyAdvancedOptions_() {
+  return {
+    publishers: [],
+    storyGenres: [],
+    themeGenres: [],
+    moodGenres: [],
+    statusGenres: [],
+    mediaGenres: [],
+    releaseYears: []
+  };
+}
+
+function requestBookDetailCacheRevisionSync_(datasetRevision) {
+  const revision = String(datasetRevision || '').trim();
+  if (!revision) return;
+
+  if (typeof syncBookDetailCacheRevision_ === 'function') {
+    syncBookDetailCacheRevision_(revision);
+    return;
+  }
+
+  pendingBookDetailCacheRevision = revision;
+}
+
+function syncSearchDataFromLocalIndex_() {
+  const manager = window.ShumiLibraryLocalIndex;
+  if (!manager || typeof manager.isReady !== 'function' || !manager.isReady()) return false;
+
+  const metadata = typeof manager.getMetadata === 'function'
+    ? manager.getMetadata()
+    : null;
+  if (!metadata || typeof metadata !== 'object') return false;
+
+  const revision = typeof manager.getRevision === 'function' ? manager.getRevision() : '';
+  if (appliedLocalSearchMetadata && appliedLocalSearchMetadata.metadata === metadata &&
+      appliedLocalSearchMetadata.revision === revision) return true;
+
+  const localPreview = typeof manager.getPreviewIndex === 'function'
+    ? manager.getPreviewIndex()
+    : [];
+  SUGGEST_DATA = normalizeContributorSuggestions_(metadata.suggest);
+  ADVANCED_OPTIONS = metadata.advancedOptions || getEmptyAdvancedOptions_();
+  QUICK_BROWSE_COUNTS = metadata.quickBrowseCounts && typeof metadata.quickBrowseCounts === 'object'
+    ? metadata.quickBrowseCounts
+    : null;
+  PREVIEW_INDEX = Array.isArray(localPreview) ? localPreview : [];
+  PREVIEW_INDEX_READY = true;
+  appliedLocalSearchMetadata = { metadata, revision };
+  if (localBookshelfSnapshot && localBookshelfSnapshot.revision !== revision) localBookshelfSnapshot = null;
+  requestBookDetailCacheRevisionSync_(revision);
+  populateAdvancedOptions();
+  renderQuickBrowseRail_();
+  syncSearchStatusPreviewFromForm_(true);
+  return true;
+}
+
+function syncPreviewIndexFromLocal_() {
+  return syncSearchDataFromLocalIndex_();
+}
+
+function applyInitialSearchData_(data) {
+  const payload = data || {};
+  requestBookDetailCacheRevisionSync_(payload.datasetRevision);
+
+  const localIndexManager = window.ShumiLibraryLocalIndex;
+  if (localIndexManager && typeof localIndexManager.noteServerRevision === 'function') {
+    localIndexManager.noteServerRevision(payload.datasetRevision);
+  }
+
+  if (!resultViewModeChangedLocally && payload.userPreferences) {
+    const initialViewMode = getPreferredResultViewMode_(payload.userPreferences);
+    currentViewMode = initialViewMode;
+    isCardView = initialViewMode === 'card';
+    updateViewToggleButtons_();
+  }
+
+  if (syncPreviewIndexFromLocal_()) return;
+  appliedLocalSearchMetadata = null;
+  SUGGEST_DATA = normalizeContributorSuggestions_(payload.suggest);
+  ADVANCED_OPTIONS = payload.advancedOptions || getEmptyAdvancedOptions_();
+  PREVIEW_INDEX = Array.isArray(payload.previewIndex) ? payload.previewIndex : [];
+  QUICK_BROWSE_COUNTS = payload.quickBrowseCounts && typeof payload.quickBrowseCounts === 'object'
+    ? payload.quickBrowseCounts
+    : null;
+  PREVIEW_INDEX_READY = !isPwaShell_() && Array.isArray(payload.previewIndex) && payload.previewIndexReady !== false;
+  populateAdvancedOptions();
+  renderQuickBrowseRail_();
+  if (!lastResult) {
+    syncSearchStatusPreviewFromForm_(true);
+  }
+}
+
+document.addEventListener('shumi-library-local-index-ready', function() {
+  // On reload IndexedDB can finish before the remaining scripts load.
+  // The DOMContentLoaded bootstrap also reads an index that is already ready.
+  if (document.readyState === 'loading') return;
+  syncSearchDataFromLocalIndex_();
+});
+
+function fetchInitialSearchDataRemote_() {
+  google.script.run
+    .withSuccessHandler(function(data) {
+      applyInitialSearchData_(data);
+    })
+    .withFailureHandler(function(err) {
+      console.error('getInitialSearchData failed:', err);
+
+      // 統合API側で失敗した場合だけ、旧3APIにフォールバックする。
+      // 既存関数を残す理由はここにもある。
+      fetchSuggestData();
+      fetchAdvancedOptions();
+      fetchPreviewIndex();
+    })
+    .getInitialSearchData();
+}
+
+function fetchInitialSearchData() {
+  const manager = window.ShumiLibraryLocalIndex;
+  if (
+    manager &&
+    typeof manager.isSupported === 'function' &&
+    manager.isSupported() &&
+    typeof manager.whenLoaded === 'function'
+  ) {
+    const localIndexWaitMs = 1500;
+    let settled = false;
+    let fallbackTimer = null;
+    let waitingForDownload = false;
+    function removeReadyListener_() {
+      if (document && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('shumi-library-local-index-ready', onLocalIndexReady_);
+      }
+    }
+    function cleanup_() {
+      if (fallbackTimer !== null) {
+        window.clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      removeReadyListener_();
+    }
+    function useLocalIndex_() {
+      if (settled || !syncSearchDataFromLocalIndex_()) return false;
+      finishLocalBootstrap_();
+      return true;
+    }
+    function finishLocalBootstrap_() {
+      settled = true;
+      cleanup_();
+      if (!waitingForDownload) return;
+      const metadata = manager.getMetadata();
+      if (!metadata || !metadata.userPreferences) {
+        // Older GAS deployments do not include preferences in localIndex yet.
+        fetchInitialSearchDataRemote_();
+        return;
+      }
+      if (!resultViewModeChangedLocally) {
+        currentViewMode = getPreferredResultViewMode_(metadata.userPreferences);
+        isCardView = currentViewMode === 'card';
+        updateViewToggleButtons_();
+      }
+    }
+    function fallbackToInitialData_() {
+      if (settled || useLocalIndex_()) return;
+      settled = true;
+      cleanup_();
+      fetchInitialSearchDataRemote_();
+    }
+    function onLocalIndexReady_() {
+      if (settled || !manager.isReady()) return;
+      finishLocalBootstrap_();
+    }
+
+    // Bound boot metadata wait even if IndexedDB is slow or the index download is cold.
+    fallbackTimer = window.setTimeout(fallbackToInitialData_, localIndexWaitMs);
+    manager.whenLoaded()
+      .then(function() {
+        if (settled || useLocalIndex_()) return;
+        waitingForDownload = true;
+
+        if (typeof manager.checkForUpdates !== 'function') {
+          fallbackToInitialData_();
+          return;
+        }
+
+        if (document && typeof document.addEventListener === 'function') {
+          document.addEventListener('shumi-library-local-index-ready', onLocalIndexReady_);
+        }
+        if (useLocalIndex_()) return;
+
+        let refresh;
+        try {
+          refresh = manager.checkForUpdates();
+        } catch (error) {
+          fallbackToInitialData_();
+          return;
+        }
+        Promise.resolve(refresh).then(fallbackToInitialData_, fallbackToInitialData_);
+      })
+      .catch(function() {
+        fallbackToInitialData_();
+      });
+    return;
+  }
+
+  fetchInitialSearchDataRemote_();
+}
+
+function fetchSuggestData() {
+  google.script.run
+    .withSuccessHandler(function(data) {
+      if (appliedLocalSearchMetadata) return;
+      SUGGEST_DATA = normalizeContributorSuggestions_(data);
+    })
+    .withFailureHandler(function(err) {
+      if (appliedLocalSearchMetadata) return;
+      console.error('getSuggestData failed:', err);
+      SUGGEST_DATA = getEmptySuggestData_();
+    })
+    .getSuggestData();
+}
+
+function fetchAdvancedOptions() {
+  google.script.run
+    .withSuccessHandler(function(data) {
+      if (appliedLocalSearchMetadata) return;
+      QUICK_BROWSE_COUNTS = null;
+      ADVANCED_OPTIONS = data || getEmptyAdvancedOptions_();
+      populateAdvancedOptions();
+      renderQuickBrowseRail_();
+    })
+    .withFailureHandler(function(err) {
+      if (appliedLocalSearchMetadata) return;
+      QUICK_BROWSE_COUNTS = null;
+      console.error('getAdvancedSearchOptions failed:', err);
+      ADVANCED_OPTIONS = getEmptyAdvancedOptions_();
+      populateAdvancedOptions();
+      renderQuickBrowseRail_();
+    })
+    .getAdvancedSearchOptions();
+}
+
+function fetchPreviewIndex() {
+  google.script.run
+    .withSuccessHandler(function(data) {
+      if (appliedLocalSearchMetadata) return;
+      QUICK_BROWSE_COUNTS = null;
+      PREVIEW_INDEX = Array.isArray(data) ? data : [];
+      PREVIEW_INDEX_READY = true;
+      renderQuickBrowseRail_();
+      syncSearchStatusPreviewFromForm_(true);
+    })
+    .withFailureHandler(function(err) {
+      if (appliedLocalSearchMetadata) return;
+      QUICK_BROWSE_COUNTS = null;
+      console.error('getPreviewIndex failed:', err);
+      PREVIEW_INDEX = [];
+      PREVIEW_INDEX_READY = false;
+      renderQuickBrowseRail_();
+      syncSearchStatusPreviewFromForm_(true);
+    })
+    .getPreviewIndex();
+}
+
+function populateSelect(selectId, values) {
+  const select = document.getElementById(selectId);
+  if (!select) return;
+
+  const current = select.value;
+  select.innerHTML = '<option value="">すべて</option>';
+
+  (values || []).forEach(value => {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = value;
+    select.appendChild(option);
+  });
+
+  select.value = current || '';
+}
+
+function populateReleaseSelect_(selectId, values, placeholder, formatter) {
+  const select = document.getElementById(selectId);
+  if (!select) return;
+
+  const current = String(select.value || '');
+  select.innerHTML = `<option value="">${placeholder}</option>`;
+
+  (values || []).forEach(value => {
+    const normalized = String(value);
+    const option = document.createElement('option');
+    option.value = normalized;
+    option.textContent = typeof formatter === 'function'
+      ? formatter(normalized)
+      : normalized;
+    select.appendChild(option);
+  });
+
+  select.value = current;
+  if (String(select.value || '') !== current) {
+    select.value = '';
+  }
+}
+
+function getReleaseMonthValues_() {
+  return ['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11', '12'];
+}
+
+function syncReleasedRangeOptions_() {
+  const fromYearEl = document.getElementById('detailReleasedFromYear');
+  const fromMonthEl = document.getElementById('detailReleasedFromMonth');
+  const toYearEl = document.getElementById('detailReleasedToYear');
+  const toMonthEl = document.getElementById('detailReleasedToMonth');
+
+  if (!fromYearEl || !fromMonthEl || !toYearEl || !toMonthEl) return;
+
+  const allYears = Array.isArray(ADVANCED_OPTIONS.releaseYears)
+    ? ADVANCED_OPTIONS.releaseYears.map(String)
+    : [];
+  const allMonths = getReleaseMonthValues_();
+
+  toggleMonthEnabled_('detailReleasedFromYear', 'detailReleasedFromMonth');
+
+  const fromYear = String(fromYearEl.value || '');
+  const fromMonth = String(fromMonthEl.value || '');
+
+  const filteredToYears = allYears.filter(year => {
+    return !fromYear || Number(year) >= Number(fromYear);
+  });
+
+  populateReleaseSelect_('detailReleasedToYear', filteredToYears, '年');
+
+  const currentToYear = String(toYearEl.value || '');
+  const filteredToMonths = allMonths.filter(month => {
+    if (!currentToYear) return true;
+    if (!fromYear) return true;
+    if (Number(currentToYear) !== Number(fromYear)) return true;
+    if (!fromMonth) return true;
+    return Number(month) >= Number(fromMonth);
+  });
+
+  populateReleaseSelect_(
+    'detailReleasedToMonth',
+    filteredToMonths,
+    '月',
+    value => `${Number(value)}月`
+  );
+
+  toggleMonthEnabled_('detailReleasedToYear', 'detailReleasedToMonth');
+
+  if (!toYearEl.value) {
+    toMonthEl.value = '';
+  }
+}
+
+function populateAdvancedOptions() {
+  populateSelect('detailPublisher', ADVANCED_OPTIONS.publishers);
+  populateSelect('detailMedia', ADVANCED_OPTIONS.mediaGenres);
+  populateSelect('detailStory', ADVANCED_OPTIONS.storyGenres);
+  populateSelect('detailTheme', ADVANCED_OPTIONS.themeGenres);
+  populateSelect('detailMood', ADVANCED_OPTIONS.moodGenres);
+  populateSelect('detailStatus', ADVANCED_OPTIONS.statusGenres);
+
+  populateReleaseSelect_('detailReleasedFromYear', ADVANCED_OPTIONS.releaseYears, '年');
+  populateReleaseSelect_('detailReleasedToYear', ADVANCED_OPTIONS.releaseYears, '年');
+
+  populateReleaseSelect_(
+    'detailReleasedFromMonth',
+    getReleaseMonthValues_(),
+    '月',
+    value => `${Number(value)}月`
+  );
+  populateReleaseSelect_(
+    'detailReleasedToMonth',
+    getReleaseMonthValues_(),
+    '月',
+    value => `${Number(value)}月`
+  );
+
+  syncReleasedRangeOptions_();
+}
+</script>

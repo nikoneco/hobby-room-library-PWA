@@ -1,0 +1,451 @@
+<script>
+function isSensitiveQuickBrowseValue_(value) {
+  return /18|成人|成年|アダルト|r-?18/i.test(String(value || ''));
+}
+
+function shouldExcludeQuickBrowseValue_(config, value) {
+  if (config && config.genreKey === 'theme' && String(value || '').trim() === SENSITIVE_THEME_NAME) {
+    return true;
+  }
+  return isSensitiveQuickBrowseValue_(value);
+}
+
+function shuffledCopy_(items) {
+  const result = Array.isArray(items) ? items.slice() : [];
+  for (let i = result.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = result[i];
+    result[i] = result[j];
+    result[j] = tmp;
+  }
+  return result;
+}
+
+function getQuickBrowseCandidates_() {
+  if (quickBrowseCandidateCache &&
+      quickBrowseCandidateCache.options === ADVANCED_OPTIONS &&
+      quickBrowseCandidateCache.counts === QUICK_BROWSE_COUNTS &&
+      quickBrowseCandidateCache.index === PREVIEW_INDEX) {
+    return quickBrowseCandidateCache.candidates;
+  }
+
+  const countsByCategory = new Map();
+  const missingCategories = new Map();
+  QUICK_BROWSE_CONFIG.forEach(({ genreKey }) => {
+    const counts = QUICK_BROWSE_COUNTS && QUICK_BROWSE_COUNTS[genreKey];
+    if (counts && typeof counts === 'object' && !Array.isArray(counts)) {
+      countsByCategory.set(genreKey, new Map(Object.entries(counts)));
+    } else {
+      const emptyCounts = new Map();
+      countsByCategory.set(genreKey, emptyCounts);
+      missingCategories.set(genreKey, emptyCounts);
+    }
+  });
+
+  if (missingCategories.size) {
+    PREVIEW_INDEX.forEach(item => {
+      if (isSensitiveSearchIndexItem_(item) || !item || !item.genres) return;
+      missingCategories.forEach((counts, genreKey) => {
+        const values = item.genres[genreKey];
+        if (!Array.isArray(values)) return;
+        for (const value of new Set(values)) {
+          counts.set(value, (counts.get(value) || 0) + 1);
+        }
+      });
+    });
+  }
+
+  const candidates = QUICK_BROWSE_CONFIG.map(config => {
+    const values = Array.isArray(ADVANCED_OPTIONS[config.source])
+      ? ADVANCED_OPTIONS[config.source].filter(value => hasDisplayValue_(value) && !shouldExcludeQuickBrowseValue_(config, value))
+      : [];
+    const counts = countsByCategory.get(config.genreKey);
+    const hasMetadata = !missingCategories.has(config.genreKey);
+    return values.map(value => ({
+      config,
+      value,
+      count: Number(counts.get(hasMetadata ? String(value).trim() : value)) || 0
+    })).filter(item => item.count > 0);
+  }).filter(group => group.length);
+
+  quickBrowseCandidateCache = {
+    options: ADVANCED_OPTIONS,
+    counts: QUICK_BROWSE_COUNTS,
+    index: PREVIEW_INDEX,
+    candidates
+  };
+  return candidates;
+}
+
+function buildQuickBrowseItems_() {
+  const items = getQuickBrowseCandidates_().map(group => group[Math.floor(Math.random() * group.length)]);
+  return shuffledCopy_(items);
+}
+
+function getQuickBrowseSignature_(items) {
+  return Array.isArray(items)
+    ? items.map(item => `${item.config && item.config.field ? item.config.field : ''}:${item.value}`).join('|')
+    : '';
+}
+
+function syncQuickBrowseRailVisibility_() {
+  const rail = document.getElementById('quickBrowseRail');
+  if (!rail) return;
+
+  const ready = rail.dataset.ready === 'true';
+  rail.hidden = !ready || isAdvancedSearchPanelVisible_();
+}
+
+function renderQuickBrowseRail_(options) {
+  const rail = document.getElementById('quickBrowseRail');
+  const chips = document.getElementById('quickBrowseChips');
+  if (!rail || !chips) return;
+
+  const shouldAvoidSame = Boolean(options && options.avoidSame);
+  let items = buildQuickBrowseItems_();
+  let signature = getQuickBrowseSignature_(items);
+
+  if (shouldAvoidSame && quickBrowseLastSignature && signature === quickBrowseLastSignature && items.length > 1) {
+    for (let i = 0; i < 4 && signature === quickBrowseLastSignature; i++) {
+      items = buildQuickBrowseItems_();
+      signature = getQuickBrowseSignature_(items);
+    }
+  }
+
+  chips.innerHTML = items.map(item => `
+    <button
+      type="button"
+      class="quick-browse-chip"
+      data-field="${escapeHtml(item.config.field)}"
+      data-value="${escapeHtml(item.value)}"
+      aria-label="${escapeHtml(item.config.label + ': ' + item.value + 'で開く')}"
+    >
+      <span class="quick-browse-chip-type">${escapeHtml(item.config.label)}</span>
+      <span class="quick-browse-chip-value">${escapeHtml(item.value)}</span>
+      <span class="quick-browse-chip-count">${escapeHtml(item.count)}冊</span>
+    </button>
+  `).join('');
+
+  quickBrowseLastSignature = signature;
+  rail.dataset.ready = items.length ? 'true' : 'false';
+  syncQuickBrowseRailVisibility_();
+}
+
+function shuffleQuickBrowseRail_() {
+  const rail = document.getElementById('quickBrowseRail');
+  const button = document.getElementById('quickBrowseRefresh');
+
+  if (button) {
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+  }
+  if (rail) rail.classList.add('is-refreshing');
+
+  renderQuickBrowseRail_({ avoidSame: true });
+
+  window.setTimeout(() => {
+    if (rail) rail.classList.remove('is-refreshing');
+    if (button) {
+      button.disabled = false;
+      button.setAttribute('aria-busy', 'false');
+    }
+  }, 180);
+}
+
+function applyQuickBrowseCondition_(field, value) {
+  const select = document.getElementById(field);
+  if (!select || !value) return;
+
+  const hasOption = Array.from(select.options || []).some(option => option.value === value);
+  if (!hasOption) return;
+
+  clearSearchFormValuesForBrowse_();
+  select.value = value;
+  closeAdvancedSearchPanel_();
+  syncSearchStatusPreviewFromForm_();
+  rerunSearchWithParams_(getAdvancedSearchParams_(), 'この入口の棚を開いています');
+}
+
+function getGenreSearchField_(category) {
+  switch (category) {
+    case 'media':
+      return 'detailMedia';
+    case 'story':
+      return 'detailStory';
+    case 'theme':
+      return 'detailTheme';
+    case 'mood':
+      return 'detailMood';
+    case 'status':
+      return 'detailStatus';
+    default:
+      return '';
+  }
+}
+
+function getGenreCategoryLabel_(category) {
+  switch (category) {
+    case 'media':
+      return '媒体';
+    case 'story':
+      return 'ストーリー';
+    case 'theme':
+      return '題材';
+    case 'mood':
+      return '雰囲気';
+    case 'status':
+      return '状況';
+    default:
+      return '条件';
+  }
+}
+
+function closeActiveBookPopup_() {
+  const overlay = document.getElementById('image-popup-overlay');
+  if (!overlay || overlay.style.display === 'none') return;
+
+  closeCoverFullscreen_();
+  clearPopupTouchHandlers_();
+  clearPopupNeighborDetailTimer_();
+  clearPopupImagePrefetchTimer_();
+  overlay.style.display = 'none';
+  if (typeof setPopupModalOpen_ === 'function') {
+    setPopupModalOpen_(false);
+  } else {
+    document.body.classList.remove('modal-open');
+    if (typeof setShelfPopupPerformanceMode_ === 'function') setShelfPopupPerformanceMode_(false);
+  }
+  document.onkeydown = null;
+  resumeBookDetailPrefetchQueue_();
+}
+
+function setDiscoverySource_(source) {
+  discoverySource = source;
+  const button = document.getElementById('backToDiscoverySourceBtn');
+  if (!button) return;
+
+  button.hidden = !source;
+  if (source) {
+    const label = button.querySelector('[data-discovery-back-label]') || button;
+    label.textContent = source.viewMode === 'shelf' ? '元の棚に戻る' : '元の本に戻る';
+  }
+}
+
+document.addEventListener('DOMContentLoaded', function() {
+  const button = document.getElementById('backToDiscoverySourceBtn');
+  if (button) button.addEventListener('click', returnToDiscoverySource_);
+});
+
+const DISCOVERY_POPUP_DISCLOSURES_ = [
+  '.popup-summary',
+  '.popup-book-bibliography',
+  '.popup-discovery',
+  '.popup-discovery-method'
+];
+
+function captureDiscoveryPopupDisclosures_() {
+  const info = document.getElementById('image-popup-info');
+  return DISCOVERY_POPUP_DISCLOSURES_.flatMap(selector => {
+    const details = info?.querySelector(selector);
+    return details ? [{ selector, open: details.open }] : [];
+  });
+}
+
+function restoreDiscoveryPopupDisclosures_(disclosures) {
+  const info = document.getElementById('image-popup-info');
+  disclosures.forEach(({ selector, open }) => {
+    const details = info?.querySelector(selector);
+    if (details) details.open = open;
+  });
+}
+
+function captureDiscoverySource_() {
+  if (!Array.isArray(lastResult) || !isBookPopupOpen_() || isSeriesPopupOpen_() || !popupData[popupIndex]) return false;
+
+  const viewMode = getCurrentViewMode_();
+  const activeShelf = viewMode === 'shelf' && document.querySelector('.bookshelf-group.is-active');
+  const strips = viewMode === 'shelf' ? Array.from(document.querySelectorAll('#result .bookshelf-strip')) : [];
+  const opener = popupFocusReturn_;
+  const openerStrip = opener && typeof opener.closest === 'function' ? opener.closest('.bookshelf-strip') : null;
+  const resultOpeners = viewMode !== 'shelf'
+    ? Array.from(document.querySelectorAll('#result .book-open-keyboard-surface, #result .search-series-card'))
+    : [];
+  const renderedCount = document.querySelector('#result > .card-view, #result > .list-view')?.childElementCount || 0;
+  const filterMore = document.getElementById('filterMore');
+  const viewToggle = document.getElementById('viewToggle');
+  const form = {};
+  SEARCH_CONDITION_KEYS.forEach(key => {
+    const input = document.getElementById(key);
+    if (input) form[key] = input.value;
+  });
+  setDiscoverySource_({
+    result: lastResult,
+    resultKind: lastResultKind,
+    status: { ...searchStatusState, removingChipKey: '' },
+    preview: searchPreviewState_,
+    advancedSession: advancedSearchSession_,
+    viewMode,
+    immersive: isShelfImmersiveMode,
+    activeShelfId: activeShelf ? activeShelf.id : '',
+    shelfScroll: strips.map(strip => strip.scrollLeft),
+    openerStripIndex: strips.indexOf(openerStrip),
+    openerBookIndex: opener?.dataset?.shelfBookIndex,
+    resultOpenerIndex: resultOpeners.indexOf(opener),
+    renderedCount,
+    showViewToggle: viewToggle ? viewToggle.style.display : '',
+    scrollY: popupReturnScrollY,
+    form,
+    advancedOpen: isAdvancedOpen(),
+    filterMoreOpen: Boolean(filterMore && filterMore.open),
+    popup: {
+      data: popupData,
+      index: popupIndex,
+      context: popupSeriesContext,
+      similarSession: popupSimilarSession_,
+      disclosures: captureDiscoveryPopupDisclosures_(),
+      scroll: similarPopupScroll_()
+    }
+  });
+  return true;
+}
+
+function restoreDiscoveryPosition_(source, isRestoreCurrent) {
+  const renderRunId = resultRenderRunId;
+  const isRenderedViewCurrent = () => isRestoreCurrent() && resultRenderRunId === renderRunId;
+
+  const targetY = Math.max(0, Number(source.scrollY) || 0);
+  function reopenBook_() {
+    if (!isRenderedViewCurrent()) return;
+    if (source.activeShelfId && document.getElementById(source.activeShelfId)) {
+      syncActiveShelfNavigation_(source.activeShelfId);
+    }
+
+    let opener;
+    if (source.openerStripIndex >= 0) {
+      const strip = document.querySelectorAll('#result .bookshelf-strip')[source.openerStripIndex];
+      opener = strip && Array.from(strip.querySelectorAll('[data-shelf-book-index]')).find(
+        book => book.dataset.shelfBookIndex === source.openerBookIndex
+      ) || strip;
+    } else if (source.resultOpenerIndex >= 0) {
+      opener = document.querySelectorAll('#result .book-open-keyboard-surface, #result .search-series-card')[source.resultOpenerIndex];
+    }
+    const original = source.popup;
+    popupSimilarSession_ = original.similarSession;
+    showPopup(original.data[original.index], original.index, original.data, original.context);
+    if (opener) popupFocusReturn_ = opener;
+    restoreDiscoveryPopupDisclosures_(original.disclosures);
+    restoreSimilarPopupScroll_(original.scroll);
+    document.getElementById('image-popup-close')?.focus({ preventScroll: true });
+  }
+  window.requestAnimationFrame(function() {
+    if (!isRenderedViewCurrent()) return;
+    if (source.viewMode === 'shelf') {
+      document.querySelectorAll('#result .bookshelf-strip').forEach((strip, index) => {
+        strip.scrollLeft = source.shelfScroll[index] || 0;
+      });
+    }
+    window.scrollTo({ top: targetY, behavior: 'instant' });
+    // Reattach the originating book before the detail modal pauses shelf rendering.
+    if (source.viewMode === 'shelf' && refreshShelfWindow_) refreshShelfWindow_();
+    window.requestAnimationFrame(reopenBook_);
+  });
+}
+
+function returnToDiscoverySource_() {
+  const source = discoverySource;
+  if (!source) return;
+
+  const generation = beginResultRequest_();
+  closeActiveBookPopup_();
+  const popupGeneration = popupSeriesRequestGeneration_;
+  const isRestoreCurrent = () => isCurrentResultRequest_(generation) &&
+    popupSeriesRequestGeneration_ === popupGeneration && !isBookPopupOpen_();
+  const restorePosition = () => restoreDiscoveryPosition_(source, isRestoreCurrent);
+  hideAllSuggest();
+  restoreSearchFormValues_(source.form);
+  syncSearchInputClearButtons_();
+  setAdvancedSearchPanelOpen_(source.advancedOpen);
+  advancedSearchSession_ = source.advancedSession;
+  const filterMore = document.getElementById('filterMore');
+  if (filterMore) filterMore.open = source.filterMoreOpen;
+  syncExtraFilterLabel_();
+  syncBookshelfCtaVisibility_();
+
+  applyResultViewMode_(source.viewMode);
+  isShelfImmersiveMode = source.immersive;
+  const viewToggle = document.getElementById('viewToggle');
+  if (viewToggle) viewToggle.style.display = source.showViewToggle;
+  lastResult = source.result;
+  lastResultKind = source.resultKind;
+  searchStatusState = source.status;
+  searchPreviewState_ = source.preview;
+  if (source.viewMode === 'shelf' || !source.result.length) {
+    showResult(lastResult);
+    restorePosition();
+  } else {
+    showResult(lastResult, null, {
+      minimumRendered: source.renderedCount,
+      isCurrent: isRestoreCurrent,
+      onMinimumRendered: restorePosition
+    });
+  }
+  renderSearchStatus_();
+  if (typeof syncMobileAppDockState_ === 'function') syncMobileAppDockState_();
+  if (searchPreviewState_?.previewPending) syncSearchStatusPreviewFromForm_(true);
+}
+
+function applyGenreChipSearch_(field, value) {
+  const select = document.getElementById(field);
+  if (!select || !value) return;
+
+  const hasOption = Array.from(select.options || []).some(option => option.value === value);
+  if (!hasOption) return;
+
+  const keepDiscoverySource = captureDiscoverySource_();
+  closeActiveBookPopup_();
+  clearSearchFormValuesForBrowse_();
+  select.value = value;
+  closeAdvancedSearchPanel_();
+  syncSearchStatusPreviewFromForm_();
+  rerunSearchWithParams_(getAdvancedSearchParams_(), `${value} の棚をたどっています`, keepDiscoverySource);
+}
+
+function normalizeBookMetadataSearchValue_(field, value) {
+  const rawValue = String(value || '').trim();
+  if (String(field || '') !== 'detailAuthor' || !rawValue) return rawValue;
+
+  const normalized = rawValue
+    .replace(/\s*[\/／]\s*(?:著|原作|作画|漫画|脚本|監修|編|編集|著者).*$/, '')
+    .replace(/\s+\d{4}年?\s*[-‐‑‒–—−]\s*$/, '')
+    .trim();
+  return normalized || rawValue;
+}
+
+function applyBookMetadataSearch_(field, value) {
+  const config = {
+    detailAuthor: '著者・関係者',
+    detailPublisher: '出版社'
+  }[String(field || '')];
+  const normalizedValue = normalizeBookMetadataSearchValue_(field, value);
+  const input = document.getElementById(field);
+  if (!config || !input || !normalizedValue) return;
+
+  if (field === 'detailPublisher') {
+    const hasOption = Array.from(input.options || [])
+      .some(option => option.value === normalizedValue);
+    if (!hasOption) return;
+  }
+
+  const keepDiscoverySource = captureDiscoverySource_();
+  closeActiveBookPopup_();
+  clearSearchFormValuesForBrowse_();
+  input.value = normalizedValue;
+  closeAdvancedSearchPanel_();
+  syncSearchStatusPreviewFromForm_();
+  rerunSearchWithParams_(
+    getAdvancedSearchParams_(),
+    `${config}「${normalizedValue}」の棚をたどっています`,
+    keepDiscoverySource
+  );
+}
+</script>

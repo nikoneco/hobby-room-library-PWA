@@ -1,8 +1,6 @@
-const fs = require('node:fs');
-const path = require('node:path');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync(path.join(__dirname, '..', 'script.search.js.html'), 'utf8').replace(/^\s*<script>\s*/, '').replace(/\s*<\/script>\s*$/, '');
+const source = require('./client-sources').readClientScript('script.search.js.html').replace(/^\s*<script>\s*/, '').replace(/\s*<\/script>\s*$/, '');
 const c = vm.createContext({ window: {}, document: { addEventListener() {} }, console });
 vm.runInContext(source, c);
 const read = expression => vm.runInContext(expression, c);

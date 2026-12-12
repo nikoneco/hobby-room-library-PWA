@@ -1669,7 +1669,6 @@ function applyBookMetadataSearch_(field, value) {
   );
 }
 
-
 function clearAdvancedFields() {
   const ids = [
     'detailTitle',
@@ -2046,84 +2045,45 @@ function getSearchStatusCountText_(status = searchPreviewState_ || searchStatusS
     return status.message;
   }
 
-  if (status.mode === 'random') {
-    return getPwaLibrarianText_(
-      'status.random',
-      `${status.resultCount}冊を選びました`,
-      { count: status.resultCount }
-    );
-  }
-
-  if (status.mode === 'shelf') {
-    return getPwaLibrarianText_(
-      'status.shelf',
-      `全${status.resultCount}冊を表示中`,
-      { count: status.resultCount }
-    );
-  }
-
+  if (status.mode === 'random') return status.resultCount + '冊を選びました';
+  if (status.mode === 'shelf') return '全' + status.resultCount + '冊を表示中';
   if (status.mode === 'result') {
+    if (!status.resultCount) return '該当する本はありません';
     if (status.seriesGroupCount > 0) {
       return `${status.seriesGroupCount}シリーズ・${status.resultCount}冊`;
     }
-    return getPwaLibrarianText_(
-      'status.result',
-      `${status.resultCount}冊見つかりました`,
-      { count: status.resultCount }
-    );
+    return status.resultCount + '冊見つかりました';
   }
 
-  if (!hasConditions) {
-    return getPwaLibrarianText_('status.beforeSearch', '検索前');
-  }
+  if (!hasConditions) return '検索前';
 
   const hasAppliedResult = ['result', 'random', 'shelf'].includes(searchStatusState.mode);
   if (status.previewPending) {
     if (hasAppliedResult) return '変更後の該当冊数を確認中';
-    return getPwaLibrarianText_('status.previewPending', '候補を確認中');
+    return '件数を確認中';
   }
 
   if (status.previewReady) {
     if (hasAppliedResult) return `変更後の該当冊数は${status.previewCount}冊`;
-    if (status.previewCount === 0) {
-      return getPwaLibrarianText_('status.previewEmpty', 'この条件に合う本はありません');
-    }
-    return getPwaLibrarianText_(
-      'status.previewReady',
-      `この条件で${status.previewCount}冊を見る`,
-      { count: status.previewCount }
-    );
+    return status.previewCount === 0 ? 'この条件に合う本はありません' : '該当する本は' + status.previewCount + '冊です';
   }
 
   if (status.previewUnavailable) {
     if (hasAppliedResult) return '変更後の該当冊数を確認できませんでした';
-    return getPwaLibrarianText_('status.previewUnavailable', '件数を確認できませんでした');
+    return '件数を確認できませんでした';
   }
 
-  return getPwaLibrarianText_('status.beforeSearch', '検索前');
+  return '検索前';
 }
 
 function getSearchStatusLibrarianNote_(status = searchPreviewState_ || searchStatusState) {
   if (status.removingChipKey) {
     return getPwaLibrarianText_('spinner.label.refine', '条件を外して並べ直しています');
   }
-  if (status.mode === 'random') {
-    return getPwaLibrarianText_(
-      'status.note.random',
-      '',
-      { count: status.resultCount }
-    );
-  }
-
-  if (status.mode === 'shelf') {
-    return getPwaLibrarianText_(
-      'status.note.shelf',
-      '',
-      { count: status.resultCount }
-    );
-  }
-
-  return '';
+  if (!status.resultCount) return '';
+  const scene = status.mode === 'result' ? status.discovery : status.mode;
+  if (!['random', 'shelf', 'browse'].includes(scene)) return '';
+  return getPwaLibrarianText_('status.note.' + scene, '', { view: status.librarianView });
 }
 
 function renderSearchStatus_() {
@@ -2149,7 +2109,7 @@ function renderSearchStatus_() {
   els.count.classList.toggle('loading-dots', Boolean(status.previewPending));
 
   const librarianNote = getSearchStatusLibrarianNote_(status);
-  if (els.note) {
+  if (els.note && els.note.textContent !== librarianNote) {
     els.note.textContent = librarianNote;
   }
   els.area.classList.toggle('has-librarian-note', Boolean(librarianNote));
@@ -2227,12 +2187,16 @@ function setRandomRerollLoading_(loading) {
   rerollBtn.setAttribute('aria-busy', loading ? 'true' : 'false');
 }
 
-function showSearchStatusResult_(mode, resultCount, params) {
+function showSearchStatusResult_(mode, resultCount, params, discovery) {
   const hasNewDraft = Boolean(searchPreviewState_) || (submittedSearchParams_ &&
     getSearchParamsKey_(getEffectiveSearchParams_()) !== getSearchParamsKey_(submittedSearchParams_));
   cancelPreviewCountRequest_();
   searchPreviewState_ = null;
   submittedSearchParams_ = null;
+  if (searchStatusState.librarianView?.request !== resultRequestGeneration) {
+    searchStatusState.librarianView = { request: resultRequestGeneration };
+  }
+  searchStatusState.discovery = discovery;
   searchStatusState.visible = true;
   searchStatusState.mode = mode === 'random' || mode === 'shelf' ? mode : 'result';
   searchStatusState.resultCount = Array.isArray(resultCount) ? resultCount.length : Number(resultCount) || 0;
@@ -2478,6 +2442,7 @@ function rerunSearchWithParams_(params, loadingMessage, keepDiscoverySource, rem
   container.classList.add('shrink');
   document.getElementById('viewToggle').style.display = 'flex';
   const hasAdvancedCondition = hasAnyAdvancedCondition_(params);
+  const spinnerOptions = getSearchSpinnerOptions_(params, loadingMessage);
   if (removingChipKey) {
     hideSpinner();
     searchStatusState.removingChipKey = removingChipKey;
@@ -2485,7 +2450,7 @@ function rerunSearchWithParams_(params, loadingMessage, keepDiscoverySource, rem
   } else {
     showSpinner(loadingMessage || (hasAdvancedCondition
       ? '条件に合う棚を探しています'
-      : '本棚を探しています'), getSearchSpinnerOptions_(params, loadingMessage));
+      : '本棚を探しています'), spinnerOptions);
   }
   if (keepDiscoverySource) {
     const back = document.getElementById('backToDiscoverySourceBtn');
@@ -2500,7 +2465,7 @@ function rerunSearchWithParams_(params, loadingMessage, keepDiscoverySource, rem
         lastResultKind = 'search';
         lastResult = data;
         showResult(data, pwaSearchPerf_('getSearch', requestGeneration));
-        showSearchStatusResult_('advanced', data.length, params);
+        showSearchStatusResult_('advanced', data.length, params, spinnerOptions.kind);
       })
       .withFailureHandler(function(err) {
         if (!isCurrentResultRequest_(requestGeneration)) return;
@@ -2533,7 +2498,7 @@ function rerunSearchWithParams_(params, loadingMessage, keepDiscoverySource, rem
       lastResultKind = 'search';
       lastResult = data;
       showResult(data, pwaSearchPerf_('getSearch', requestGeneration));
-      showSearchStatusResult_('normal', data.length, { keyword: params.keyword });
+      showSearchStatusResult_('normal', data.length, { keyword: params.keyword }, spinnerOptions.kind);
     })
     .withFailureHandler(function(err) {
       if (!isCurrentResultRequest_(requestGeneration)) return;
@@ -2673,6 +2638,11 @@ function search() {
     return;
   }
 
+  // Release the mobile keyboard after a valid submit so the results can scroll.
+  if (window.matchMedia?.('(max-width: 600px)').matches && keywordEl && document.activeElement === keywordEl) {
+    keywordEl.blur();
+    if (typeof setMobileAppDockInputActive_ === 'function') setMobileAppDockInputActive_(false);
+  }
   submittedSearchParams_ = params;
   const submittedSession = advancedSearchSession_;
   if (submittedSession) {
@@ -3206,7 +3176,8 @@ function setSpinnerLabel_(message, options) {
   const detailText = spinnerOptions.detail !== undefined ? spinnerOptions.detail : fallbackDetail;
   const finalDetailText = getPwaLibrarianText_(
     'spinner.detail.' + (spinnerOptions.kind || 'default'),
-    detailText || ''
+    detailText || '',
+    { view: spinnerOptions }
   );
   detail.textContent = finalDetailText;
   detail.hidden = !finalDetailText;

@@ -1,0 +1,644 @@
+<script>
+function shouldFetchDeferredBookDetails_(book, options) {
+  const opt = options || {};
+  return !!(
+    book &&
+    book.detailLoaded === false &&
+    (
+      hasDisplayValue_(book.bookId) ||
+      (book.rowIndex !== undefined && book.rowIndex !== null)
+    ) &&
+    (opt.force || !book.detailLoading)
+  );
+}
+
+function hydratePopupBookFromLocalIndex_(book) {
+  if (!book || typeof book !== 'object') return book;
+
+  const manager = window.ShumiLibraryLocalIndex;
+  if (!manager) return book;
+
+  let localBook = null;
+  if (hasDisplayValue_(book.bookId) && typeof manager.getBookById === 'function') {
+    localBook = manager.getBookById(book.bookId);
+  }
+  if (!hasDisplayValue_(book.bookId) && typeof manager.getBookByRowIndex === 'function') {
+    localBook = manager.getBookByRowIndex(book.rowIndex);
+  }
+  if (!localBook || typeof localBook !== 'object') return book;
+  if (hasDisplayValue_(book.bookId) && String(localBook.bookId || '').trim() !== String(book.bookId).trim()) return book;
+
+  [
+    'author', 'publisher', 'released', 'brand', 'genre', 'yomi',
+    'seriesKeyAuto', 'seriesCount', 'seriesSearchTitle', 'volume', 'ownedMaxVolume'
+  ].forEach(key => {
+    if (!hasDisplayValue_(book[key]) && hasDisplayValue_(localBook[key])) {
+      book[key] = localBook[key];
+    }
+  });
+
+  if (book.seriesOrder === undefined && localBook.seriesKeyAuto === book.seriesKeyAuto) {
+    book.seriesOrder = typeof localBook.seriesOrder === 'number' && Number.isFinite(localBook.seriesOrder) ? localBook.seriesOrder : null;
+  }
+
+  if ((!Array.isArray(book.genreMeta) || !book.genreMeta.length) && Array.isArray(localBook.genreMeta)) {
+    book.genreMeta = localBook.genreMeta.map(item => Object.assign({}, item));
+  }
+
+  if (!Array.isArray(book.contributors) && Array.isArray(localBook.contributors)) {
+    book.contributors = localBook.contributors.slice();
+  }
+
+  if (book.isExtraSeries === undefined && localBook.isExtraSeries !== undefined) {
+    book.isExtraSeries = Boolean(localBook.isExtraSeries);
+  }
+
+  return book;
+}
+
+function createPopupDeferredRenderBook_(book) {
+  if (!book || typeof book !== 'object') return book;
+
+  return {
+    title: book.title || '',
+    author: book.author || '',
+    contributors: parseBookContributors_(Array.isArray(book.contributors)
+      ? book.contributors.join('|')
+      : book.author),
+    volume: typeof book.volume === 'number' && Number.isFinite(book.volume) ? book.volume : 0,
+    ownedMaxVolume: book.ownedMaxVolume || 0,
+    publisher: book.publisher || '',
+    released: book.released || '',
+    brand: book.brand || '',
+    price: book.price || '',
+    yomi: book.yomi || '',
+    bookId: book.bookId || '',
+    rowIndex: book.rowIndex,
+    isbn: book.isbn || '',
+    shelf: book.shelf || '',
+    location: book.location || '',
+    img: book.img || '',
+    img400: book.img400 || '',
+    fallbackImg: book.fallbackImg || '',
+    fallbackImageSource: book.fallbackImageSource || '',
+    genre: book.genre || '',
+    genreMeta: Array.isArray(book.genreMeta)
+      ? book.genreMeta.map(item => Object.assign({}, item))
+      : [],
+    seriesKeyAuto: book.seriesKeyAuto || '',
+    seriesOrder: typeof book.seriesOrder === 'number' && Number.isFinite(book.seriesOrder) ? book.seriesOrder : null,
+    seriesCount: Number(book.seriesCount || 0),
+    seriesSearchTitle: book.seriesSearchTitle || '',
+    isExtraSeries: Boolean(book.isExtraSeries),
+    links: book.links || null,
+    isSensitive: book.isSensitive,
+    detailLoaded: false,
+    detailLoading: true,
+    detailError: ''
+  };
+}
+
+function schedulePopupCurrentDetailRender_(book, index, dataArr, seriesContext, delayMs) {
+  const targetIndex = Math.floor(Number(index));
+  if (!book || !Array.isArray(dataArr) || !Number.isFinite(targetIndex)) return;
+
+  window.setTimeout(function() {
+    if (!isBookPopupOpen_() || isSeriesPopupOpen_()) return;
+    if (popupIndex !== targetIndex || popupData !== dataArr) return;
+    showPopup(book, targetIndex, dataArr, seriesContext, {
+      deferNeighborDetails: true,
+      skipCurrentDetailRenderDefer: true
+    });
+  }, Math.max(0, Number(delayMs || POPUP_CURRENT_DETAIL_RENDER_DELAY_MS)));
+}
+
+function getBookDetailCacheKey_(book) {
+  if (!book) return '';
+  const revision = String(currentDatasetRevision || '').trim();
+  const bookId = String(book.bookId || '').trim();
+  if (bookId) {
+    return [
+      `revision:${encodeURIComponent(revision)}`,
+      `book:${encodeURIComponent(bookId)}`
+    ].join('|');
+  }
+  if (book.rowIndex === undefined || book.rowIndex === null) return '';
+  const isbn = String(book.isbn || '').trim();
+  const title = String(book.title || '').trim();
+  return [
+    `revision:${encodeURIComponent(revision)}`,
+    `isbn:${encodeURIComponent(isbn)}`,
+    `title:${encodeURIComponent(title)}`,
+    `row:${book.rowIndex}`
+  ].join('|');
+}
+
+function rememberBookDetail_(book, detail) {
+  const key = getBookDetailCacheKey_(book);
+  if (
+    !key ||
+    !detail ||
+    typeof detail !== 'object' ||
+    !isPersistentBookDetailMatch_(book, detail)
+  ) return;
+
+  bookDetailCache.set(key, detail);
+  while (bookDetailCache.size > BOOK_DETAIL_CACHE_LIMIT) {
+    const oldestKey = bookDetailCache.keys().next().value;
+    bookDetailCache.delete(oldestKey);
+  }
+
+  rememberPersistentBookDetail_(key, detail);
+}
+
+function touchMemoryBookDetail_(key, detail) {
+  if (!key || !detail) return;
+  bookDetailCache.delete(key);
+  bookDetailCache.set(key, detail);
+  while (bookDetailCache.size > BOOK_DETAIL_CACHE_LIMIT) {
+    const oldestKey = bookDetailCache.keys().next().value;
+    bookDetailCache.delete(oldestKey);
+  }
+}
+
+function getCachedBookDetail_(book) {
+  const key = getBookDetailCacheKey_(book);
+  if (!key) return null;
+
+  const memoryDetail = bookDetailCache.get(key);
+  if (memoryDetail) {
+    touchMemoryBookDetail_(key, memoryDetail);
+    return memoryDetail;
+  }
+
+  const persistentDetail = getPersistentBookDetail_(book, key);
+  if (persistentDetail) {
+    touchMemoryBookDetail_(key, persistentDetail);
+    return persistentDetail;
+  }
+
+  return null;
+}
+
+function addBookDetailInFlightCallback_(key, callback) {
+  if (!key || typeof callback !== 'function') return;
+  const callbacks = bookDetailInFlightCallbacks.get(key) || [];
+  callbacks.push(callback);
+  bookDetailInFlightCallbacks.set(key, callbacks);
+}
+
+function settleBookDetailInFlight_(key, detail, error) {
+  const callbacks = key ? bookDetailInFlightCallbacks.get(key) : null;
+  if (key) bookDetailInFlightCallbacks.delete(key);
+  if (!callbacks || !callbacks.length) return;
+  callbacks.forEach(callback => {
+    callback(detail, error);
+  });
+}
+
+function canPrefetchBookDetails_() {
+  if (typeof navigator !== 'undefined' && navigator && navigator.onLine === false) return false;
+
+  const connection = typeof navigator !== 'undefined'
+    ? (navigator.connection || navigator.mozConnection || navigator.webkitConnection)
+    : null;
+  if (!connection) return true;
+  if (connection.saveData) return false;
+
+  const effectiveType = String(connection.effectiveType || '').toLowerCase();
+  return effectiveType !== 'slow-2g' && effectiveType !== '2g';
+}
+
+function canRunBackgroundBookDetailPrefetch_() {
+  clearStaleBookDetailPrefetch_();
+  return canPrefetchBookDetails_() && (!isBookPopupOpen_() || isSeriesPopupOpen_());
+}
+
+function getBookDetailPrefetchConcurrency_() {
+  return canPrefetchBookDetails_() ? BOOK_DETAIL_PREFETCH_CONCURRENCY : 1;
+}
+
+function readPersistentBookDetailCache_() {
+  if (bookDetailPersistentCachePayload !== undefined) {
+    return bookDetailPersistentCachePayload;
+  }
+
+  try {
+    if (!window.localStorage) {
+      bookDetailPersistentCachePayload = null;
+      return bookDetailPersistentCachePayload;
+    }
+    const raw = window.localStorage.getItem(BOOK_DETAIL_PERSISTENT_CACHE_KEY);
+    if (!raw) {
+      bookDetailPersistentCachePayload = { version: 2, datasetRevision: '', items: {} };
+      return bookDetailPersistentCachePayload;
+    }
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || !parsed.items || typeof parsed.items !== 'object') {
+      bookDetailPersistentCachePayload = { version: 2, datasetRevision: '', items: {} };
+      return bookDetailPersistentCachePayload;
+    }
+    bookDetailPersistentCachePayload = parsed;
+    return bookDetailPersistentCachePayload;
+  } catch (e) {
+    bookDetailPersistentCachePayload = null;
+    return bookDetailPersistentCachePayload;
+  }
+}
+
+function writePersistentBookDetailCache_(payload) {
+  if (bookDetailPersistentSaveTimer) {
+    window.clearTimeout(bookDetailPersistentSaveTimer);
+    bookDetailPersistentSaveTimer = 0;
+  }
+  try {
+    if (!window.localStorage || !payload) return;
+    bookDetailPersistentCachePayload = payload;
+    window.localStorage.setItem(BOOK_DETAIL_PERSISTENT_CACHE_KEY, JSON.stringify(payload));
+  } catch (e) {
+    // 端末容量やプライベートモードでは失敗しても通常通信へフォールバックする。
+  }
+}
+
+function syncBookDetailCacheRevision_(datasetRevision) {
+  const revision = String(datasetRevision || '').trim();
+  if (!revision || revision === currentDatasetRevision) return;
+
+  currentDatasetRevision = revision;
+  bookDetailRequestGeneration += 1;
+  bookDetailCache.clear();
+  const cancelledCallbacks = Array.from(bookDetailInFlightCallbacks.values()).flat();
+  bookDetailInFlightCallbacks.clear();
+
+  const payload = readPersistentBookDetailCache_();
+  if (!payload || payload.version !== 2 || payload.datasetRevision !== revision) {
+    writePersistentBookDetailCache_({
+      version: 2,
+      datasetRevision: revision,
+      items: {}
+    });
+  }
+  // Release waiters before a response from the previous dataset can arrive.
+  cancelledCallbacks.forEach(callback => callback(null, createStaleBookDetailError_()));
+  invalidateSeriesBooksRequests_();
+}
+
+function createStaleBookDetailError_() {
+  const error = new Error('Book dataset changed during detail loading');
+  error.code = 'BOOK_DETAIL_STALE';
+  return error;
+}
+
+if (pendingBookDetailCacheRevision) {
+  const queuedRevision = pendingBookDetailCacheRevision;
+  pendingBookDetailCacheRevision = '';
+  syncBookDetailCacheRevision_(queuedRevision);
+}
+
+function rememberPersistentBookDetail_(key, detail) {
+  const payload = readPersistentBookDetailCache_();
+  if (!payload || !key || !detail || typeof detail !== 'object') return;
+
+  const now = Date.now();
+  payload.version = 2;
+  payload.datasetRevision = currentDatasetRevision;
+  payload.items[key] = {
+    savedAt: now,
+    detail: detail
+  };
+
+  schedulePersistentBookDetailSave_();
+}
+
+function schedulePersistentBookDetailSave_() {
+  if (bookDetailPersistentSaveTimer) return;
+  bookDetailPersistentSaveTimer = window.setTimeout(flushPersistentBookDetailSave_, BOOK_DETAIL_PERSISTENT_SAVE_DELAY_MS);
+}
+
+function flushPersistentBookDetailSave_() {
+  if (!bookDetailPersistentSaveTimer) return;
+  const payload = bookDetailPersistentCachePayload;
+  if (!payload || !payload.items) {
+    window.clearTimeout(bookDetailPersistentSaveTimer);
+    bookDetailPersistentSaveTimer = 0;
+    return;
+  }
+  const now = Date.now();
+
+  const entries = Object.keys(payload.items)
+    .map(cacheKey => ({ key: cacheKey, entry: payload.items[cacheKey] }))
+    .filter(item => item.entry && now - Number(item.entry.savedAt || 0) <= BOOK_DETAIL_PERSISTENT_CACHE_TTL_MS)
+    .sort((a, b) => Number(b.entry.savedAt || 0) - Number(a.entry.savedAt || 0))
+    .slice(0, BOOK_DETAIL_PERSISTENT_CACHE_LIMIT);
+
+  payload.items = {};
+  entries.forEach(item => {
+    payload.items[item.key] = item.entry;
+  });
+  writePersistentBookDetailCache_(payload);
+}
+
+window.addEventListener('pagehide', flushPersistentBookDetailSave_);
+document.addEventListener('visibilitychange', function() {
+  if (document.visibilityState === 'hidden') flushPersistentBookDetailSave_();
+});
+
+function isPersistentBookDetailMatch_(book, detail) {
+  if (!book || !detail) return false;
+
+  const bookId = String(book.bookId || '').trim();
+  const detailBookId = String(detail.bookId || '').trim();
+  if (bookId && detailBookId) return bookId === detailBookId;
+
+  const identityFields = ['title', 'isbn', 'shelf', 'location'];
+  for (let i = 0; i < identityFields.length; i++) {
+    const field = identityFields[i];
+    const bookValue = String(book[field] || '').trim();
+    const detailValue = String(detail[field] || '').trim();
+    if (bookValue && detailValue && bookValue !== detailValue) return false;
+  }
+
+  return true;
+}
+
+function getPersistentBookDetail_(book, key) {
+  const payload = readPersistentBookDetailCache_();
+  if (!payload || !key || !payload.items) return null;
+  if (!currentDatasetRevision || payload.version !== 2 || payload.datasetRevision !== currentDatasetRevision) {
+    return null;
+  }
+
+  const entry = payload.items[key];
+  if (!entry || !entry.detail || typeof entry.detail !== 'object') return null;
+
+  if (Date.now() - Number(entry.savedAt || 0) > BOOK_DETAIL_PERSISTENT_CACHE_TTL_MS) {
+    delete payload.items[key];
+    schedulePersistentBookDetailSave_();
+    return null;
+  }
+
+  if (!isPersistentBookDetailMatch_(book, entry.detail)) return null;
+  return entry.detail;
+}
+
+function mergeDeferredBookDetails_(book, detail) {
+  if (!book || !detail || typeof detail !== 'object') return book;
+
+  Object.keys(detail).forEach(key => {
+    book[key] = detail[key];
+  });
+  book.detailLoaded = true;
+  book.seriesCountRevision = String(currentDatasetRevision || '');
+  book.detailLoading = false;
+  book.detailError = '';
+  return book;
+}
+
+function replaceDeferredBookReference_(book, merged, index, dataArr, seriesContext) {
+  if (Array.isArray(dataArr) && dataArr[index] === book) {
+    dataArr[index] = merged;
+  }
+
+  if (isBookPopupOpen_() && Array.isArray(popupData) && !isSeriesPopupOpen_() && popupData[popupIndex] === book) {
+    popupData[popupIndex] = merged;
+    showPopup(merged, popupIndex, popupData, popupSeriesContext || seriesContext);
+  }
+}
+
+function handleDeferredBookDetailResult_(book, index, dataArr, seriesContext, options, detail, error) {
+  const opt = options || {};
+  if (opt.detailGeneration !== undefined && opt.detailGeneration !== bookDetailRequestGeneration) {
+    // A deferred render must not clear the flags belonging to a newer request.
+    if (book.detailRequestGeneration !== undefined && book.detailRequestGeneration !== opt.detailGeneration) {
+      if (typeof opt.onDone === 'function') opt.onDone(null);
+      return;
+    }
+    detail = null;
+    error = createStaleBookDetailError_();
+  }
+  book.detailLoading = false;
+  book.detailPrefetching = false;
+  book.detailRequestGeneration = undefined;
+
+  if (error && error.code === 'BOOK_DETAIL_STALE') {
+    book.detailError = '';
+    if (typeof opt.onDone === 'function') opt.onDone(null);
+    if (isBookPopupOpen_() && Array.isArray(popupData) && !isSeriesPopupOpen_() && popupData[popupIndex] === book) {
+      schedulePopupCurrentDetailRender_(book, popupIndex, popupData, popupSeriesContext, 1);
+    }
+    return;
+  }
+
+  if (detail && !isPersistentBookDetailMatch_(book, detail)) {
+    detail = null;
+    error = new Error('Book detail identity mismatch');
+    const localIndexManager = window.ShumiLibraryLocalIndex;
+    if (localIndexManager && typeof localIndexManager.checkForUpdates === 'function') {
+      Promise.resolve(localIndexManager.checkForUpdates()).catch(function() {});
+    }
+  }
+
+  if (detail) {
+    const merged = mergeDeferredBookDetails_(book, detail);
+    replaceDeferredBookReference_(book, merged, index, dataArr, seriesContext);
+    if (typeof opt.onDone === 'function') opt.onDone(merged);
+    return;
+  }
+
+  if (!opt.prefetch) {
+    if (error) console.warn('getBookDetailByRowIndex failed:', error);
+    book.detailError = error && error.code === 'BOOK_DETAIL_TIMEOUT'
+      ? 'あらすじの取得に時間がかかっています。もう一度読み込めます。'
+      : '詳細データを取得できませんでした。もう一度読み込めます。';
+    updatePopupDetailState_(book);
+  }
+  if (typeof opt.onDone === 'function') opt.onDone(null);
+}
+
+function runBookDetailRequest_(request, onSuccess, onFailure) {
+  let settled = false;
+  const transportCancels = [];
+  const timer = window.setTimeout(function() {
+    const error = new Error('Book detail request timed out');
+    error.code = 'BOOK_DETAIL_TIMEOUT';
+    finish_(onFailure, [error]);
+  }, BOOK_DETAIL_REQUEST_TIMEOUT_MS);
+  function finish_(callback, args) {
+    if (settled) return;
+    settled = true;
+    window.clearTimeout(timer);
+    transportCancels.splice(0).forEach(cancel => cancel());
+    if (typeof callback === 'function') callback(...args);
+  }
+  try {
+    request(
+      (...args) => finish_(onSuccess, args),
+      (...args) => finish_(onFailure, args),
+      () => !settled,
+      cancel => {
+        if (typeof cancel !== 'function') return;
+        if (settled) cancel();
+        else transportCancels.push(cancel);
+      }
+    );
+  } catch (error) {
+    finish_(onFailure, [error]);
+  }
+}
+
+function requestBookDetailTransport_(methodName, args, onSuccess, onFailure, registerCancel) {
+  const transport = window.ShumiLibraryBookDetailApi;
+  if (transport && typeof transport.request === 'function') {
+    registerCancel(transport.request(methodName, args, onSuccess, onFailure));
+    return;
+  }
+  // Native GAS has no cancellation API; the common deadline still rejects late replies.
+  const runner = google.script.run.withSuccessHandler(onSuccess).withFailureHandler(onFailure);
+  runner[methodName](...args);
+}
+
+function requestBookDetailByStableIdentity_(book, onSuccess, onFailure) {
+  runBookDetailRequest_(function(onSuccess, onFailure, isActive, registerCancel) {
+  const canUseRowIndex = book && book.rowIndex !== undefined && book.rowIndex !== null;
+  const requestByRowIndex_ = function(previousError) {
+    if (!isActive()) return;
+    if (!canUseRowIndex) {
+      if (typeof onFailure === 'function') onFailure(previousError || new Error('Book identity is unavailable'));
+      return;
+    }
+    requestBookDetailTransport_('getBookDetailByRowIndex', [book.rowIndex], onSuccess, onFailure, registerCancel);
+  };
+
+  if (book && hasDisplayValue_(book.bookId)) {
+    requestBookDetailTransport_('getBookDetailById', [book.bookId], onSuccess, function(error) {
+        // GAS旧版とPages新版が一時的に混在しても、旧APIで表示を継続する。
+        requestByRowIndex_(error);
+      }, registerCancel);
+    return;
+  }
+
+  requestByRowIndex_();
+  }, onSuccess, onFailure);
+}
+
+function requestBookDetailsByStableIdentities_(books, onSuccess, onFailure) {
+  runBookDetailRequest_(function(onSuccess, onFailure, isActive, registerCancel) {
+  const targets = Array.isArray(books) ? books.filter(Boolean) : [];
+  const canUseBookIds = targets.length > 0 && targets.every(book => hasDisplayValue_(book.bookId));
+  const canUseRowIndexes = targets.length > 0 && targets.every(book =>
+    book.rowIndex !== undefined && book.rowIndex !== null
+  );
+
+  const requestByRowIndexes_ = function(previousError) {
+    if (!isActive()) return;
+    if (!canUseRowIndexes) {
+      if (typeof onFailure === 'function') onFailure(previousError || new Error('Book identities are unavailable'));
+      return;
+    }
+    const rowIndexes = targets.map(book => book.rowIndex).join(',');
+    requestBookDetailTransport_('getBookDetailsByRowIndexes', [rowIndexes],
+      function(details) { onSuccess(details, false); }, onFailure, registerCancel);
+  };
+
+  if (canUseBookIds) {
+    const bookIds = targets.map(book => book.bookId).join(',');
+    requestBookDetailTransport_('getBookDetailsByIds', [bookIds],
+      function(details) { onSuccess(details, true); }, function(error) {
+        // 新UUID APIが未反映の短い配備差も、rowIndex互換APIで吸収する。
+        requestByRowIndexes_(error);
+      }, registerCancel);
+    return;
+  }
+
+  requestByRowIndexes_();
+  }, onSuccess, onFailure);
+}
+
+function getBookDetailPrefetchIdentity_(book) {
+  if (!book) return '';
+  const cacheKey = getBookDetailCacheKey_(book);
+  if (cacheKey) return `key:${cacheKey}`;
+  if (book.rowIndex !== undefined && book.rowIndex !== null && book.rowIndex !== '') {
+    return `row:${book.rowIndex}`;
+  }
+
+  return '';
+}
+
+function clearStaleBookDetailPrefetch_() {
+  if (!searchResultDetailPrefetchSource) return;
+  if (
+    lastResult !== searchResultDetailPrefetchSource ||
+    lastResultKind !== searchResultDetailPrefetchKind
+  ) {
+    clearSearchResultBookDetailPrefetch_();
+  }
+}
+
+function fetchDeferredBookDetails_(book, index, dataArr, seriesContext, options) {
+  const requestGeneration = bookDetailRequestGeneration;
+  const opt = Object.assign({}, options, { detailGeneration: requestGeneration });
+  const cached = getCachedBookDetail_(book);
+  if (cached) {
+    const mergedFromCache = mergeDeferredBookDetails_(book, cached);
+    replaceDeferredBookReference_(book, mergedFromCache, index, dataArr, seriesContext);
+    if (typeof opt.onDone === 'function') opt.onDone(mergedFromCache);
+    return;
+  }
+
+  const key = getBookDetailCacheKey_(book);
+  if (key && bookDetailInFlightCallbacks.has(key)) {
+    book.detailRequestGeneration = requestGeneration;
+    book.detailLoading = true;
+    book.detailPrefetching = Boolean(opt.prefetch);
+    addBookDetailInFlightCallback_(key, function(detail, error) {
+      handleDeferredBookDetailResult_(book, index, dataArr, seriesContext, opt, detail, error);
+    });
+    return;
+  }
+
+  if (!shouldFetchDeferredBookDetails_(book)) {
+    if (typeof opt.onDone === 'function') opt.onDone(null);
+    return;
+  }
+
+  book.detailLoading = true;
+  book.detailRequestGeneration = requestGeneration;
+  book.detailPrefetching = Boolean(opt.prefetch);
+  if (key) {
+    addBookDetailInFlightCallback_(key, function(detail, error) {
+      handleDeferredBookDetailResult_(book, index, dataArr, seriesContext, opt, detail, error);
+    });
+  }
+
+  requestBookDetailByStableIdentity_(
+    book,
+    function(detail) {
+      if (requestGeneration !== bookDetailRequestGeneration) return;
+      if (!detail) {
+        if (key) {
+          settleBookDetailInFlight_(key, null, null);
+        } else {
+          handleDeferredBookDetailResult_(book, index, dataArr, seriesContext, opt, null, null);
+        }
+        return;
+      }
+
+      rememberBookDetail_(book, detail);
+      if (key) {
+        settleBookDetailInFlight_(key, detail, null);
+      } else {
+        handleDeferredBookDetailResult_(book, index, dataArr, seriesContext, opt, detail, null);
+      }
+    },
+    function(err) {
+      if (requestGeneration !== bookDetailRequestGeneration) return;
+      if (key) {
+        settleBookDetailInFlight_(key, null, err);
+      } else {
+        handleDeferredBookDetailResult_(book, index, dataArr, seriesContext, opt, null, err);
+      }
+    }
+  );
+}
+</script>

@@ -1,18 +1,7 @@
-const fs = require('fs');
-const path = require('path');
 const vm = require('vm');
 
-const root = path.resolve(__dirname, '..');
 // Exercise the real generator without rebuilding docs or contacting any endpoint.
-const buildSource = fs.readFileSync(path.join(root, 'tools', 'build-pages.js'), 'utf8');
-const shimStart = buildSource.indexOf('function writeGasRunShim() {');
-const shimEnd = buildSource.indexOf('function writePwaClient()', shimStart);
-if (shimStart < 0 || shimEnd <= shimStart) throw new Error('Shim generator not found');
-let shimSource;
-vm.runInNewContext(buildSource.slice(shimStart, shimEnd) + '\nwriteGasRunShim();', {
-  root, fs: { readFileSync: fs.readFileSync, writeFileSync(file, content) { shimSource = content; } }, path,
-  jsDir: '/fixture', gasEndpoint: 'https://example.invalid/exec'
-});
+const shimSource = require('./page-sources').gasRunShimSource('https://example.invalid/exec');
 
 function jsonpCallback(window, name) {
   return name.split('.').reduce((value, part) => value[part], window);

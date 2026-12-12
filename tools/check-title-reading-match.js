@@ -3,17 +3,13 @@ const path = require('node:path');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const root = path.resolve(__dirname, '..');
-const build = fs.readFileSync(path.join(root, 'tools/build-pages.js'), 'utf8');
-let shim;
-vm.runInNewContext(build.slice(build.indexOf('function writeGasRunShim()'), build.indexOf('function writePwaClient()')) + '\nwriteGasRunShim();', {
-  root, fs: { readFileSync: fs.readFileSync, writeFileSync(_, content) { shim = content; } }, path, jsDir: '/fixture', gasEndpoint: 'https://example.invalid/exec'
-});
+const shim = require('./page-sources').gasRunShimSource('https://example.invalid/exec');
 const server = vm.createContext({ console });
 const source = name => fs.readFileSync(path.join(root, name), 'utf8');
 vm.runInContext(source('config.js') + '\n' + source('Webアプリ.js'), server);
 const c = vm.createContext({ window: {}, document: { addEventListener() {} }, console });
 vm.runInContext(server.getLibrarySearchMatcherScript_().slice(8, -9), c);
-vm.runInContext(source('script.search.js.html').replace(/^\s*<script>\s*/, '').replace(/\s*<\/script>\s*$/, ''), c);
+vm.runInContext(require('./client-sources').readClientScript('script.search.js.html').replace(/^\s*<script>\s*/, '').replace(/\s*<\/script>\s*$/, ''), c);
 const local = vm.createContext({ window: {} });
 vm.runInContext(shim.slice(shim.indexOf('  const searchMatcher ='), shim.indexOf('  const GAS_JSONP_ENDPOINT')) +
   shim.slice(shim.indexOf('  function normalizeKanaLocal_('), shim.indexOf('  function parseBookContributorsLocal_(')) +

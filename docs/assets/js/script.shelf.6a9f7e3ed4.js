@@ -182,7 +182,6 @@ function renderShelfJumpNav_(groups, totalCount, immersive) {
   return nav;
 }
 
-
 function getRoomMapShelfConfigs_() {
   // Pixel bounds and mascot centers on room-map.webp (1464 × 1075).
   return [
@@ -249,6 +248,10 @@ function scrollToShelfGroup_(target) {
   bookshelfPendingRestoreScroll = false;
   const requestGeneration = resultRequestGeneration;
   const renderRunId = shelfRenderRunId;
+  const header = document.getElementById('searchContainer');
+  if (header?.classList.contains('shelf-view-active') && window.matchMedia?.('(max-width: 600px)').matches) {
+    target.style.scrollMarginTop = Math.ceil(header.getBoundingClientRect().height + 8) + 'px';
+  }
   target.scrollIntoView({ behavior: 'instant', block: 'start' });
   function alignAfterLayout_(remaining) {
     window.requestAnimationFrame(function() {
@@ -885,11 +888,46 @@ function setBookRevealIndex_(element, index) {
   element.style.setProperty('--book-reveal-index', String(safeIndex));
 }
 
+function getShelfBookVolumeLabel_(book) {
+  if (!book) return '';
+  const title = String(book.title || '').normalize('NFKC').trim();
+  const partBook = { title: title
+    .replace(/[(〈【]\s*([上中下]巻?|[前後]編)\s*[)〉】]$/, ' $1')
+    .replace(/([上中下]巻|[前後]編)$/, ' $1') };
+  if (getSeriesPartLabel_(partBook)) return getSeriesVolumeLabel_(partBook);
+
+  // The index can also extract a year in parentheses or a number in the
+  // work's name. Never use shelf position, series order or a title as a fallback.
+  const volume = Number(book.volume);
+  if (!Number.isSafeInteger(volume) || volume < 1 || volume > 999) return '';
+  const series = String(book.seriesSearchTitle || '').normalize('NFKC');
+  const matchesVolume = number => Number(number) === volume;
+  const numbers = Array.from(title.matchAll(/\d+/g)).filter(match => matchesVolume(match[0]));
+  if (numbers.length === 1) {
+    const number = numbers[0];
+    const before = title.slice(0, number.index).trimEnd();
+    const after = title.slice(number.index + number[0].length).trimStart();
+    const explicit = /^巻/.test(after) || /(?:vol(?:ume)?\.?|その|[#×])$/i.test(before) ||
+      (/[(〈<]$/.test(before) && /^[)〉>]/.test(after));
+    if (!explicit) {
+      if (!before || (series.match(/\d+/g) || []).some(matchesVolume)) return '';
+      // Lightweight shelf responses and older snapshots lack series metadata.
+      // A bare number followed by more words may be part of the title.
+      const count = Number(book.seriesCount);
+      if (Number.isFinite(count) ? count < 2 : Boolean(after)) return '';
+    }
+  }
+  return getSeriesVolumeLabel_(book);
+}
+
 function createShelfBookElement_(book, originalIndex, data, revealIndex) {
   const button = document.createElement('button');
   button.type = 'button';
   button.className = 'shelf-book';
-  button.setAttribute('aria-label', `${book && book.title ? book.title : 'タイトルなし'} の詳細を開く`);
+  const volumeLabel = getShelfBookVolumeLabel_(book);
+  const bookTitle = String(book && book.title || 'タイトルなし');
+  const accessibleTitle = volumeLabel && !bookTitle.includes(volumeLabel) ? `${bookTitle}（${volumeLabel}）` : bookTitle;
+  button.setAttribute('aria-label', `${accessibleTitle} の詳細を開く`);
   setBookRevealIndex_(button, revealIndex);
   let tapStart = null;
   let suppressNextClick = false;
@@ -938,6 +976,13 @@ function createShelfBookElement_(book, originalIndex, data, revealIndex) {
   setupBookImageElement_(img, book, { track: false });
 
   imgWrap.appendChild(img);
+  if (volumeLabel) {
+    const label = document.createElement('span');
+    label.className = 'shelf-book-volume';
+    label.textContent = volumeLabel;
+    label.setAttribute('aria-hidden', 'true');
+    imgWrap.appendChild(label);
+  }
   button.appendChild(imgWrap);
 
   const title = document.createElement('span');

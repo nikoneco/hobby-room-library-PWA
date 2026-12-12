@@ -133,6 +133,14 @@ function buildBookDetailsHtml_(book) {
   `).join('');
 }
 
+function refreshEmptyResultCopy_(title, text) {
+  title = title || document.querySelector('#result .empty-result:not(.search-error) .empty-result-title');
+  text = text || document.querySelector('#result .empty-result:not(.search-error) .empty-result-text');
+  if (!title || !text) return;
+  title.textContent = getPwaLibrarianText_('empty.title', '該当する本が見つかりませんでした', { view: lastResult });
+  text.textContent = '検索語を短くするか、条件を減らしてみてください。';
+}
+
 function renderEmptyResult_(result) {
   if (!result) return;
 
@@ -141,17 +149,10 @@ function renderEmptyResult_(result) {
 
   const title = document.createElement('div');
   title.className = 'empty-result-title';
-  title.textContent = getPwaLibrarianText_(
-    'empty.title',
-    '該当する本が見つかりませんでした'
-  );
 
   const text = document.createElement('div');
   text.className = 'empty-result-text';
-  text.textContent = getPwaLibrarianText_(
-    'empty.text',
-    'キーワードを短くするか、条件チップを外してもう一度探してみてください。'
-  );
+  refreshEmptyResultCopy_(title, text);
 
   const actions = document.createElement('div');
   actions.className = 'empty-result-actions';

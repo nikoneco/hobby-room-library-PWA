@@ -7,7 +7,7 @@ const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 const plain = value => JSON.parse(JSON.stringify(value));
 const server = vm.createContext({ console, URL, encodeURIComponent });
 vm.runInContext(['config.js', 'Webアプリ.js', 'SeriesRegistry.js', 'コード.js'].map(read).join('\n'), server);
-const modalSource = read('script.modal.js.html');
+const modalSource = require('./client-sources').readClientScript('script.modal.js.html');
 const shimSource = read('docs/assets/js/gas-run-shim.js');
 function functionSource(source, name) {
   const start = source.indexOf('function ' + name + '(');

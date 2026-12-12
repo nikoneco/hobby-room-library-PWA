@@ -1,0 +1,185 @@
+<script>
+function getShelfGroupBookCount_(group) {
+  return (group && group.sections ? group.sections : []).reduce((groupTotal, section) => {
+    return groupTotal + (section.levels || []).reduce((sectionTotal, level) => {
+      return sectionTotal + ((level.books || []).length);
+    }, 0);
+  }, 0);
+}
+
+function getShelfNavTargetId_(index) {
+  return `bookshelf-group-${index + 1}`;
+}
+
+function getShelfViewStats_(groups, totalCount) {
+  const stats = {
+    total: Number(totalCount) || 0,
+    groups: Array.isArray(groups) ? groups.length : 0,
+    sections: 0,
+    levels: 0,
+    unresolved: 0
+  };
+
+  (groups || []).forEach(group => {
+    if (group && group.key === '__unknown__') {
+      stats.unresolved += Number(group.count || getShelfGroupBookCount_(group) || 0);
+    }
+
+    (group.sections || []).forEach(section => {
+      stats.sections += 1;
+      stats.levels += (section.levels || []).length;
+    });
+  });
+
+  return stats;
+}
+
+function renderShelfViewOverview_(groups, totalCount, immersive) {
+  const stats = getShelfViewStats_(groups, totalCount);
+  const overview = document.createElement('details');
+  overview.className = immersive ? 'shelf-view-overview immersive' : 'shelf-view-overview result';
+  overview.setAttribute('aria-label', '本棚表示の概要');
+  overview.innerHTML = `
+    <summary>${immersive ? '蔵書全体' : '検索結果'} ${stats.total}冊 <span>本棚の内訳</span></summary>
+    <div class="shelf-overview-details">${stats.groups}か所 / ${stats.levels}段 / 配置未定 ${stats.unresolved}冊</div>
+  `;
+
+  return overview;
+}
+
+function syncActiveShelfNavigation_(targetId) {
+  if (!targetId) return;
+
+  document.querySelectorAll('.shelf-jump-chip[data-shelf-target]').forEach(chip => {
+    const active = chip.dataset.shelfTarget === targetId;
+    chip.classList.toggle('is-active', active);
+    chip.setAttribute('aria-current', active ? 'true' : 'false');
+  });
+
+  syncRoomMapCurrent_(document, document.getElementById(targetId));
+
+  document.querySelectorAll('.bookshelf-group').forEach(group => {
+    group.classList.toggle('is-active', group.id === targetId);
+  });
+}
+
+let shelfRoomMapSelection_ = null;
+
+function disconnectShelfScrollSpy_() {
+  if (shelfScrollSpyObserver && typeof shelfScrollSpyObserver.disconnect === 'function') {
+    shelfScrollSpyObserver.disconnect();
+  }
+  shelfScrollSpyObserver = null;
+  shelfRoomMapSelection_ = null;
+}
+
+function bindShelfScrollSpy_(container) {
+  disconnectShelfScrollSpy_();
+
+  if (!container) return;
+  const sections = Array.from(container.querySelectorAll('.bookshelf-group[id]'));
+  if (!sections.length) return;
+
+  syncActiveShelfNavigation_(sections[0].id);
+
+  if (!('IntersectionObserver' in window)) return;
+
+  shelfScrollSpyObserver = new IntersectionObserver(entries => {
+    if (shelfRoomMapSelection_) {
+      // Layout can shift as shelves render. Keep the explicit map selection
+      // while its heading is still visible, then resume scroll tracking.
+      const heading = shelfRoomMapSelection_.querySelector('.bookshelf-group-title');
+      const rect = heading?.getBoundingClientRect();
+      if (shelfRoomMapSelection_.isConnected && rect && rect.bottom > 0 && rect.top < window.innerHeight) return;
+      shelfRoomMapSelection_ = null;
+    }
+    const visible = entries
+      .filter(entry => entry.isIntersecting)
+      .sort((a, b) => b.intersectionRatio - a.intersectionRatio);
+
+    if (!visible.length) return;
+    syncActiveShelfNavigation_(visible[0].target.id);
+  }, {
+    root: null,
+    rootMargin: '-22% 0px -58% 0px',
+    threshold: [0.02, 0.12, 0.28, 0.5]
+  });
+
+  sections.forEach(section => shelfScrollSpyObserver.observe(section));
+}
+
+function renderShelfJumpNav_(groups, totalCount, immersive) {
+  const isImmersive = Boolean(immersive);
+  const nav = document.createElement('nav');
+  nav.className = isImmersive ? 'shelf-jump-nav immersive' : 'shelf-jump-nav';
+  nav.setAttribute('aria-label', '本棚ジャンプ');
+
+  if (isImmersive) {
+    const header = document.createElement('div');
+    header.className = 'shelf-jump-nav-header';
+
+    const label = document.createElement('div');
+    label.className = 'shelf-jump-nav-label';
+    label.textContent = Number.isFinite(totalCount)
+      ? `棚ジャンプ / ${totalCount}冊`
+      : '棚ジャンプ';
+    header.appendChild(label);
+
+    const topButton = document.createElement('button');
+    topButton.type = 'button';
+    topButton.className = 'shelf-jump-top-btn';
+    topButton.textContent = 'トップに戻る';
+    topButton.onclick = function() {
+      resetSearch();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    };
+    header.appendChild(topButton);
+
+    nav.appendChild(header);
+  } else {
+    const label = document.createElement('div');
+    label.className = 'shelf-jump-nav-label';
+    label.textContent = Number.isFinite(totalCount)
+      ? `棚ジャンプ / ${totalCount}冊`
+      : '棚ジャンプ';
+    nav.appendChild(label);
+  }
+
+  const chips = document.createElement('div');
+  chips.className = 'shelf-jump-chip-row';
+
+  if (isImmersive) {
+    const mapButton = document.createElement('button');
+    mapButton.type = 'button';
+    mapButton.className = 'shelf-jump-chip shelf-jump-map-chip';
+    mapButton.innerHTML = `${uiIcon_('map', 'ui-icon-inline')}<span>マップ</span>`;
+    mapButton.onclick = function() {
+      openShelfRoomMapOverlay_(mapButton);
+    };
+    chips.appendChild(mapButton);
+  }
+
+  groups.forEach((group, index) => {
+    const groupCount = group.count || getShelfGroupBookCount_(group);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'shelf-jump-chip';
+    button.dataset.shelfTarget = getShelfNavTargetId_(index);
+    button.setAttribute('aria-label', `${group.label} ${groupCount}冊へ移動`);
+    button.innerHTML = `
+      <span class="shelf-jump-chip-label">${escapeHtml(group.label)}</span>
+      <span class="shelf-jump-chip-count">${escapeHtml(String(groupCount))}冊</span>
+    `;
+    button.onclick = function() {
+      const target = document.getElementById(button.dataset.shelfTarget);
+      if (!target) return;
+      syncActiveShelfNavigation_(button.dataset.shelfTarget);
+      scrollToShelfGroup_(target);
+    };
+    chips.appendChild(button);
+  });
+
+  nav.appendChild(chips);
+  return nav;
+}
+</script>

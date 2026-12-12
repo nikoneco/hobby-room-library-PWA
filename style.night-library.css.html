@@ -2797,6 +2797,92 @@ body.sandbox-redesign #searchContainer.shrink .button-group {
 body.sandbox-redesign #searchContainer.shrink .button-group > button {
   flex: 0 0 auto;
 }
+
+.mobile-search-header-space { display: none; }
+
+@media (max-width: 600px) {
+  body.sandbox-redesign #searchContainer.shrink:not(.shelf-immersive-active) {
+    transition-property: background-color, border-color, box-shadow;
+  }
+  body.sandbox-redesign #searchContainer.shrink:not(.shelf-immersive-active) .search-form {
+    transition: none;
+  }
+  body.sandbox-redesign #searchContainer.shrink.compact:not(.shelf-immersive-active) {
+    padding-block: max(8px, env(safe-area-inset-top)) 8px;
+  }
+  body.sandbox-redesign #searchContainer.shrink.compact:not(.shelf-immersive-active)
+    :is(.preview-brand, .sensitive-toggle, #searchStatusChips, #searchStatusLibrarianNote) {
+    display: none;
+  }
+  body.sandbox-redesign #searchContainer.shrink.compact:not(.shelf-immersive-active) #viewToggle {
+    display: none !important;
+  }
+  body.sandbox-redesign #searchContainer.shrink.compact #searchStatusArea {
+    margin: 0;
+    padding: 0;
+  }
+  body.sandbox-redesign #searchContainer.shrink.compact #searchStatusArea:not([hidden]) {
+    display: flex;
+    justify-content: flex-start;
+    align-items: center;
+  }
+  body.sandbox-redesign #searchContainer.shrink.compact #searchStatusCount {
+    margin: 0;
+    border: 0;
+    padding: 0;
+    font-size: 0.875rem;
+  }
+  body.sandbox-redesign #searchContainer.shrink.compact .search-form { font-size: 1em; }
+  body.sandbox-redesign.pwa-shell #searchContainer.shrink.compact {
+    padding-block-start: max(12px, env(safe-area-inset-top));
+  }
+  body.sandbox-redesign.pwa-shell #searchContainer.shrink.compact:has(#searchStatusArea[hidden]) {
+    padding-block-start: calc(max(12px, env(safe-area-inset-top)) + 44px);
+  }
+  body.sandbox-redesign.pwa-shell #searchContainer.shrink.compact #searchStatusArea {
+    min-block-size: 44px;
+    padding-inline-end: 48px;
+  }
+  body.sandbox-redesign #searchContainer.shrink.compact:not(.shelf-immersive-active) + .mobile-search-header-space {
+    display: block;
+  }
+  body.sandbox-redesign:not(.shelf-view-active) #searchContainer.shrink.compact ~ #result {
+    padding-top: clamp(0.9rem, 3.5vh, 1.7rem);
+    scroll-margin-top: clamp(5.2rem, 18vh, 7.4rem);
+  }
+}
+
+/* Leave room for the first covers even before a short screen starts scrolling. */
+@media (max-width: 600px) and (max-height: 660px) {
+  body.sandbox-redesign.shelf-view-active:not(.shelf-immersive-active) #result {
+    padding-top: 4px;
+  }
+  body.sandbox-redesign #result .shelf-view-overview.result { margin: 0; }
+  body.sandbox-redesign #result .shelf-view-overview.result ~ .bookshelf-group {
+    padding-block: 8px;
+  }
+  body.sandbox-redesign #result .shelf-view-overview.result ~ .bookshelf-group .bookshelf-group-title {
+    margin: 0;
+    padding-bottom: 6px;
+  }
+  body.sandbox-redesign #result .shelf-view-overview.result ~ .bookshelf-group .bookshelf-section {
+    margin-top: 6px;
+  }
+  body.sandbox-redesign #result .shelf-view-overview.result ~ .bookshelf-group .bookshelf-section-title {
+    margin: 0;
+    font-size: 14px;
+  }
+  body.sandbox-redesign #result .shelf-view-overview.result ~ .bookshelf-group .bookshelf-level {
+    margin-top: 4px;
+  }
+  body.sandbox-redesign #result .shelf-view-overview.result ~ .bookshelf-group .bookshelf-level-title {
+    margin-bottom: 0;
+  }
+  body.sandbox-redesign #result .shelf-view-overview.result ~ .bookshelf-group .bookshelf-strip {
+    padding-top: 4px;
+  }
+}
+
 @media (max-height: 480px) {
   body.pwa-shell.sandbox-redesign #image-popup-content.popup-card-enabled { height: calc(100dvh - 20px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); max-height: calc(100dvh - 20px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); }
   .popup-card-front, .popup-card-back { padding-top: 12px; padding-bottom: 64px; }

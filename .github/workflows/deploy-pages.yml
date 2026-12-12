@@ -52,6 +52,15 @@ jobs:
       - name: Check client JavaScript
         run: node tools/check-client-js.js
 
+      - name: Check split sources, librarian lines and mobile header
+        run: |
+          node tools/check-client-sources.js
+          node tools/check-librarian.js
+          node tools/check-mobile-header.js
+
+      - name: Check release comparison with offline fixtures
+        run: node tools/check-release-comparison.js
+
       - name: Check client request races
         run: node tools/check-client-races.js
 

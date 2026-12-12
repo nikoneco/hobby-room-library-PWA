@@ -1,0 +1,132 @@
+<script>
+function countPreviewMatches_(params) {
+  if (isPwaShell_()) {
+    const manager = window.ShumiLibraryLocalIndex;
+    return manager && typeof manager.countMatches === 'function'
+      ? manager.countMatches(buildPreviewCountArgs_(params))
+      : null;
+  }
+  if (!PREVIEW_INDEX_READY || !Array.isArray(PREVIEW_INDEX)) return null;
+
+  const criteria = buildClientSearchCriteria_(params);
+  let count = 0;
+
+  for (let i = 0; i < PREVIEW_INDEX.length; i++) {
+    if (matchesSearchCriteria_(PREVIEW_INDEX[i], criteria)) {
+      count++;
+    }
+  }
+
+  return count;
+}
+
+
+function getSearchParamsKey_(params) {
+  return JSON.stringify(normalizeSearchParams_(params));
+}
+
+function buildPreviewCountArgs_(params) {
+  const p = normalizeSearchParams_(params);
+  return [p.keyword, p.detailTitle, p.detailYomi, p.detailAuthor, p.detailPublisher,
+    p.detailStory, p.detailTheme, p.detailMood, p.detailStatus, p.detailReleasedFromYear,
+    p.detailReleasedFromMonth, p.detailReleasedToYear, p.detailReleasedToMonth, p.detailMedia];
+}
+
+function cancelPreviewCountRequest_() {
+  PREVIEW_COUNT_REQUEST_SEQ++;
+  if (PREVIEW_COUNT_DEBOUNCE_TIMER !== null) clearTimeout(PREVIEW_COUNT_DEBOUNCE_TIMER);
+  PREVIEW_COUNT_DEBOUNCE_TIMER = null;
+}
+
+function requestAuthoritativePreviewCount_(preview, params) {
+  cancelPreviewCountRequest_();
+  const requestSeq = PREVIEW_COUNT_REQUEST_SEQ;
+
+  function isCurrent_() {
+    return requestSeq === PREVIEW_COUNT_REQUEST_SEQ && searchPreviewState_ === preview &&
+      getSearchParamsKey_(getEffectiveSearchParams_()) === preview.paramsKey;
+  }
+  function finish_(count) {
+    if (!isCurrent_()) return;
+    if (typeof count !== 'number' || !Number.isInteger(count) || count < 0) {
+      fail_(new Error('Invalid preview count'));
+      return;
+    }
+    preview.previewCount = count;
+    preview.previewReady = true;
+    preview.previewPending = false;
+    renderSearchStatus_();
+  }
+  function fail_(err) {
+    if (!isCurrent_()) return;
+    console.warn('countPreviewMatchesAuthoritative failed:', err);
+    preview.previewPending = false;
+    preview.previewUnavailable = true;
+    renderSearchStatus_();
+  }
+  function requestRemote_() {
+    if (!isCurrent_()) return;
+    google.script.run.withSuccessHandler(finish_).withFailureHandler(fail_)
+      .countPreviewMatchesAuthoritative(...buildPreviewCountArgs_(params));
+  }
+  function useLocal_() {
+    if (!isCurrent_()) return true;
+    const count = countPreviewMatches_(params);
+    if (count === null) return false;
+    finish_(count);
+    return true;
+  }
+
+  PREVIEW_COUNT_DEBOUNCE_TIMER = setTimeout(function() {
+    PREVIEW_COUNT_DEBOUNCE_TIMER = null;
+    try {
+      if (useLocal_()) return;
+      const manager = window.ShumiLibraryLocalIndex;
+      if (isPwaShell_() && manager && typeof manager.whenReadyForSearch === 'function') {
+        Promise.resolve(manager.whenReadyForSearch()).then(function() {
+          try { if (!useLocal_()) requestRemote_(); } catch (err) { fail_(err); }
+        }, requestRemote_);
+      } else {
+        requestRemote_();
+      }
+    } catch (err) { fail_(err); }
+  }, 250);
+}
+
+function syncSearchStatusPreviewFromForm_(refresh) {
+  syncSearchInputClearButtons_();
+  syncExtraFilterLabel_();
+  if (refresh && advancedSearchSession_) advancedSearchSession_.preview = null;
+
+  const params = normalizeSearchParams_(getEffectiveSearchParams_());
+  const paramsKey = getSearchParamsKey_(params);
+  const hasConditions = hasAnySearchCondition_(params);
+  const appliedParams = searchStatusState.params;
+  if ((appliedParams ? paramsKey === getSearchParamsKey_(appliedParams) : !hasConditions) ||
+      (submittedSearchParams_ && paramsKey === getSearchParamsKey_(submittedSearchParams_))) {
+    if (!searchPreviewState_) return;
+    cancelPreviewCountRequest_();
+    searchPreviewState_ = null;
+    renderSearchStatus_();
+    return;
+  }
+
+  if (!refresh && searchPreviewState_?.paramsKey === paramsKey) return;
+  const mode = hasAnyAdvancedCondition_(params) ? 'advanced' : 'normal';
+  const preview = {
+    mode,
+    paramsKey,
+    visible: true,
+    chips: buildSearchStatusChips_(mode, params),
+    message: hasConditions ? '' : '条件の変更は未反映',
+    previewCount: null,
+    previewReady: false,
+    previewPending: hasConditions,
+    previewUnavailable: false
+  };
+  searchPreviewState_ = preview;
+  renderSearchStatus_();
+  if (hasConditions) requestAuthoritativePreviewCount_(preview, params);
+  else cancelPreviewCountRequest_();
+}
+</script>

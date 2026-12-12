@@ -1,6 +1,4 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const vm = require('node:vm');
 
 function fixture() {
@@ -40,7 +38,7 @@ function fixture() {
   });
   const run = source => vm.runInContext(source, context);
   for (const name of ['script.state.js.html', 'script.search.js.html', 'script.shelf.js.html', 'script.modal.js.html']) {
-    const html = fs.readFileSync(path.join(__dirname, '..', name), 'utf8');
+    const html = require('./client-sources').readClientScript(name);
     run(html.replace(/^\s*<script>\s*/, '').replace(/\s*<\/script>\s*$/, ''));
   }
   Object.assign(context, {

@@ -1,0 +1,390 @@
+<script>
+function sameSuggestionValues_(values, entries) {
+  return values.length === entries.length && values.every((value, index) => value === entries[index].value);
+}
+
+function sameSuggestionPairs_(pairs, cachedPairs) {
+  return pairs.length === cachedPairs.length && pairs.every((pair, index) => {
+    const cached = cachedPairs[index];
+    return pair === cached || (Array.isArray(pair) && Array.isArray(cached) &&
+      pair.length === cached.length && pair.every((value, part) => value === cached[part]));
+  });
+}
+
+function getNormalizedSuggestionData_(input) {
+  const manager = window.ShumiLibraryLocalIndex;
+  const groupedTitles = manager && typeof manager.getSuggestionTitles === 'function'
+    ? manager.getSuggestionTitles(input)
+    : (SUGGEST_DATA.seriesTitles || []);
+  const revision = manager && typeof manager.getRevision === 'function' ? String(manager.getRevision() || '') : '';
+  const titles = SUGGEST_DATA.titles || [];
+  const authors = SUGGEST_DATA.authors || [];
+  const yomis = SUGGEST_DATA.yomis || [];
+  const pairs = Array.isArray(SUGGEST_DATA.titleYomiPairs) ? SUGGEST_DATA.titleYomiPairs : [];
+  const cached = normalizedSuggestionCache_;
+  // Compare values as well as revision: legacy metadata can be replaced or edited
+  // without a revision, and a manager may return a new series array on each call.
+  if (cached && cached.manager === manager && cached.revision === revision && cached.previewSource === PREVIEW_INDEX &&
+      sameSuggestionPairs_(pairs, cached.pairs) &&
+      sameSuggestionValues_(groupedTitles, cached.series) &&
+      sameSuggestionValues_(titles, cached.titles) &&
+      sameSuggestionValues_(authors, cached.authors) &&
+      sameSuggestionValues_(yomis, cached.yomis)) return cached;
+
+  const entries = values => values.map(value => ({ value, normalized: normalizeKana(value) }));
+  // Lazy and bounded to one pool. Construct completely before replacing the old
+  // pool, so a failed metadata read/build cannot leave a partially cached result.
+  const next = {
+    manager, revision, previewSource: PREVIEW_INDEX, pairs: pairs.map(pair => Array.isArray(pair) ? pair.slice() : pair),
+    series: entries(groupedTitles), titles: entries(titles), authors: entries(authors),
+    yomis: entries(yomis).map(entry => {
+      const shortValue = String(entry.value).replace(/[\s.・]+(?:第)?[0-9０-９]+(?:巻)?\s*$/, '');
+      return Object.assign(entry, { shortValue, shortNormalized: normalizeKana(shortValue) });
+    })
+  };
+  next.preview = PREVIEW_INDEX.length ? PREVIEW_INDEX : pairs.filter(pair =>
+    Array.isArray(pair) && pair.length === 2 && Number.isInteger(pair[0]) && Number.isInteger(pair[1]) &&
+    pair[0] >= 0 && pair[0] < titles.length && pair[1] >= 0 && pair[1] < yomis.length).map(pair => ({
+    title: next.titles[pair[0]].normalized, yomi: next.yomis[pair[1]].normalized
+  }));
+  normalizedSuggestionCache_ = next;
+  return next;
+}
+
+function suggest(input, type) {
+  if (!input || input.length < 1 || !['keyword', 'detailTitle'].includes(type)) return [];
+  const nInput = normalizeKana(input);
+  const pool = getNormalizedSuggestionData_(input);
+  const seriesMatches = pool.series.filter(entry => entry.normalized.includes(nInput));
+  const hiddenBySeries = entry => seriesMatches.some(series => entry.normalized.startsWith(series.normalized));
+  const result = [];
+  const seen = new Set();
+  function add_(value, normalized) {
+    if (seen.has(value)) return false;
+    seen.add(value);
+    if (normalized.includes(nInput)) result.push(value);
+    return result.length === 6;
+  }
+
+  // Preserve the legacy Set/concatenation order, stopping only after the same
+  // first six distinct matches. Suppression uses the original, unstripped yomi.
+  for (const entry of seriesMatches) if (add_(entry.value, entry.normalized)) return result;
+  for (const entry of pool.titles) {
+    if (!hiddenBySeries(entry) && add_(entry.value, entry.normalized)) return result;
+  }
+  if (type === 'keyword') {
+    for (const entry of pool.authors) if (add_(entry.value, entry.normalized)) return result;
+    const keepVolume = /[0-9０-９]/.test(input);
+    for (const entry of pool.yomis) {
+      if (hiddenBySeries(entry)) continue;
+      if (add_(keepVolume ? entry.value : entry.shortValue,
+        keepVolume ? entry.normalized : entry.shortNormalized)) return result;
+    }
+  }
+  // Keep all established suggestions and their ranking. Only fill a previously
+  // empty mixed-script query using actual paired title/reading index records.
+  if (!result.length) return suggestAlignedTitles_(nInput, pool, type);
+  return result;
+}
+
+function suggestAlignedTitles_(query, pool, type) {
+  const matcher = window.ShumiLibrarySearchMatcher;
+  if (!matcher) return [];
+  const alignment = matcher.prepareAlignment(query);
+  const readingOnly = type === 'detailTitle' && /^[\u3041-\u3096\u30fc]+$/.test(query);
+  if (!alignment && !readingOnly) return [];
+  const matchedTitles = new Set();
+  for (const item of pool.preview) {
+    if ((readingOnly && String(item.yomi || '').includes(query)) ||
+        matcher.matchesAlignment(alignment, item)) matchedTitles.add(String(item.title || ''));
+  }
+  if (!matchedTitles.size) return [];
+  const matched = Array.from(matchedTitles);
+  const series = pool.series.filter(entry => matched.some(title => title.startsWith(entry.normalized)));
+  const values = series.map(entry => entry.value);
+  for (const entry of pool.titles) {
+    if (matchedTitles.has(entry.normalized) && !series.some(group => entry.normalized.startsWith(group.normalized))) values.push(entry.value);
+  }
+  return Array.from(new Set(values)).slice(0, 6);
+}
+
+const SEARCH_TEXT_INPUT_IDS_ = ['keyword', 'detailTitle', 'detailYomi', 'detailAuthor'];
+const SEARCH_IME_COMMIT_WINDOW_MS_ = 50;
+const searchInputStates_ = new WeakMap();
+let lastSearchInput_ = null;
+let searchSubmitHandled_ = false;
+let searchKeyboardIntent_ = false;
+let searchButtonIntent_ = false;
+
+function isSearchCompositionEvent_(event) {
+  if (!event) return false;
+  const input = event.target;
+  const state = input && searchInputStates_.get(input);
+  return Boolean(event.isComposing || event.keyCode === 229 || (input && input.dataset && input.dataset.composing === 'true') ||
+    (event.key === 'Enter' && state && (state.imeEnterDown || (!state.released && Date.now() - state.endedAt < SEARCH_IME_COMMIT_WINDOW_MS_))));
+}
+
+function syncSearchInputClearButtons_() {
+  SEARCH_TEXT_INPUT_IDS_.forEach(id => {
+    const input = document.getElementById(id);
+    const button = document.getElementById(id + '-clear');
+    if (input && button) button.hidden = !input.value;
+  });
+}
+
+function markSearchSubmitHandled_() {
+  searchSubmitHandled_ = true;
+  setTimeout(() => { searchSubmitHandled_ = false; }, 0);
+}
+
+function bindSearchInputControls_() {
+  SEARCH_TEXT_INPUT_IDS_.forEach(id => {
+    const input = document.getElementById(id);
+    if (!input) return;
+    const state = { endedAt: -Infinity, released: true, enterDown: false, imeEnterDown: false, consumed: false };
+    searchInputStates_.set(input, state);
+    input.addEventListener('focus', () => { lastSearchInput_ = input; syncSearchInputClearButtons_(); });
+    input.addEventListener('compositionstart', () => { input.dataset.composing = 'true'; });
+    input.addEventListener('compositionend', () => {
+      input.dataset.composing = 'false';
+      state.endedAt = Date.now();
+      state.released = false;
+      syncSearchInputClearButtons_();
+    });
+    input.addEventListener('keydown', event => {
+      if (event.key !== 'Enter') return;
+      if (isSearchCompositionEvent_(event)) {
+        state.imeEnterDown = true;
+        state.endedAt = Date.now();
+        // Do not cancel an active IME's default conversion/confirmation action.
+        if (!event.isComposing && event.keyCode !== 229 && input.dataset.composing !== 'true') event.preventDefault();
+      } else if (!event.repeat && !state.enterDown) {
+        searchSubmitHandled_ = false;
+        state.consumed = false;
+      }
+      state.enterDown = true;
+    }, true);
+    input.addEventListener('keyup', event => {
+      if (event.key !== 'Enter') return;
+      state.enterDown = false;
+      state.imeEnterDown = false;
+      state.consumed = false;
+      state.released = true;
+    });
+    input.addEventListener('blur', () => {
+      // Keyup can land elsewhere after focus moves; do not retain a held key.
+      state.enterDown = false;
+      state.imeEnterDown = false;
+      state.consumed = false;
+      state.released = true;
+    });
+    const button = document.getElementById(id + '-clear');
+    if (!button) return;
+    button.addEventListener('pointerdown', event => { event.preventDefault(); });
+    button.addEventListener('click', () => {
+      input.focus({ preventScroll: true });
+      input.value = '';
+      if (Object.prototype.hasOwnProperty.call(currentSuggestList, id)) {
+        currentSuggestList[id] = [];
+        currentSuggestIndex[id] = -1;
+        closeSuggest_(id + '-suggest');
+      }
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  });
+  syncSearchInputClearButtons_();
+}
+
+function bindSearchSubmitHandlers_() {
+  const form = document.getElementById('librarySearchForm');
+  if (!form) return;
+  form.querySelectorAll('[data-action="search"]').forEach(button => {
+    button.addEventListener('click', event => {
+      // Keyboard implicit clicks have detail=0 and keep focus on the input.
+      searchButtonIntent_ = event.detail > 0 || document.activeElement === button;
+      setTimeout(() => { searchButtonIntent_ = false; }, 0);
+    });
+  });
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const intentional = searchKeyboardIntent_ || searchButtonIntent_;
+    searchKeyboardIntent_ = false;
+    searchButtonIntent_ = false;
+    const input = SEARCH_TEXT_INPUT_IDS_.includes(document.activeElement && document.activeElement.id) ? document.activeElement : lastSearchInput_;
+    const state = input && searchInputStates_.get(input);
+    if (searchSubmitHandled_ || (!intentional && state &&
+        (input.dataset.composing === 'true' || state.imeEnterDown || state.consumed || Date.now() - state.endedAt < SEARCH_IME_COMMIT_WINDOW_MS_))) return;
+    markSearchSubmitHandled_();
+    if (state && state.enterDown) state.consumed = true;
+    hideAllSuggest();
+    search();
+  });
+  SEARCH_TEXT_INPUT_IDS_.forEach(id => {
+    const input = document.getElementById(id);
+    if (!input) return;
+    input.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || event.defaultPrevented || isSearchCompositionEvent_(event)) return;
+      event.preventDefault();
+      if (event.repeat) return;
+      searchKeyboardIntent_ = true;
+      form.requestSubmit();
+      searchKeyboardIntent_ = false;
+    });
+  });
+}
+
+function closeSuggest_(suggestId) {
+  const box = document.getElementById(suggestId);
+  const input = document.getElementById(suggestId.replace(/-suggest$/, ''));
+  if (box) box.style.display = 'none';
+  if (input) {
+    input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-activedescendant');
+  }
+}
+
+function chooseSuggestion_(input, suggestId, value) {
+  markSearchSubmitHandled_();
+  const state = searchInputStates_.get(input);
+  if (state && state.enterDown) state.consumed = true;
+  input.value = value;
+  closeSuggest_(suggestId);
+  input.focus();
+  syncSearchStatusPreviewFromForm_();
+}
+
+function showSuggestList(inputId, suggestId, type) {
+  const input = document.getElementById(inputId);
+  const suggestBox = document.getElementById(suggestId);
+  const value = input.value;
+  const list = suggest(value, type);
+
+  currentSuggestList[type] = list;
+  currentSuggestIndex[type] = -1;
+  suggestBox.innerHTML = '';
+
+  if (list.length === 0 || !value) {
+    closeSuggest_(suggestId);
+    return;
+  }
+
+  suggestBox.style.display = 'block';
+  input.setAttribute('aria-expanded', 'true');
+  input.removeAttribute('aria-activedescendant');
+  list.forEach((item, index) => {
+    const div = document.createElement('div');
+    div.className = 'suggest-item';
+    div.id = `${suggestId}-${index}`;
+    div.setAttribute('role', 'option');
+    div.setAttribute('aria-selected', 'false');
+    div.innerHTML = highlightMatch(item, value);
+    div.onmousedown = event => event.preventDefault();
+    div.onclick = function() {
+      chooseSuggestion_(input, suggestId, item);
+    };
+    suggestBox.appendChild(div);
+  });
+}
+
+function updateSuggestActive(suggestId, type) {
+  const suggestBox = document.getElementById(suggestId);
+  const items = suggestBox.querySelectorAll('.suggest-item');
+  const input = document.getElementById(suggestId.replace(/-suggest$/, ''));
+  items.forEach((el, idx) => {
+    el.setAttribute('aria-selected', idx === currentSuggestIndex[type] ? 'true' : 'false');
+    if (idx === currentSuggestIndex[type]) {
+      el.classList.add('active');
+      input.setAttribute('aria-activedescendant', el.id);
+      el.scrollIntoView({ block: 'nearest' });
+    } else {
+      el.classList.remove('active');
+    }
+  });
+}
+
+function hideSuggestBox(suggestId) {
+  setTimeout(() => {
+    const input = document.getElementById(suggestId.replace(/-suggest$/, ''));
+    // Keep the pressed action in place until its click handler runs.
+    const active = document.activeElement;
+    if (active && typeof active.closest === 'function' && active.closest('#searchContainer [data-action]')) return;
+    if (document.activeElement !== input) closeSuggest_(suggestId);
+  }, 150);
+}
+
+function hideAllSuggest() {
+  ['keyword-suggest', 'detailTitle-suggest'].forEach(id => {
+    closeSuggest_(id);
+  });
+}
+
+function addSuggestKeyHandler(inputId, suggestId, type) {
+  const input = document.getElementById(inputId);
+  input.addEventListener('keydown', function(event) {
+    if (isSearchCompositionEvent_(event)) return;
+    const suggestBox = document.getElementById(suggestId);
+    if (suggestBox.style.display === 'block') {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        if (currentSuggestIndex[type] < currentSuggestList[type].length - 1) {
+          currentSuggestIndex[type]++;
+        } else {
+          currentSuggestIndex[type] = 0;
+        }
+        updateSuggestActive(suggestId, type);
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        if (currentSuggestIndex[type] > 0) {
+          currentSuggestIndex[type]--;
+        } else {
+          currentSuggestIndex[type] = currentSuggestList[type].length - 1;
+        }
+        updateSuggestActive(suggestId, type);
+      } else if (event.key === 'Enter') {
+        if (currentSuggestIndex[type] >= 0 && currentSuggestList[type][currentSuggestIndex[type]]) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          chooseSuggestion_(input, suggestId, currentSuggestList[type][currentSuggestIndex[type]]);
+        }
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeSuggest_(suggestId);
+      } else if (event.key === 'Tab') {
+        closeSuggest_(suggestId);
+      }
+    }
+  });
+}
+
+function highlightMatch(text, input) {
+  const sourceText = String(text || '');
+  if (!input) return escapeHtml(sourceText);
+
+  const nText = normalizeKana(sourceText);
+  const nInput = normalizeKana(input);
+  const index = nText.indexOf(nInput);
+  if (index === -1) return escapeHtml(sourceText);
+
+  let origStart = 0;
+  let origLen = 0;
+  let normCount = 0;
+
+  for (let i = 0; i < sourceText.length; i++) {
+    const cNorm = normalizeKana(sourceText[i]);
+    if (normCount === index) origStart = i;
+    normCount += cNorm.length;
+    if (normCount >= index + nInput.length) {
+      origLen = i - origStart + 1;
+      break;
+    }
+  }
+
+  if (origLen <= 0) return escapeHtml(sourceText);
+
+  const before = sourceText.slice(0, origStart);
+  const match = sourceText.slice(origStart, origStart + origLen);
+  const after = sourceText.slice(origStart + origLen);
+  return `${escapeHtml(before)}<span class="highlight-match">${escapeHtml(match)}</span>${escapeHtml(after)}`;
+}
+</script>

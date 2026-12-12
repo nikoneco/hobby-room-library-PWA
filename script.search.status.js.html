@@ -1,0 +1,578 @@
+<script>
+function clearAdvancedFields() {
+  const ids = [
+    'detailTitle',
+    'detailYomi',
+    'detailAuthor',
+    'detailPublisher',
+    'detailMedia',
+    'detailStory',
+    'detailTheme',
+    'detailMood',
+    'detailStatus',
+    'detailReleasedFromYear',
+    'detailReleasedFromMonth',
+    'detailReleasedToYear',
+    'detailReleasedToMonth'
+  ];
+
+  ids.forEach(id => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.value = '';
+  });
+
+  syncReleasedRangeOptions_();
+  syncSearchInputClearButtons_();
+}
+
+function clearSearchConditions() {
+  document.getElementById('keyword').value = '';
+  clearAdvancedFields();
+  hideAllSuggest();
+  syncSearchStatusPreviewFromForm_();
+}
+
+function clearSearchFormValuesForBrowse_() {
+  if (typeof hideAllSuggest === 'function') hideAllSuggest();
+
+  const keywordEl = document.getElementById('keyword');
+  if (keywordEl) keywordEl.value = '';
+
+  [
+    'detailTitle',
+    'detailYomi',
+    'detailAuthor',
+    'detailPublisher',
+    'detailMedia',
+    'detailStory',
+    'detailTheme',
+    'detailMood',
+    'detailStatus',
+    'detailReleasedFromYear',
+    'detailReleasedFromMonth',
+    'detailReleasedToYear',
+    'detailReleasedToMonth'
+  ].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  });
+
+  if (typeof syncReleasedRangeOptions_ === 'function') {
+    syncReleasedRangeOptions_();
+  }
+  syncSearchInputClearButtons_();
+}
+
+function getSearchStatusElements_() {
+  return {
+    area: document.getElementById('searchStatusArea'),
+    count: document.getElementById('searchStatusCount'),
+    chips: document.getElementById('searchStatusChips'),
+    note: document.getElementById('searchStatusLibrarianNote')
+  };
+}
+
+function getSearchStatusModeClass_(mode) {
+  if (mode === 'random') return 'is-random';
+  if (mode === 'shelf') return 'is-shelf';
+  if (mode === 'result') return 'is-result';
+  if (mode === 'notice') return 'is-notice';
+  return 'is-preview';
+}
+
+function getAdvancedSearchParams_() {
+  return {
+    keyword: document.getElementById('keyword').value || '',
+    detailTitle: document.getElementById('detailTitle').value || '',
+    detailYomi: document.getElementById('detailYomi').value || '',
+    detailAuthor: document.getElementById('detailAuthor').value || '',
+    detailPublisher: document.getElementById('detailPublisher').value || '',
+    detailMedia: document.getElementById('detailMedia').value || '',
+    detailStory: document.getElementById('detailStory').value || '',
+    detailTheme: document.getElementById('detailTheme').value || '',
+    detailMood: document.getElementById('detailMood').value || '',
+    detailStatus: document.getElementById('detailStatus').value || '',
+    detailReleasedFromYear: document.getElementById('detailReleasedFromYear').value || '',
+    detailReleasedFromMonth: document.getElementById('detailReleasedFromMonth').value || '',
+    detailReleasedToYear: document.getElementById('detailReleasedToYear').value || '',
+    detailReleasedToMonth: document.getElementById('detailReleasedToMonth').value || ''
+  };
+}
+
+
+function getEffectiveSearchParams_() {
+  const params = getAdvancedSearchParams_();
+  if (isAdvancedOpen() || hasAnyAdvancedCondition_(params)) return params;
+
+  return {
+    keyword: params.keyword,
+    detailTitle: '',
+    detailYomi: '',
+    detailAuthor: '',
+    detailPublisher: '',
+    detailMedia: '',
+    detailStory: '',
+    detailTheme: '',
+    detailMood: '',
+    detailStatus: '',
+    detailReleasedFromYear: '',
+    detailReleasedFromMonth: '',
+    detailReleasedToYear: '',
+    detailReleasedToMonth: ''
+  };
+}
+
+
+function formatReleasedChipPart_(year, month) {
+  if (!year) return '';
+  return month ? `${year}年${Number(month)}月` : `${year}年`;
+}
+
+function buildReleasedChipLabel_(params) {
+  const fromYear = params.detailReleasedFromYear || '';
+  const fromMonth = params.detailReleasedFromMonth || '';
+  const toYear = params.detailReleasedToYear || '';
+  const toMonth = params.detailReleasedToMonth || '';
+
+  if (!fromYear && !toYear) return '';
+
+  const fromLabel = formatReleasedChipPart_(fromYear, fromMonth);
+  const toLabel = formatReleasedChipPart_(toYear, toMonth);
+
+  if (fromYear && toYear) {
+    return `${fromLabel}〜${toLabel}`;
+  }
+  if (fromYear) {
+    return `${fromLabel}以降`;
+  }
+  return `${toLabel}以前`;
+}
+
+function normalizeReleasedYmClient_(year, month, isFrom) {
+  if (!year) return 0;
+  const value = `${year}-${month || (isFrom ? '01' : '12')}`.trim().normalize('NFKC');
+  const match = value.match(/^(\d{4})-(\d{2})$/);
+  if (!match || Number(match[2]) < 1 || Number(match[2]) > 12) return 0;
+  return Number(match[1]) * 100 + Number(match[2]);
+}
+
+function toggleMonthEnabled_(yearId, monthId) {
+  const year = document.getElementById(yearId);
+  const month = document.getElementById(monthId);
+  if (!year || !month) return;
+
+  const hasYear = Boolean(year.value);
+  month.disabled = !hasYear;
+
+  if (!hasYear) {
+    month.value = '';
+  }
+}
+
+function buildSearchStatusChips_(mode, params) {
+  const chips = [];
+
+  if (mode === 'normal') {
+    if (params.keyword) {
+      chips.push({
+        key: 'keyword',
+        value: params.keyword,
+        labelPrefix: '検索',
+        label: params.keyword,
+        className: '',
+        removable: true
+      });
+    }
+    return chips;
+  }
+
+  if (mode === 'random') {
+    chips.push({
+      key: 'random',
+      value: 'random',
+      label: 'おまかせ10冊',
+      className: 'random',
+      removable: false
+    });
+    return chips;
+  }
+
+  if (mode === 'shelf') {
+    chips.push({
+      key: 'shelf',
+      value: 'all',
+      label: '本棚全体',
+      className: 'shelf',
+      removable: false
+    });
+
+    if (params && params.source === 'cache') {
+      chips.push({
+        key: 'bookshelfCache',
+        value: 'cache',
+        label: '端末保存から表示',
+        className: 'cache',
+        removable: false
+      });
+      if (params.refreshing) {
+        chips.push({
+          key: 'bookshelfRefreshing',
+          value: 'refreshing',
+          label: '更新中',
+          className: 'sync',
+          removable: false
+        });
+      }
+      if (params.refreshFailed) {
+        chips.push({
+          key: 'bookshelfRefreshFailed',
+          value: 'refreshFailed',
+          label: '通信復帰後に更新',
+          className: 'warning',
+          removable: false
+        });
+      }
+    } else if (params && params.source === 'network') {
+      chips.push({
+        key: 'bookshelfNetwork',
+        value: 'network',
+        label: '更新済み',
+        className: 'sync',
+        removable: false
+      });
+    }
+    return chips;
+  }
+
+  if (mode !== 'advanced') return chips;
+
+  if (params.keyword) {
+    chips.push({
+      key: 'keyword',
+      value: params.keyword,
+      labelPrefix: '検索',
+      label: params.keyword,
+      className: '',
+      removable: true
+    });
+  }
+  if (params.detailTitle) {
+    chips.push({
+      key: 'detailTitle',
+      value: params.detailTitle,
+      labelPrefix: 'タイトル',
+      label: params.detailTitle,
+      className: '',
+      removable: true
+    });
+  }
+  if (params.detailYomi) {
+    chips.push({
+      key: 'detailYomi',
+      value: params.detailYomi,
+      labelPrefix: '読み',
+      label: params.detailYomi,
+      className: '',
+      removable: true
+    });
+  }
+  if (params.detailAuthor) {
+    chips.push({
+      key: 'detailAuthor',
+      value: params.detailAuthor,
+      labelPrefix: '著者・関係者',
+      label: params.detailAuthor,
+      className: '',
+      removable: true
+    });
+  }
+  if (params.detailPublisher) {
+    chips.push({
+      key: 'detailPublisher',
+      value: params.detailPublisher,
+      labelPrefix: '出版社',
+      label: params.detailPublisher,
+      className: '',
+      removable: true
+    });
+  }
+  if (params.detailMedia) {
+    chips.push({
+      key: 'detailMedia',
+      value: params.detailMedia,
+      labelPrefix: '媒体',
+      label: params.detailMedia,
+      className: 'media',
+      removable: true
+    });
+  }
+  if (params.detailStory) {
+    chips.push({
+      key: 'detailStory',
+      value: params.detailStory,
+      labelPrefix: 'ストーリー',
+      label: params.detailStory,
+      className: '',
+      removable: true
+    });
+  }
+  if (params.detailTheme) {
+    chips.push({
+      key: 'detailTheme',
+      value: params.detailTheme,
+      labelPrefix: '題材',
+      label: params.detailTheme,
+      className: '',
+      removable: true
+    });
+  }
+  if (params.detailMood) {
+    chips.push({
+      key: 'detailMood',
+      value: params.detailMood,
+      labelPrefix: '雰囲気',
+      label: params.detailMood,
+      className: '',
+      removable: true
+    });
+  }
+  if (params.detailStatus) {
+    chips.push({
+      key: 'detailStatus',
+      value: params.detailStatus,
+      labelPrefix: '状況',
+      label: params.detailStatus,
+      className: '',
+      removable: true
+    });
+  }
+
+  const releasedLabel = buildReleasedChipLabel_(params);
+  if (releasedLabel) {
+    chips.push({
+      key: 'detailReleased',
+      value: releasedLabel,
+      labelPrefix: '発売',
+      label: releasedLabel,
+      className: '',
+      removable: true
+    });
+  }
+
+  return chips;
+}
+
+function isPwaShell_() {
+  return Boolean(window.ShumiLibraryPwa && window.ShumiLibraryPwa.isPwaShell);
+}
+
+function getSearchStatusCountText_(status = searchPreviewState_ || searchStatusState) {
+  if (status.removingChipKey) return '';
+  const hasConditions = status.chips.length > 0;
+
+  if (status.message) {
+    return status.message;
+  }
+
+  if (status.mode === 'random') return status.resultCount + '冊を選びました';
+  if (status.mode === 'shelf') return '全' + status.resultCount + '冊を表示中';
+  if (status.mode === 'result') {
+    if (!status.resultCount) return '該当する本はありません';
+    if (status.seriesGroupCount > 0) {
+      return `${status.seriesGroupCount}シリーズ・${status.resultCount}冊`;
+    }
+    return status.resultCount + '冊見つかりました';
+  }
+
+  if (!hasConditions) return '検索前';
+
+  const hasAppliedResult = ['result', 'random', 'shelf'].includes(searchStatusState.mode);
+  if (status.previewPending) {
+    if (hasAppliedResult) return '変更後の該当冊数を確認中';
+    return '件数を確認中';
+  }
+
+  if (status.previewReady) {
+    if (hasAppliedResult) return `変更後の該当冊数は${status.previewCount}冊`;
+    return status.previewCount === 0 ? 'この条件に合う本はありません' : '該当する本は' + status.previewCount + '冊です';
+  }
+
+  if (status.previewUnavailable) {
+    if (hasAppliedResult) return '変更後の該当冊数を確認できませんでした';
+    return '件数を確認できませんでした';
+  }
+
+  return '検索前';
+}
+
+function getSearchStatusLibrarianNote_(status = searchPreviewState_ || searchStatusState) {
+  if (status.removingChipKey) {
+    return getPwaLibrarianText_('spinner.label.refine', '条件を外して並べ直しています');
+  }
+  if (!status.resultCount) return '';
+  const scene = status.mode === 'result' ? status.discovery : status.mode;
+  if (!['random', 'shelf', 'browse'].includes(scene)) return '';
+  return getPwaLibrarianText_('status.note.' + scene, '', { view: status.librarianView });
+}
+
+function renderSearchStatus_() {
+  const els = getSearchStatusElements_();
+  if (!els.area || !els.count || !els.chips) return;
+  const status = searchPreviewState_ || searchStatusState;
+
+  if (!status.visible) {
+    els.area.hidden = true;
+    els.area.classList.remove('is-preview', 'is-result', 'is-random', 'is-shelf', 'is-notice');
+    els.count.textContent = '';
+    els.count.classList.remove('loading-dots');
+    els.chips.innerHTML = '';
+    if (els.note) els.note.textContent = '';
+    els.area.classList.remove('has-librarian-note');
+    return;
+  }
+
+  els.area.hidden = false;
+  els.area.classList.remove('is-preview', 'is-result', 'is-random', 'is-shelf', 'is-notice');
+  els.area.classList.add(getSearchStatusModeClass_(status.mode));
+  els.count.textContent = getSearchStatusCountText_(status);
+  els.count.classList.toggle('loading-dots', Boolean(status.previewPending));
+
+  const librarianNote = getSearchStatusLibrarianNote_(status);
+  if (els.note && els.note.textContent !== librarianNote) {
+    els.note.textContent = librarianNote;
+  }
+  els.area.classList.toggle('has-librarian-note', Boolean(librarianNote));
+
+  const chipCount = status.chips.length;
+  const removableChipCount = status.chips.filter(chip =>
+    chip.removable && chip.key !== status.removingChipKey
+  ).length;
+  els.area.classList.toggle('has-condition-stack', chipCount > 1 || Boolean(librarianNote));
+  els.chips.setAttribute(
+    'aria-label',
+    chipCount > 0 ? (searchPreviewState_ ? '検索前の絞り込み条件' : '現在の絞り込み条件') : '検索状態'
+  );
+
+  els.chips.innerHTML = status.chips.map(chip => {
+    const isRemoving = Boolean(chip.key && chip.key === status.removingChipKey);
+    const canRemoveChip = chip.removable && (isRemoving || removableChipCount > 1);
+    const classNames = ['search-status-chip'];
+    if (chip.className) classNames.push(chip.className);
+    if (canRemoveChip) classNames.push('removable');
+    if (isRemoving) classNames.push('is-removing');
+
+    const visibleLabel = chip.labelPrefix
+      ? `${chip.labelPrefix}: ${chip.label || ''}`
+      : (chip.label || '');
+    const chipLabelHtml = chip.labelPrefix ? `
+        <span class="search-status-chip-key">${escapeHtml(chip.labelPrefix)}</span>
+        <span class="search-status-chip-value">${escapeHtml(chip.label || '')}</span>
+      ` : `<span class="search-status-chip-value">${escapeHtml(chip.label || '')}</span>`;
+
+    const removeButton = canRemoveChip ? `
+      <button
+        type="button"
+        class="search-status-chip-remove"
+        data-action="remove-chip"
+        data-key="${escapeHtml(chip.key || '')}"
+        aria-label="${escapeHtml(visibleLabel + ' を削除')}"
+        title="${escapeHtml(visibleLabel + ' を外す')}"
+        ${isRemoving ? 'disabled' : ''}
+      >${uiIcon_('close', 'ui-icon-inline')}</button>
+    ` : '';
+
+    return `
+      <span
+        class="${classNames.join(' ')}"
+        data-key="${escapeHtml(chip.key || '')}"
+        data-value="${escapeHtml(chip.value || '')}"
+      >
+        <span class="search-status-chip-label">${chipLabelHtml}</span>
+        ${removeButton}
+      </span>
+    `;
+  }).join('');
+
+  if (status.mode === 'random') {
+    const rerollBusyAttrs = isRandomBooksLoading ? 'disabled aria-busy="true"' : 'aria-busy="false"';
+    els.chips.insertAdjacentHTML('beforeend', `
+      <button
+        type="button"
+        class="search-status-reroll"
+        data-action="random-reroll"
+        aria-label="おまかせで別の10冊を表示"
+        title="おまかせ10冊をもう一度"
+        ${rerollBusyAttrs}
+      >${uiIcon_('shuffle', 'ui-icon-inline')}<span>もう一度ひく</span></button>
+    `);
+  }
+}
+
+function setRandomRerollLoading_(loading) {
+  const rerollBtn = document.querySelector('.search-status-reroll');
+  if (!rerollBtn) return;
+
+  rerollBtn.disabled = Boolean(loading);
+  rerollBtn.setAttribute('aria-busy', loading ? 'true' : 'false');
+}
+
+function showSearchStatusResult_(mode, resultCount, params, discovery) {
+  const hasNewDraft = Boolean(searchPreviewState_) || (submittedSearchParams_ &&
+    getSearchParamsKey_(getEffectiveSearchParams_()) !== getSearchParamsKey_(submittedSearchParams_));
+  cancelPreviewCountRequest_();
+  searchPreviewState_ = null;
+  submittedSearchParams_ = null;
+  if (searchStatusState.librarianView?.request !== resultRequestGeneration) {
+    searchStatusState.librarianView = { request: resultRequestGeneration };
+  }
+  searchStatusState.discovery = discovery;
+  searchStatusState.visible = true;
+  searchStatusState.mode = mode === 'random' || mode === 'shelf' ? mode : 'result';
+  searchStatusState.resultCount = Array.isArray(resultCount) ? resultCount.length : Number(resultCount) || 0;
+  searchStatusState.chips = buildSearchStatusChips_(mode, params || {});
+  searchStatusState.params = searchStatusState.mode === 'result' ? normalizeSearchParams_(params) : null;
+  searchStatusState.removingChipKey = '';
+  searchStatusState.message = '';
+  searchStatusState.seriesGroupCount = searchStatusState.mode === 'result' && currentSearchResultPresentationStats
+    ? Number(currentSearchResultPresentationStats.seriesGroupCount || 0)
+    : 0;
+  renderSearchStatus_();
+  if (hasNewDraft) syncSearchStatusPreviewFromForm_();
+  if (typeof syncMobileAppDockState_ === 'function') syncMobileAppDockState_();
+}
+
+function showSearchStatusNotice_(message) {
+  hideSearchStatus_();
+  searchStatusState.visible = true;
+  searchStatusState.mode = 'notice';
+  searchStatusState.message = message || '';
+  renderSearchStatus_();
+  if (typeof syncMobileAppDockState_ === 'function') syncMobileAppDockState_('focus-search');
+}
+
+function getLibrarianNoticeText_(message) {
+  if (message === '検索語を入力してください') {
+    return getPwaLibrarianText_('notice.keywordRequired', message);
+  }
+  if (message === '検索条件を入力してください') {
+    return getPwaLibrarianText_('notice.conditionsRequired', message);
+  }
+  return message;
+}
+
+function hideSearchStatus_() {
+  cancelPreviewCountRequest_();
+  searchPreviewState_ = null;
+  submittedSearchParams_ = null;
+  searchStatusState.visible = false;
+  searchStatusState.mode = 'none';
+  searchStatusState.resultCount = 0;
+  searchStatusState.chips = [];
+  searchStatusState.removingChipKey = '';
+  searchStatusState.message = '';
+  searchStatusState.seriesGroupCount = 0;
+  searchStatusState.params = null;
+  renderSearchStatus_();
+}
+</script>

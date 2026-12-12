@@ -1,0 +1,97 @@
+<script>
+function closeCoverFullscreen_() {
+  const overlay = document.getElementById('cover-fullscreen-overlay');
+  const img = document.getElementById('cover-fullscreen-img');
+  const caption = document.getElementById('cover-fullscreen-caption');
+  if (!overlay || overlay.style.display === 'none') return;
+
+  overlay.style.display = 'none';
+  overlay.setAttribute('aria-hidden', 'true');
+  overlay.onclick = null;
+  overlay.ontouchstart = null;
+  overlay.ontouchmove = null;
+  overlay.ontouchend = null;
+  overlay.onpointerdown = null;
+  overlay.onpointermove = null;
+  overlay.onpointerup = null;
+  overlay.onpointercancel = null;
+  overlay.onmousedown = null;
+  overlay.onmousemove = null;
+  overlay.onmouseup = null;
+  overlay.onmouseleave = null;
+  overlay.style.removeProperty('--cover-drag-y');
+  overlay.style.removeProperty('--cover-drag-opacity');
+  document.body.classList.remove('cover-fullscreen-open');
+  if (img) {
+    img.removeAttribute('src');
+    img.removeAttribute('role');
+    img.removeAttribute('tabindex');
+    img.removeAttribute('aria-label');
+    img.removeAttribute('draggable');
+    img.onclick = null;
+    img.onkeydown = null;
+    img.classList.remove('book-image-loading', 'book-image-loaded');
+  }
+  if (caption) caption.textContent = '';
+  document.onkeydown = coverFullscreenPreviousKeydown || null;
+  coverFullscreenPreviousKeydown = null;
+  const bookOverlay = document.getElementById('image-popup-overlay');
+  if (bookOverlay) bookOverlay.inert = false;
+  if (coverFocusReturn_ && coverFocusReturn_.isConnected) coverFocusReturn_.focus({ preventScroll: true });
+  coverFocusReturn_ = null;
+}
+
+function openCoverFullscreen_(book) {
+  const overlay = document.getElementById('cover-fullscreen-overlay');
+  const img = document.getElementById('cover-fullscreen-img');
+  const caption = document.getElementById('cover-fullscreen-caption');
+  const closeBtn = document.getElementById('cover-fullscreen-close');
+  if (!overlay || !img || !closeBtn || !book) return;
+
+  img.alt = `${book.title || '表紙'} の拡大画像`;
+  img.setAttribute('role', 'button');
+  img.setAttribute('tabindex', '0');
+  img.setAttribute('aria-label', '拡大表示を閉じる');
+  img.setAttribute('draggable', 'false');
+  setupBookImageElement_(img, book, {
+    track: false,
+    loading: 'eager',
+    fetchPriority: 'high'
+  });
+  if (caption) caption.textContent = book.title || '';
+
+  overlay.style.display = 'flex';
+  overlay.setAttribute('aria-hidden', 'false');
+  coverFocusReturn_ = document.activeElement;
+  const bookOverlay = document.getElementById('image-popup-overlay');
+  if (bookOverlay) bookOverlay.inert = true;
+  closeBtn.focus({ preventScroll: true });
+  document.body.classList.add('cover-fullscreen-open');
+
+  coverFullscreenPreviousKeydown = document.onkeydown;
+  document.onkeydown = function(e) {
+    if (e.key === 'Escape') {
+      closeCoverFullscreen_();
+    }
+  };
+
+  overlay.onclick = function(e) {
+    if (e.target === overlay) closeCoverFullscreen_();
+  };
+
+  img.onclick = function(e) {
+    e.stopPropagation();
+    closeCoverFullscreen_();
+  };
+  img.onkeydown = function(e) {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      closeCoverFullscreen_();
+    }
+  };
+  closeBtn.onclick = function(e) {
+    e.stopPropagation();
+    closeCoverFullscreen_();
+  };
+}
+</script>

@@ -33,39 +33,84 @@
     kohaku: '#120f0b'
   };
   const LIBRARIAN_TEXTS = {
-    'empty.title': 'この条件の本は、今は棚の奥に隠れているようです',
-    'empty.text': '言葉を少しゆるめるか、条件を外してもう一度だけ棚を覗いてみましょう。',
-    'status.random': data => data && Number.isFinite(data.count) ? data.count + '冊をそっと選びました' : '棚から本を選びました',
-    'status.shelf': data => data && Number.isFinite(data.count) ? '全' + data.count + '冊の棚を開いています' : '本棚を開いています',
-    'status.result': data => data && Number.isFinite(data.count) ? data.count + '冊が灯りの下に出てきました' : '本が見つかりました',
-    'status.beforeSearch': '棚を探す前',
-    'status.previewPending': '棚札を確かめています',
-    'status.conditions': '探す手がかり',
-    'status.previewReady': data => data && Number.isFinite(data.count) ? 'この条件で' + data.count + '冊を見る' : '候補が見えています',
-    'status.previewEmpty': 'この条件に合う本はありません',
-    'status.previewUnavailable': '件数を確認できませんでした',
-    'status.note.random': data => data && Number.isFinite(data.count) ? '今夜の気配で、この' + data.count + '冊を手前に出しました。' : '今夜目が合う本を手前に出しました。',
-    'status.note.shelf': data => data && Number.isFinite(data.count) ? '棚位置を確かめたい時は、この' + data.count + '冊の眺めが近道です。' : '棚位置を確かめるなら、この眺めが近道です。',
-    'notice.keywordRequired': '探す手がかりをひとつください',
-    'notice.conditionsRequired': '棚を探す手がかりをひとつください',
-    'spinner.label.search': '棚を探しています',
-    'spinner.label.advanced': '手がかりを照らしています',
-    'spinner.label.random': '棚から10冊抜き出しています',
-    'spinner.label.shelf': '棚の灯りをともしています',
-    'spinner.label.browse': '選んだ入口を辿っています',
-    'spinner.label.refine': '棚を並べ直しています',
-    'spinner.detail.search': 'タイトル・著者・関係者・読みを静かに照合しています',
-    'spinner.detail.advanced': 'ジャンルや発売日の札を一枚ずつ確かめています',
-    'spinner.detail.random': '今夜目が合う本を少しだけ選んでいます',
-    'spinner.detail.shelf': '蔵書全体と棚マップをゆっくり広げています',
-    'spinner.detail.browse': '選んだ気分に近い棚を覗いています',
-    'spinner.detail.refine': '外した条件を反映して、棚を整えています',
-    'shelfOverview.heading.immersive': '蔵書全体の棚を開いています',
-    'shelfOverview.heading.result': '見つかった本を棚順に並べています',
-    'shelfOverview.note.result': '検索結果だけを棚順に並べています。全体を眺めるときはトップの「本棚を見る」からどうぞ。',
+    'empty.title': [
+      '少し条件をゆるめて探してみませんか？',
+      '今度は、別の手がかりで探しましょうか。',
+      'もう少し広く、棚を見てみましょうか。'
+    ],
+    'status.note.random': [
+      '最初に目が合ったのは、どの一冊ですか？',
+      'ふふ、今日はこの顔ぶれです。',
+      '気になる表紙があったら、裏のあらすじもどうぞ。',
+      'いつもなら選ばない一冊、今夜はいかがですか？',
+      'この中に、久しぶりの一冊はありますか？',
+      '迷ったら、題名の響きで選んでみませんか？'
+    ],
+    'status.note.browse': [
+      '今の気分に、どの一冊が似合いそうですか？',
+      '気になる題名があったら、少し寄り道を。',
+      'ふと手が止まったところから、どうぞ。',
+      '今夜のお供、ここで見つかるといいですね。'
+    ],
+    'status.note.shelf': [
+      '探していた本の、お隣もぜひ。',
+      '背の順ならぬ、棚の順です。',
+      '今日はどの棚から眺めましょうか。'
+    ],
+    'notice.keywordRequired': 'キーワードを入力してください',
+    'notice.conditionsRequired': '検索条件をひとつ選んでください',
+    'spinner.label.search': '本を探しています',
+    'spinner.label.advanced': '条件に合う本を探しています',
+    'spinner.label.random': '本棚から選んでいます',
+    'spinner.label.shelf': '本棚を開いています',
+    'spinner.label.browse': '本を探しています',
+    'spinner.label.refine': '条件を外して並べ直しています',
+    'spinner.detail.random': [
+      'どの棚から連れてきましょうか。',
+      '少しだけ、お待ちくださいね。',
+      'さて、どの本と目が合うでしょう。'
+    ],
+    'spinner.detail.shelf': [
+      '棚の灯りをともしています。',
+      'どうぞ、奥の棚までごゆっくり。',
+      'お待たせしました。今夜も開館です。'
+    ],
+    'spinner.detail.browse': [
+      '気分に合う一冊を探してきますね。',
+      'この棚、少し覗いていきましょう。',
+      'では、私がご案内しますね。'
+    ],
     'popup.detailLoading': 'あらすじを読み込んでいます',
-    'series.loading': 'シリーズ棚を確かめています...'
+    'series.loading': 'シリーズ一覧を読み込んでいます'
   };
+
+  // A view owns its line across layout changes and returns from a detail panel.
+  // Persist only a phrase number per scene, never a title or a search term.
+  const librarianLines = new WeakMap();
+  const lastLibrarianIndex = new Map();
+
+  function chooseLibrarianLine_(key, lines, view) {
+    if (!view || typeof view !== 'object') return lines[0];
+    if (!librarianLines.has(view)) librarianLines.set(view, new Map());
+    const selected = librarianLines.get(view);
+    if (selected.has(key)) return selected.get(key);
+
+    const storageKey = 'shumiLibrary.librarianLine.v1.' + key;
+    let previous = lastLibrarianIndex.get(key);
+    if (previous === undefined) {
+      try {
+        const saved = window.localStorage.getItem(storageKey);
+        if (saved !== null) previous = Number(saved);
+      } catch (_) { /* In-memory rotation also works without storage. */ }
+    }
+    const index = Number.isInteger(previous) && previous >= 0 && previous < lines.length
+      ? (previous + 1) % lines.length
+      : Math.floor(Math.random() * lines.length);
+    selected.set(key, lines[index]);
+    lastLibrarianIndex.set(key, index);
+    try { window.localStorage.setItem(storageKey, String(index)); } catch (_) { /* Optional. */ }
+    return lines[index];
+  }
 
   const UPDATE_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 
@@ -497,9 +542,8 @@
   function setLibrarianPresence_(enabled) {
     setStoredBoolean_(LIBRARIAN_PRESENCE_STORAGE_KEY, Boolean(enabled));
     applyPlaySettings_();
-    if (typeof renderSearchStatus_ === 'function') {
-      renderSearchStatus_();
-    }
+    if (typeof renderSearchStatus_ === 'function') renderSearchStatus_();
+    if (typeof refreshEmptyResultCopy_ === 'function') refreshEmptyResultCopy_();
   }
 
   function setQuietMotion_(enabled) {
@@ -1059,9 +1103,7 @@
   function getLibrarianText_(key, fallback, data) {
     if (!isLibrarianPresenceEnabled_()) return fallback;
     const entry = LIBRARIAN_TEXTS[key];
-    if (typeof entry === 'function') {
-      return entry(data || {});
-    }
+    if (Array.isArray(entry)) return chooseLibrarianLine_(key, entry, data && data.view);
     return entry || fallback;
   }
 

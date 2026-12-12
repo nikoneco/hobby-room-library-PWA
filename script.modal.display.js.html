@@ -1,0 +1,264 @@
+<script>
+function showPopup(book, index, dataArr, seriesContext, options) {
+  const sameCard = popupCardFlip_ && popupCardFlip_.identity === similarBookIdentity_(book);
+  const similarScroll = isBookPopupOpen_() && sameCard
+    ? popupCardFlip_.front.hidden ? popupCardFlip_.frontScroll : similarPopupScroll_() : null;
+  const popupDisclosures = similarScroll ? captureDiscoveryPopupDisclosures_() : null;
+  const similarFocus = similarScroll && document.activeElement;
+  const similarFocusSelector = similarFocus && similarFocus.matches('.popup-discovery-book')
+    ? '[data-similar-book="' + similarFocus.dataset.similarBook + '"]'
+    : similarFocus && similarFocus.matches('.popup-discovery-toggle, .popup-discovery-back, .popup-discovery-retry')
+      ? '.' + similarFocus.className.split(' ')[0]
+      : similarFocus && similarFocus.matches('[data-popup-card-back]') ? '[data-popup-card-back]' : '';
+  const similarSession = getSimilarBooksSession_();
+  const similarTrail = similarSession.trail;
+  if (similarTrail.length && similarTrail[similarTrail.length - 1].childData !== dataArr) similarTrail.length = 0;
+  popupSeriesRequestGeneration_ += 1;
+  const popupRenderPerfToken = pwaPerfStart_('popup:render', {
+    index,
+    count: Array.isArray(dataArr) ? dataArr.length : 0,
+    shelf: isShelfPopupContext_(dataArr)
+  });
+  const popupOptions = options || {};
+  book = hydratePopupBookFromLocalIndex_(book);
+  const sourceBook = book;
+  const deferCurrentDetailRender = Boolean(
+    popupOptions.deferCurrentDetailRender &&
+    !popupOptions.skipCurrentDetailRenderDefer &&
+    book &&
+    book.detailLoaded !== false
+  );
+  if (bookDetailPrefetchTimer) {
+    window.clearTimeout(bookDetailPrefetchTimer);
+    bookDetailPrefetchTimer = 0;
+  }
+  const wasPopupOpen = document.body.classList.contains('modal-open');
+  if (!wasPopupOpen) {
+    popupReturnScrollY = window.scrollY || 0;
+  }
+
+  const cachedDetail = deferCurrentDetailRender ? null : getCachedBookDetail_(book);
+  if (cachedDetail && book && book.detailLoaded === false) {
+    const originalBook = book;
+    book = mergeDeferredBookDetails_(book, cachedDetail);
+    if (Array.isArray(dataArr) && dataArr[index] === originalBook) {
+      dataArr[index] = book;
+    }
+  }
+  const renderBook = deferCurrentDetailRender ? createPopupDeferredRenderBook_(book) : book;
+
+  popupIndex = index;
+  popupData = dataArr;
+  popupSeriesContext = seriesContext || null;
+  setShelfPopupPerformanceMode_(isShelfPopupContext_(dataArr));
+
+  const overlay = document.getElementById('image-popup-overlay');
+  const popupContent = document.getElementById('image-popup-content');
+  const img = document.getElementById('image-popup-img');
+  const info = document.getElementById('image-popup-info');
+  const closeBtn = document.getElementById('image-popup-close');
+  const prevBtn = document.getElementById('popup-prev');
+  const nextBtn = document.getElementById('popup-next');
+
+  if (popupContent) {
+    popupContent.style.visibility = '';
+    clearPopupMotionState_(popupContent);
+  }
+  img.style.display = '';
+  if (popupContent) {
+    popupContent.classList.remove('series-mode', 'search-result-series-mode');
+    popupContent.setAttribute('aria-label', renderBook.title || '本の詳細');
+  }
+  img.alt = renderBook.title || '表紙';
+  img.setAttribute('role', 'button');
+  img.setAttribute('tabindex', '0');
+  img.setAttribute('aria-label', '表紙を全画面で表示');
+  setupBookImageElement_(img, renderBook, {
+    track: false,
+    loading: 'eager',
+    fetchPriority: 'high',
+    onSettled: updatePopupNavPlacement_
+  });
+  updatePopupNavPlacement_();
+  img.onclick = function(e) {
+    e.stopPropagation();
+    openCoverFullscreen_(sourceBook || renderBook);
+  };
+  img.onkeydown = function(e) {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      openCoverFullscreen_(sourceBook || renderBook);
+    }
+  };
+
+  const actionsHtml = buildPopupActionsHtml(renderBook, popupSeriesContext);
+  const genreChips = buildGenreChips(renderBook);
+  info.innerHTML = `
+    <div class="popup-book-detail">
+        ${buildSimilarBackHtml_()}
+        <div class="popup-book-head">
+          <div class="popup-book-title">${escapeHtml(renderBook.title || '(タイトルなし)')}</div>
+          ${buildPopupBookLeadHtml_(renderBook)}
+          <div class="popup-book-owned">${Number(renderBook.volume) > 0 ? `${escapeHtml(getSeriesVolumeLabel_(renderBook))} ` : ''}${Number(renderBook.seriesCount) > 0 ? `所蔵 ${Number(renderBook.seriesCount)}冊` : ''}</div>
+          <div class="popup-book-location">
+            <span>置き場所</span><strong>${escapeHtml(formatShelfLabel_(renderBook) || '配置未定')}</strong>
+            ${canShowBookLocationShelfMap_(renderBook) ? '<button type="button" class="popup-location-map-btn" data-book-location-map aria-haspopup="dialog">地図で見る</button>' : ''}
+          </div>
+        </div>
+      ${genreChips ? `<section class="popup-book-classification" aria-label="この分類の本を探す">
+        <div class="popup-classification-label">この分類の本を探す</div>
+        <div class="genre-chip-wrap popup">${genreChips}</div>
+      </section>` : ''}
+      ${buildBookMemoHtml_(renderBook)}
+      <section class="popup-book-bibliography" aria-label="書誌情報">
+        <h3>書誌情報</h3>
+        ${buildPopupBibliographyHtml_(renderBook)}
+      </section>
+      ${buildSimilarBooksHtml_(renderBook)}
+      ${actionsHtml}
+      <div class="popup-position">${popupIndex + 1} / ${popupData.length}</div>
+    </div>
+  `;
+
+  const locationMap = info.querySelector('.popup-location-map-btn');
+  if (locationMap) locationMap.onclick = () => openBookLocationShelfMap_(renderBook, locationMap);
+  bindPopupDetailRetry_(info, sourceBook);
+  attachPopupActionHandlers(renderBook, popupSeriesContext);
+  mountPopupCardFlip_(renderBook);
+  if (deferCurrentDetailRender) {
+    schedulePopupCurrentDetailRender_(
+      sourceBook,
+      index,
+      dataArr,
+      popupSeriesContext,
+      POPUP_CURRENT_DETAIL_RENDER_DELAY_MS
+    );
+  }
+  if (!deferCurrentDetailRender || (sourceBook && sourceBook.detailLoaded === false)) {
+    fetchPopupContextBookDetails_(sourceBook, index, dataArr, popupSeriesContext, {
+      mode: 'currentOnly',
+      forceCurrent: Boolean(popupOptions.forceCurrentDetailFetch),
+      deferCurrentApplyMs: deferCurrentDetailRender ? POPUP_CURRENT_DETAIL_RENDER_DELAY_MS : 0
+    });
+  }
+  schedulePopupNeighborCoverPrefetch_(index, dataArr, POPUP_NEIGHBOR_IMAGE_DELAY_MS);
+  schedulePopupNeighborBookDetails_(
+    index,
+    dataArr,
+    popupSeriesContext,
+    popupOptions.deferNeighborDetails ? POPUP_NEIGHBOR_DETAIL_DELAY_MS : 0
+  );
+
+  overlay.style.display = 'flex';
+  setPopupModalOpen_(true);
+
+  bindSimilarBooks_(renderBook);
+  if (similarScroll) {
+    restoreDiscoveryPopupDisclosures_(popupDisclosures);
+    if (popupCardFlip_ && popupCardFlip_.front.hidden) popupCardFlip_.frontScroll = similarScroll;
+    else restoreSimilarPopupScroll_(similarScroll);
+  }
+  if (similarFocusSelector) {
+    const focusTarget = info.querySelector(similarFocusSelector);
+    if (focusTarget) focusTarget.focus({ preventScroll: true });
+  }
+
+  clearPopupMotionState_(popupContent);
+
+  function hide() {
+    closeCoverFullscreen_();
+    clearPopupTouchHandlers_();
+    clearPopupNeighborDetailTimer_();
+    clearPopupImagePrefetchTimer_();
+    overlay.style.display = 'none';
+    setPopupModalOpen_(false);
+    document.onkeydown = null;
+    resumeBookDetailPrefetchQueue_();
+    window.requestAnimationFrame(function() {
+      window.scrollTo({ top: popupReturnScrollY || 0, behavior: 'auto' });
+    });
+  }
+
+  overlay.onclick = function(e) {
+    if (e.target === overlay) hide();
+  };
+  closeBtn.onclick = function() {
+    if (!returnToPopupSeriesPanel_(sourceBook, popupSeriesContext)) hide();
+  };
+
+  document.onkeydown = function(e) {
+    if (isBookLocationShelfMapOpen_()) return;
+    if (e.key === 'Escape') hide();
+    if (!shouldHandlePopupArrowKey_(e)) return;
+    if (e.key === 'ArrowLeft') { e.preventDefault(); popupMove(-1); }
+    if (e.key === 'ArrowRight') { e.preventDefault(); popupMove(1); }
+  };
+
+  pwaPerfEnd_(popupRenderPerfToken, {
+    index: popupIndex,
+    detailLoaded: Boolean(renderBook && renderBook.detailLoaded),
+    deferred: Boolean(deferCurrentDetailRender)
+  });
+
+  prevBtn.style.display = (popupIndex > 0) ? 'flex' : 'none';
+  nextBtn.style.display = (popupIndex < popupData.length - 1) ? 'flex' : 'none';
+  setupPopupNavButton_(prevBtn, popupIndex - 1, '前の本');
+  setupPopupNavButton_(nextBtn, popupIndex + 1, '次の本');
+  prevBtn.onclick = function(e) { e.stopPropagation(); popupMove(-1); };
+  nextBtn.onclick = function(e) { e.stopPropagation(); popupMove(1); };
+
+
+}
+
+function popupMove(diff, options) {
+  const newIndex = popupIndex + diff;
+  if (newIndex < 0 || newIndex >= popupData.length) return;
+
+  const movePerfToken = pwaPerfStart_('popup:move', {
+    from: popupIndex,
+    to: newIndex,
+    diff,
+    shelf: isShelfPopupContext_(popupData)
+  });
+  const popupOptions = options || {};
+  const currentContent = document.getElementById('image-popup-content');
+  const useTransitionClone = Boolean(
+    currentContent &&
+    !popupCardFlip_ &&
+    document.body.classList.contains('modal-open') &&
+    (popupOptions.useTransitionClone || isShelfPopupContext_(popupData))
+  );
+  const transitionClone = useTransitionClone
+    ? createPopupTransitionClone_(currentContent, diff)
+    : null;
+
+  popupIndex = newIndex;
+  clearPopupNeighborDetailTimer_();
+  clearPopupImagePrefetchTimer_();
+
+  const slideClass = diff > 0 ? 'popup-slide-next' : 'popup-slide-prev';
+  const renderNextPopup_ = function() {
+    showPopup(popupData[popupIndex], popupIndex, popupData, popupSeriesContext, {
+      deferNeighborDetails: true,
+      deferCurrentDetailRender: Boolean(transitionClone),
+      forceCurrentDetailFetch: true
+    });
+
+    const popupContent = document.getElementById('image-popup-content');
+    if (!popupContent) return;
+    clearPopupMotionState_(popupContent);
+    popupContent.classList.add('popup-no-rise');
+    popupContent.classList.add(slideClass);
+
+    window.setTimeout(function() {
+      popupContent.classList.remove('popup-slide-next', 'popup-slide-prev');
+    }, 240);
+  };
+
+  renderNextPopup_();
+  pwaPerfEnd_(movePerfToken, {
+    index: popupIndex,
+    count: Array.isArray(popupData) ? popupData.length : 0
+  });
+}
+</script>

@@ -1,6 +1,4 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const vm = require('node:vm');
 
 function eventTarget() {
@@ -82,6 +80,7 @@ class Element {
 
 let fallbackOpener;
 document = {
+  ...eventTarget(),
   createElement: tag => new Element(tag),
   body: new Element('body'),
   querySelector: () => fallbackOpener,
@@ -111,18 +110,19 @@ let opened;
 let covers = 0;
 const context = vm.createContext({
   document, window,
-  popupFocusReturn_: null,
   escapeHtml: String,
   pwaPerfStart_() {}, pwaPerfEnd_() {},
-  resetBookDetailPrefetchObserver_() {}, observeBookDetailPrefetch_() {}, queueBookDetailPrefetch_() {},
   restoreBookshelfScroll_() { restored = true; },
-  setupBookImageElement_() { covers += 1; },
-  showPopup(book, index, data) { opened = { book, index, data }; }
+  setupBookImageElement_() { covers += 1; }
 });
-for (const file of ['script.state.js.html', 'script.shelf.js.html']) {
-  const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
+for (const file of ['script.state.js.html', 'script.shelf.js.html', 'script.modal.js.html']) {
+  const source = require('./client-sources').readClientScript(file);
   vm.runInContext(source.replace(/^<script>\s*/, '').replace(/<\/script>\s*$/, ''), context, { filename: file });
 }
+context.showPopup = (book, index, data) => { opened = { book, index, data }; };
+context.queueBookDetailPrefetch_ = () => {};
+context.resetBookDetailPrefetchObserver_ = () => {};
+context.observeBookDetailPrefetch_ = () => {};
 
 const books = Array.from({ length: 24 }, (_, row) => {
   const shelf = '①②③④⑤⑥⑦⑧'[Math.floor(row / 3)] + '-上';
@@ -132,6 +132,21 @@ const books = Array.from({ length: 24 }, (_, row) => {
   }));
 }).flat();
 assert.equal(books.length, 2484);
+Object.assign(books[0], { title: '長い書名のシリーズ 12', volume: 12, seriesOrder: 30 });
+Object.assign(books[103], { title: '長い書名のシリーズ 下', volume: 0 });
+for (const [title, volume, expected, seriesSearchTitle] of [
+  ['本 1', 1, '1巻'], ['本 ３３', 33, '33巻'], ['本 012 上', 12, '上巻'],
+  ['本（中）', 0, '中巻'], ['本 後編', 0, '後編'], ['本. 下巻', 0, '下巻'], ['本上巻', 0, '上巻'],
+  ['1984', 0, ''], ['年鑑 (2025)', 2025, ''], ['86―物語―', 86, ''],
+  ['物語 99', 99, '', '物語 99'], ['物語 99 第99巻', 99, '99巻', '物語 99'],
+  ['旅の 100 の記録', 100, ''], ['旅の 100 の記録 第2巻', 2, '2巻'],
+  ['本 01', 1, '1巻'], ['本 その2 続き', 2, '2巻'], ['本〈３〉 特装版', 3, '3巻'],
+  ['物語 3', 0, ''], ['番外編', undefined, ''], ['本 8.5', 8.5, ''], ['屋上', 0, '']
+]) {
+  assert.equal(context.getShelfBookVolumeLabel_({ title, volume, seriesOrder: 5, seriesSearchTitle }), expected, title);
+}
+assert.equal(context.getShelfBookVolumeLabel_({ title: '旅の 100 の記録', volume: 100, seriesCount: 1 }), '');
+assert.equal(context.getShelfBookVolumeLabel_({ title: '長編 第12巻', volume: 12, seriesCount: 1 }), '12巻');
 
 vm.runInContext('bookshelfPendingRestoreScroll = true', context);
 const result = document.body.appendChild(new Element('div'));
@@ -148,10 +163,16 @@ assert.equal(covers, renderedBooks().length, 'only mounted books start creating 
 assert.equal(strips[23].querySelectorAll('.shelf-book').length, 0);
 
 const first = strips[0].querySelectorAll('.shelf-book').find(book => book.dataset.shelfBookIndex === '0');
+const label = first.querySelector('.shelf-book-cover-wrap').querySelector('.shelf-book-volume');
+assert.equal(label.textContent, '12巻');
+assert.equal(label.attributes['aria-hidden'], 'true');
+assert.match(first.attributes['aria-label'], /12巻/);
+assert.equal(renderedBooks()[1].querySelector('.shelf-book-volume'), null);
 first.focus();
 assert(shelf.fire('keydown', { key: 'End', target: first }).defaultPrevented);
 flushFrames();
 assert.equal(document.activeElement.dataset.shelfBookIndex, '103');
+assert.equal(document.activeElement.querySelector('.shelf-book-volume').textContent, '下巻');
 assert(!first.isConnected, 'books outside the horizontal window are removed');
 document.activeElement.onclick();
 assert.equal(opened.book.bookId, '0:103');

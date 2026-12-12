@@ -9,12 +9,7 @@ const server = vm.createContext({ console: { error() {} }, URL, encodeURICompone
 vm.runInContext(['config.js', 'Webアプリ.js', 'SeriesRegistry.js', 'コード.js'].map(read).join('\n'), server);
 
 // Compile the current generator in memory: this test does not depend on a previous Pages build.
-const builder = read('tools/build-pages.js');
-let shimSource;
-vm.runInNewContext(builder.slice(builder.indexOf('function writeGasRunShim()'), builder.indexOf('function writePwaClient()')) + '\nwriteGasRunShim();', {
-  gasEndpoint: 'https://example.invalid/api', path, jsDir: '',
-  root, fs: { readFileSync: fs.readFileSync, writeFileSync(file, source) { shimSource = source; } }
-});
+const shimSource = require('./page-sources').gasRunShimSource('https://example.invalid/api');
 
 function clientFixture() {
   const timers = new Map();
@@ -33,7 +28,7 @@ function clientFixture() {
   });
   vm.runInContext(server.getLibrarySearchMatcherScript_().slice(8, -9), context);
   for (const name of ['state', 'search', 'render', 'modal']) {
-    vm.runInContext(read(`script.${name}.js.html`).replace(/^\s*<script>\s*/, '').replace(/\s*<\/script>\s*$/, ''), context);
+    vm.runInContext(require('./client-sources').readClientScript(`script.${name}.js.html`).replace(/^\s*<script>\s*/, '').replace(/\s*<\/script>\s*$/, ''), context);
   }
   context.isPwaShell_ = () => true;
   context.renderSearchStatus_ = () => {};
@@ -266,7 +261,7 @@ async function main() {
   assert.equal(ui.c.getSearchStatusCountText_(), 'この条件に合う本はありません');
   assert.equal(ui.requests.length, 0);
   ui.setParams({ keyword:'河童', detailMedia:'小説' }); ui.runTimer();
-  assert.equal(ui.c.getSearchStatusCountText_(), 'この条件で2冊を見る');
+  assert.equal(ui.c.getSearchStatusCountText_(), '該当する本は2冊です');
   ui.setParams({});
   assert.equal(ui.timers.size, 0); assert.equal(ui.preview(), null);
 
@@ -286,7 +281,7 @@ async function main() {
   race.requests[0].ok(99); race.requests[0].fail(new Error('late'));
   assert(race.state().previewPending && race.state().previewCount === null, 'old success/failure cannot replace current pending preview');
   race.requests[1].ok(17);
-  assert.equal(race.c.getSearchStatusCountText_(), 'この条件で17冊を見る');
+  assert.equal(race.c.getSearchStatusCountText_(), '該当する本は17冊です');
   race.setParams({ keyword:'new' }); race.runTimer(); race.requests[2].fail(new Error('offline'));
   assert(race.state().previewUnavailable && race.state().previewCount === null, 'failure is unavailable rather than zero');
   for (const value of [null, undefined, '', '0', NaN, Infinity, -1, 0.5, [], {}]) {

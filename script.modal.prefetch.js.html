@@ -1,0 +1,623 @@
+<script>
+function removeBookDetailPrefetchItems_(books) {
+  if (!Array.isArray(books) || !books.length || !bookDetailPrefetchQueue.length) return;
+  const targets = new Set(books.map(getBookDetailPrefetchIdentity_).filter(Boolean));
+  const targetObjects = new Set(books.filter(Boolean));
+  if (!targets.size && !targetObjects.size) return;
+
+  bookDetailPrefetchQueue = bookDetailPrefetchQueue.filter(item => {
+    const identity = getBookDetailPrefetchIdentity_(item);
+    if (!targetObjects.has(item) && (!identity || !targets.has(identity))) return true;
+    item.detailQueued = false;
+    return false;
+  });
+}
+
+function collectPopupContextDetailTargets_(book, index, dataArr, options) {
+  const opt = options || {};
+  const mode = opt.mode || 'all';
+  const targets = [];
+  const seen = new Set();
+  const baseIndex = Math.floor(Number(index));
+
+  function addTarget_(targetBook, targetIndex, isCurrent) {
+    if (!targetBook) return;
+    const key = getBookDetailCacheKey_(targetBook);
+    const id = key || `idx:${targetIndex}`;
+    if (seen.has(id)) return;
+    seen.add(id);
+    targets.push({
+      book: targetBook,
+      index: targetIndex,
+      options: {
+        detailGeneration: bookDetailRequestGeneration,
+        current: Boolean(isCurrent),
+        prefetch: !isCurrent,
+        force: Boolean(isCurrent && opt.forceCurrent),
+        deferApplyMs: isCurrent ? Math.max(0, Number(opt.deferCurrentApplyMs || 0)) : 0
+      }
+    });
+  }
+
+  if (mode !== 'neighborsOnly') {
+    addTarget_(book, Number.isFinite(baseIndex) ? baseIndex : index, true);
+  }
+  if (!Array.isArray(dataArr) || !Number.isFinite(baseIndex)) return targets;
+  if (mode === 'currentOnly') return targets;
+
+  for (let step = 1; step <= POPUP_DETAIL_PREFETCH_RADIUS; step += 1) {
+    addTarget_(dataArr[baseIndex + step], baseIndex + step, false);
+    addTarget_(dataArr[baseIndex - step], baseIndex - step, false);
+  }
+
+  return targets;
+}
+
+function handlePopupContextBookDetailResult_(target, dataArr, seriesContext, detail, error) {
+  if (!target || !target.book) return;
+
+  const delayMs = Math.max(0, Number(target.options && target.options.deferApplyMs || 0));
+  const applyResult_ = function() {
+    // Still settle the book after a swipe; replaceDeferredBookReference_ only
+    // redraws it when it is the currently visible book.
+    handleDeferredBookDetailResult_(
+      target.book,
+      target.index,
+      dataArr,
+      seriesContext,
+      target.options || {},
+      detail,
+      error
+    );
+  };
+
+  if (delayMs && !(error && error.code === 'BOOK_DETAIL_STALE')) {
+    window.setTimeout(applyResult_, delayMs);
+  } else {
+    applyResult_();
+  }
+}
+
+function fetchPopupContextBookDetails_(book, index, dataArr, seriesContext, options) {
+  const requestGeneration = bookDetailRequestGeneration;
+  const targets = collectPopupContextDetailTargets_(book, index, dataArr, options);
+  if (!targets.length) return;
+
+  const requestTargets = [];
+
+  targets.forEach(target => {
+    const targetBook = target.book;
+    // A cached detail may still exist after the full book has already been
+    // merged. Reapplying it would reopen the popup recursively.
+    if (targetBook.detailLoaded !== false) return;
+    const cached = getCachedBookDetail_(targetBook);
+    if (cached) {
+      handlePopupContextBookDetailResult_(target, dataArr, seriesContext, cached, null);
+      return;
+    }
+
+    const key = getBookDetailCacheKey_(targetBook);
+    if (key && bookDetailInFlightCallbacks.has(key)) {
+      targetBook.detailRequestGeneration = requestGeneration;
+      targetBook.detailLoading = true;
+      targetBook.detailPrefetching = Boolean(target.options.prefetch);
+      addBookDetailInFlightCallback_(key, function(detail, error) {
+        handlePopupContextBookDetailResult_(target, dataArr, seriesContext, detail, error);
+      });
+      return;
+    }
+
+    if (!shouldFetchDeferredBookDetails_(targetBook, target.options)) return;
+    requestTargets.push(target);
+  });
+
+  if (!requestTargets.length) return;
+  removeBookDetailPrefetchItems_(requestTargets.map(target => target.book));
+
+  requestTargets.forEach(target => {
+    target.book.detailRequestGeneration = requestGeneration;
+    target.book.detailLoading = true;
+    target.book.detailPrefetching = Boolean(target.options.prefetch);
+    const key = getBookDetailCacheKey_(target.book);
+    if (key) {
+      addBookDetailInFlightCallback_(key, function(detail, error) {
+        handlePopupContextBookDetailResult_(target, dataArr, seriesContext, detail, error);
+      });
+    }
+  });
+
+  requestBookDetailsByStableIdentities_(
+    requestTargets.map(target => target.book),
+    function(details, usedBookIds) {
+      if (requestGeneration !== bookDetailRequestGeneration) return;
+      const detailByIdentity = new Map();
+      (Array.isArray(details) ? details : []).forEach(detail => {
+        const identity = usedBookIds ? detail && detail.bookId : detail && detail.rowIndex;
+        if (identity !== undefined && identity !== null && identity !== '') {
+          detailByIdentity.set(String(identity), detail);
+        }
+      });
+
+      requestTargets.forEach(target => {
+        const identity = usedBookIds ? target.book.bookId : target.book.rowIndex;
+        const detail = detailByIdentity.get(String(identity));
+        const key = getBookDetailCacheKey_(target.book);
+        if (detail) rememberBookDetail_(target.book, detail);
+        if (key) {
+          settleBookDetailInFlight_(key, detail || null, null);
+        } else {
+          handlePopupContextBookDetailResult_(target, dataArr, seriesContext, detail || null, null);
+        }
+      });
+    },
+    function(err) {
+      if (requestGeneration !== bookDetailRequestGeneration) return;
+      requestTargets.forEach(target => {
+        const key = getBookDetailCacheKey_(target.book);
+        if (key) {
+          settleBookDetailInFlight_(key, null, err);
+        } else {
+          handlePopupContextBookDetailResult_(target, dataArr, seriesContext, null, err);
+        }
+      });
+    }
+  );
+}
+
+function clearPopupNeighborDetailTimer_() {
+  if (popupNeighborDetailTimer) {
+    window.clearTimeout(popupNeighborDetailTimer);
+    popupNeighborDetailTimer = 0;
+  }
+}
+
+function clearPopupImagePrefetchTimer_() {
+  if (popupImagePrefetchTimer) {
+    window.clearTimeout(popupImagePrefetchTimer);
+    popupImagePrefetchTimer = 0;
+  }
+}
+
+function schedulePopupNeighborCoverPrefetch_(index, dataArr, delayMs) {
+  clearPopupImagePrefetchTimer_();
+  if (!Array.isArray(dataArr) || !dataArr.length) return;
+
+  const targetIndex = Math.floor(Number(index));
+  if (!Number.isFinite(targetIndex)) return;
+
+  popupImagePrefetchTimer = window.setTimeout(function() {
+    popupImagePrefetchTimer = 0;
+    if (popupIndex !== targetIndex || popupData !== dataArr) return;
+    if (typeof prefetchPopupNeighborCoverImages_ === 'function') {
+      prefetchPopupNeighborCoverImages_(targetIndex, dataArr, POPUP_DETAIL_PREFETCH_RADIUS);
+    }
+  }, Math.max(0, Number(delayMs || POPUP_NEIGHBOR_IMAGE_DELAY_MS)));
+}
+
+function schedulePopupNeighborBookDetails_(index, dataArr, seriesContext, delayMs) {
+  clearPopupNeighborDetailTimer_();
+  if (!Array.isArray(dataArr) || !dataArr.length) return;
+
+  const targetIndex = Math.floor(Number(index));
+  if (!Number.isFinite(targetIndex)) return;
+  const targetBook = dataArr[targetIndex];
+  if (!targetBook) return;
+
+  popupNeighborDetailTimer = window.setTimeout(function() {
+    popupNeighborDetailTimer = 0;
+    if (popupIndex !== targetIndex || popupData !== dataArr) return;
+    fetchPopupContextBookDetails_(targetBook, targetIndex, dataArr, seriesContext, {
+      mode: 'neighborsOnly'
+    });
+  }, Math.max(0, Number(delayMs || POPUP_NEIGHBOR_DETAIL_DELAY_MS)));
+}
+
+function processBookDetailPrefetchQueue_() {
+  if (!canRunBackgroundBookDetailPrefetch_()) return;
+  if (bookDetailPrefetchActive >= getBookDetailPrefetchConcurrency_()) return;
+
+  const requestGeneration = bookDetailRequestGeneration;
+  const prefetchOptions = { prefetch: true, detailGeneration: requestGeneration };
+  const batch = [];
+  while (bookDetailPrefetchQueue.length && batch.length < BOOK_DETAIL_PREFETCH_BATCH_SIZE) {
+    const item = bookDetailPrefetchQueue.shift();
+    if (!item) continue;
+    item.detailQueued = false;
+    if (!shouldFetchDeferredBookDetails_(item) || getCachedBookDetail_(item)) continue;
+    const inFlightKey = getBookDetailCacheKey_(item);
+    if (inFlightKey && bookDetailInFlightCallbacks.has(inFlightKey)) {
+      item.detailRequestGeneration = requestGeneration;
+      item.detailLoading = true;
+      item.detailPrefetching = true;
+      addBookDetailInFlightCallback_(inFlightKey, function(detail, error) {
+        handleDeferredBookDetailResult_(item, -1, null, null, prefetchOptions, detail, error);
+      });
+      continue;
+    }
+    batch.push(item);
+  }
+
+  if (!batch.length) {
+    if (bookDetailPrefetchQueue.length) scheduleBookDetailPrefetchQueue_(false);
+    return;
+  }
+
+  bookDetailPrefetchActive += 1;
+  batch.forEach(book => {
+    book.detailRequestGeneration = requestGeneration;
+    book.detailLoading = true;
+    book.detailPrefetching = true;
+    const key = getBookDetailCacheKey_(book);
+    if (key) {
+      addBookDetailInFlightCallback_(key, function(detail, error) {
+        handleDeferredBookDetailResult_(book, -1, null, null, prefetchOptions, detail, error);
+      });
+    }
+  });
+
+  requestBookDetailsByStableIdentities_(
+    batch,
+    function(details, usedBookIds) {
+      if (requestGeneration !== bookDetailRequestGeneration) return;
+      const detailByIdentity = new Map();
+      (Array.isArray(details) ? details : []).forEach(detail => {
+        const identity = usedBookIds ? detail && detail.bookId : detail && detail.rowIndex;
+        if (identity !== undefined && identity !== null && identity !== '') {
+          detailByIdentity.set(String(identity), detail);
+        }
+      });
+
+      batch.forEach(book => {
+        const identity = usedBookIds ? book.bookId : book.rowIndex;
+        const detail = detailByIdentity.get(String(identity));
+        const key = getBookDetailCacheKey_(book);
+        if (detail) rememberBookDetail_(book, detail);
+        if (key) {
+          settleBookDetailInFlight_(key, detail || null, null);
+        } else {
+          handleDeferredBookDetailResult_(book, -1, null, null, prefetchOptions, detail || null, null);
+        }
+      });
+    },
+    function(err) {
+      if (requestGeneration !== bookDetailRequestGeneration) return;
+      batch.forEach(book => {
+        const key = getBookDetailCacheKey_(book);
+        if (key) {
+          settleBookDetailInFlight_(key, null, err);
+        } else {
+          handleDeferredBookDetailResult_(book, -1, null, null, prefetchOptions, null, err);
+        }
+      });
+    }
+  );
+
+  window.setTimeout(function waitForPrefetchBatch_() {
+    const stillLoading = batch.some(book => book && book.detailLoading && book.detailRequestGeneration === requestGeneration);
+    if (stillLoading) {
+      window.setTimeout(waitForPrefetchBatch_, 120);
+      return;
+    }
+
+    bookDetailPrefetchActive = Math.max(0, bookDetailPrefetchActive - 1);
+    if (bookDetailPrefetchQueue.length) {
+      scheduleBookDetailPrefetchQueue_(false);
+    }
+  }, 120);
+
+  if (bookDetailPrefetchQueue.length && bookDetailPrefetchActive < getBookDetailPrefetchConcurrency_()) {
+    scheduleBookDetailPrefetchQueue_(false);
+  }
+}
+
+function clearBookDetailPrefetchSchedule_() {
+  if (bookDetailPrefetchTimer) {
+    window.clearTimeout(bookDetailPrefetchTimer);
+    bookDetailPrefetchTimer = 0;
+  }
+  if (
+    bookDetailPrefetchIdleTimer &&
+    typeof window.cancelIdleCallback === 'function'
+  ) {
+    window.cancelIdleCallback(bookDetailPrefetchIdleTimer);
+    bookDetailPrefetchIdleTimer = 0;
+  }
+}
+
+function resumeBookDetailPrefetchQueue_() {
+  if (!bookDetailPrefetchQueue.length || !canPrefetchBookDetails_()) return;
+  scheduleBookDetailPrefetchQueue_(false);
+}
+
+function scheduleBookDetailPrefetchQueue_(priority) {
+  clearBookDetailPrefetchSchedule_();
+  const delay = priority ? BOOK_DETAIL_PREFETCH_PRIORITY_DELAY_MS : BOOK_DETAIL_PREFETCH_IDLE_DELAY_MS;
+
+  bookDetailPrefetchTimer = window.setTimeout(function() {
+    bookDetailPrefetchTimer = 0;
+    const run = function() {
+      bookDetailPrefetchIdleTimer = 0;
+      processBookDetailPrefetchQueue_();
+    };
+
+    if (!priority && typeof window.requestIdleCallback === 'function') {
+      bookDetailPrefetchIdleTimer = window.requestIdleCallback(run, { timeout: 900 });
+    } else {
+      run();
+    }
+  }, delay);
+}
+
+function trimBookDetailPrefetchQueue_() {
+  if (bookDetailPrefetchQueue.length <= BOOK_DETAIL_PREFETCH_QUEUE_LIMIT) return;
+  const overflow = bookDetailPrefetchQueue.splice(BOOK_DETAIL_PREFETCH_QUEUE_LIMIT);
+  overflow.forEach(item => {
+    if (item) item.detailQueued = false;
+  });
+}
+
+function enqueueBookDetailPrefetch_(book, priority) {
+  if (!book) return false;
+  const identity = getBookDetailPrefetchIdentity_(book);
+  let existingIndex = -1;
+  for (let i = 0; i < bookDetailPrefetchQueue.length; i += 1) {
+    const item = bookDetailPrefetchQueue[i];
+    if (item === book || (identity && getBookDetailPrefetchIdentity_(item) === identity)) {
+      existingIndex = i;
+      break;
+    }
+  }
+
+  if (existingIndex >= 0) {
+    const existing = bookDetailPrefetchQueue[existingIndex];
+    if (existing !== book) {
+      existing.detailQueued = false;
+      bookDetailPrefetchQueue[existingIndex] = book;
+    }
+    if (priority && existingIndex > 0) {
+      bookDetailPrefetchQueue.splice(existingIndex, 1);
+      bookDetailPrefetchQueue.unshift(book);
+    }
+    book.detailQueued = true;
+    return true;
+  }
+
+  book.detailQueued = true;
+  if (priority) {
+    bookDetailPrefetchQueue.unshift(book);
+  } else {
+    bookDetailPrefetchQueue.push(book);
+  }
+  trimBookDetailPrefetchQueue_();
+  return bookDetailPrefetchQueue.includes(book);
+}
+
+function prioritizeBookDetailPrefetch_(books, options) {
+  if (!Array.isArray(books) || !books.length || !canPrefetchBookDetails_()) return;
+
+  const opt = options || {};
+  const oldQueue = bookDetailPrefetchQueue.slice();
+  const priorityBooks = [];
+  const seen = new Set();
+  const addCandidate_ = function(book) {
+    if (!book || !shouldFetchDeferredBookDetails_(book) || getCachedBookDetail_(book)) return;
+    const identity = getBookDetailPrefetchIdentity_(book);
+    const key = identity || book;
+    if (seen.has(key)) return;
+    seen.add(key);
+    priorityBooks.push(book);
+  };
+
+  books.forEach(addCandidate_);
+  oldQueue.forEach(addCandidate_);
+
+  oldQueue.forEach(book => {
+    if (book) book.detailQueued = false;
+  });
+  bookDetailPrefetchQueue = priorityBooks.slice(0, BOOK_DETAIL_PREFETCH_QUEUE_LIMIT);
+  bookDetailPrefetchQueue.forEach(book => { book.detailQueued = true; });
+
+  if (
+    bookDetailPrefetchQueue.length &&
+    (!isBookPopupOpen_() || isSeriesPopupOpen_() || opt.allowModal)
+  ) {
+    scheduleBookDetailPrefetchQueue_(Boolean(opt.priority));
+  }
+}
+
+function queueBookDetailPrefetch_(book, priority) {
+  if (!canRunBackgroundBookDetailPrefetch_()) return;
+  if (!shouldFetchDeferredBookDetails_(book) || getCachedBookDetail_(book)) return;
+
+  enqueueBookDetailPrefetch_(book, Boolean(priority));
+
+  scheduleBookDetailPrefetchQueue_(Boolean(priority));
+}
+
+function clearSearchResultBookDetailPrefetch_() {
+  searchResultDetailPrefetchGeneration += 1;
+  searchResultDetailPrefetchSource = null;
+  searchResultDetailPrefetchKind = 'none';
+
+  if (searchResultDetailPrefetchTimer) {
+    window.clearTimeout(searchResultDetailPrefetchTimer);
+    searchResultDetailPrefetchTimer = 0;
+  }
+  if (
+    searchResultDetailPrefetchIdleTimer &&
+    typeof window.cancelIdleCallback === 'function'
+  ) {
+    window.cancelIdleCallback(searchResultDetailPrefetchIdleTimer);
+    searchResultDetailPrefetchIdleTimer = 0;
+  }
+
+  bookDetailPrefetchQueue.forEach(book => {
+    if (book) book.detailQueued = false;
+  });
+  bookDetailPrefetchQueue = [];
+  clearBookDetailPrefetchSchedule_();
+}
+
+function syncSearchResultBookDetailPrefetch_(books, resultKind) {
+  const kind = String(resultKind || 'none');
+  const isSearchResult = kind === 'search' || kind === 'random';
+  if (!isSearchResult || !Array.isArray(books) || !books.length) {
+    if (searchResultDetailPrefetchSource || searchResultDetailPrefetchKind !== 'none') {
+      clearSearchResultBookDetailPrefetch_();
+    }
+    return;
+  }
+
+  if (
+    searchResultDetailPrefetchSource === books &&
+    searchResultDetailPrefetchKind === kind
+  ) {
+    return;
+  }
+
+  clearSearchResultBookDetailPrefetch_();
+  searchResultDetailPrefetchSource = books;
+  searchResultDetailPrefetchKind = kind;
+  const generation = searchResultDetailPrefetchGeneration;
+
+  if (!canPrefetchBookDetails_()) return;
+
+  const run = function() {
+    searchResultDetailPrefetchIdleTimer = 0;
+    if (
+      generation !== searchResultDetailPrefetchGeneration ||
+      searchResultDetailPrefetchSource !== books ||
+      searchResultDetailPrefetchKind !== kind ||
+      lastResult !== books ||
+      lastResultKind !== kind
+    ) {
+      return;
+    }
+
+    const seen = new Set();
+    books.some(book => {
+      if (!shouldFetchDeferredBookDetails_(book) || getCachedBookDetail_(book)) return;
+      const key = getBookDetailCacheKey_(book);
+      const id = key || `row:${book.rowIndex}`;
+      if (seen.has(id)) return;
+      seen.add(id);
+      enqueueBookDetailPrefetch_(book, false);
+      return bookDetailPrefetchQueue.length >= BOOK_DETAIL_PREFETCH_QUEUE_LIMIT;
+    });
+
+    resumeBookDetailPrefetchQueue_();
+  };
+
+  searchResultDetailPrefetchTimer = window.setTimeout(function() {
+    searchResultDetailPrefetchTimer = 0;
+    if (typeof window.requestIdleCallback === 'function') {
+      searchResultDetailPrefetchIdleTimer = window.requestIdleCallback(run, {
+        timeout: SEARCH_RESULT_DETAIL_PREFETCH_TIMEOUT_MS
+      });
+    } else {
+      run();
+    }
+  }, SEARCH_RESULT_DETAIL_PREFETCH_DELAY_MS);
+}
+
+function warmPopupNeighborDetails_(index, dataArr) {
+  if (!Array.isArray(dataArr) || !dataArr.length || !canPrefetchBookDetails_()) return;
+
+  const baseIndex = Math.floor(Number(index));
+  if (!Number.isFinite(baseIndex)) return;
+
+  for (let step = 1; step <= POPUP_DETAIL_PREFETCH_RADIUS; step += 1) {
+    const nextBook = dataArr[baseIndex + step];
+    const prevBook = dataArr[baseIndex - step];
+    if (nextBook) queueBookDetailPrefetch_(nextBook, step === 1);
+    if (prevBook) queueBookDetailPrefetch_(prevBook, step === 1);
+  }
+}
+
+function resetBookDetailPrefetchObserver_() {
+  if (bookDetailPrefetchObserver && typeof bookDetailPrefetchObserver.disconnect === 'function') {
+    bookDetailPrefetchObserver.disconnect();
+  }
+  bookDetailPrefetchObserver = null;
+}
+
+function getBookDetailPrefetchObserver_() {
+  if (!('IntersectionObserver' in window)) return null;
+  if (bookDetailPrefetchObserver) return bookDetailPrefetchObserver;
+
+  bookDetailPrefetchObserver = new IntersectionObserver(entries => {
+    entries.forEach(entry => {
+      if (!entry.isIntersecting) return;
+      const book = entry.target && entry.target.__bookDetailPrefetchBook;
+      if (book) queueBookDetailPrefetch_(book, false);
+      if (bookDetailPrefetchObserver) bookDetailPrefetchObserver.unobserve(entry.target);
+    });
+  }, {
+    root: null,
+    rootMargin: '360px 80px',
+    threshold: 0.01
+  });
+
+  return bookDetailPrefetchObserver;
+}
+
+function observeBookDetailPrefetch_(element, book) {
+  if (!element || !shouldFetchDeferredBookDetails_(book)) return;
+
+  element.__bookDetailPrefetchBook = book;
+  const observer = getBookDetailPrefetchObserver_();
+  if (observer) observer.observe(element);
+
+  element.addEventListener('pointerenter', function() {
+    queueBookDetailPrefetch_(book, true);
+  }, { passive: true });
+  element.addEventListener('touchstart', function() {
+    queueBookDetailPrefetch_(book, true);
+  }, { passive: true });
+  element.addEventListener('focus', function() {
+    queueBookDetailPrefetch_(book, true);
+  }, { passive: true });
+}
+
+function buildPopupDetailLoadingHtml_(book) {
+  if (!book || book.detailLoaded !== false) return '';
+  if (book.detailError) {
+    return `<div class="popup-detail-loading" aria-live="polite">
+      <div class="popup-detail-state error">${escapeHtml(book.detailError)}</div>
+      <button type="button" class="popup-action-btn popup-detail-retry">もう一度読み込む</button>
+    </div>`;
+  }
+  return `
+    <div class="popup-detail-loading" aria-live="polite">
+      <div class="popup-detail-state loading">${escapeHtml(getPwaLibrarianText_('popup.detailLoading', 'あらすじを読み込んでいます'))}</div>
+      <div class="popup-detail-skeleton" aria-hidden="true">
+        <span class="popup-detail-skeleton-line wide"></span>
+        <span class="popup-detail-skeleton-line"></span>
+      </div>
+    </div>
+  `;
+}
+
+function bindPopupDetailRetry_(info, book) {
+  const retry = info && info.querySelector('.popup-detail-retry');
+  if (!retry) return;
+  retry.onclick = function(event) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!isBookPopupOpen_() || !Array.isArray(popupData) || popupData[popupIndex] !== book) return;
+    book.detailError = '';
+    updatePopupDetailState_(book);
+    fetchPopupContextBookDetails_(book, popupIndex, popupData, popupSeriesContext, { mode: 'currentOnly', forceCurrent: true });
+  };
+}
+
+function updatePopupDetailState_(book) {
+  if (!isBookPopupOpen_() || !Array.isArray(popupData) || popupData[popupIndex] !== book) return;
+  updatePopupCardBack_(book);
+  const info = document.getElementById('image-popup-info');
+  const state = info && info.querySelector('.popup-detail-loading');
+  if (!state) return;
+  state.outerHTML = buildPopupDetailLoadingHtml_(book);
+  bindPopupDetailRetry_(info, book);
+}
+</script>

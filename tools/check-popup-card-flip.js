@@ -1,9 +1,7 @@
-const fs = require('fs');
-const path = require('path');
 const vm = require('vm');
 const assert = require('assert/strict');
 
-const source = fs.readFileSync(path.join(__dirname, '..', 'script.modal.js.html'), 'utf8');
+const source = require('./client-sources').readClientScript('script.modal.js.html');
 const start = source.indexOf('let popupCardFlip_ = null;');
 const end = source.indexOf('function updatePopupCardBack_(', start);
 assert(start >= 0 && end > start, 'card lifecycle source is available');

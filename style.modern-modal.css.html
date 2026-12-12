@@ -1068,6 +1068,16 @@ button.popup-arrow:active {
   box-shadow: 0 0 0 2px rgba(104, 191, 215, 0.52);
 }
 
+#image-popup-info .search-result-series-book.is-current,
+#image-popup-info .series-list .series-list-item.is-current {
+  border-color: var(--lib-accent-2);
+  background: color-mix(in srgb, var(--lib-accent) 12%, transparent);
+}
+
+.search-result-series-book.is-current {
+  scroll-snap-align: center;
+}
+
 .search-result-series-book:active {
   transform: translateY(1px);
 }
