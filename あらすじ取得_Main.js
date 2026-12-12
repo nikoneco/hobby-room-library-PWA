@@ -165,6 +165,7 @@ function batchFetchSynopsisRawByLimit_(limit) {
   const batchLimit = Math.max(1, Number(limit || SYNOPSIS_FETCH_CONFIG.BATCH_SIZE));
   const rowCount = last - 1;
   const rows = sheet.getRange(2, 1, rowCount, CONFIG.COL.MAX).getDisplayValues();
+  const formulas = sheet.getRange(2, CONFIG.COL.SUMMARY, rowCount, 2).getFormulas();
 
   let processed = 0;
   let success = 0;
@@ -172,6 +173,7 @@ function batchFetchSynopsisRawByLimit_(limit) {
   let skipped = 0;
   let error = 0;
   let manualProtected = 0;
+  let skippedChanged = 0;
 
   for (let i = 0; i < rows.length; i++) {
 
@@ -187,50 +189,57 @@ function batchFetchSynopsisRawByLimit_(limit) {
     const row = rows[i];
     const title = String(row[CONFIG.COL.TITLE - 1] || '').trim();
     const isbn = normalizeIsbn_(row[CONFIG.COL.ISBN - 1]);
-    const summary = String(row[CONFIG.COL.SUMMARY - 1] || '').trim();
-    const source = normalizeSynopsisSourceValue_(row[CONFIG.COL.SUMMARY_SOURCE - 1]);
+    const summary = row[CONFIG.COL.SUMMARY - 1];
+    const source = row[CONFIG.COL.SUMMARY_SOURCE - 1];
 
     if (source) continue;
     if (!title) continue;
+    if (formulas[i].some(Boolean)) {
+      manualProtected++;
+      continue;
+    }
 
     processed++;
 
+    let raw = '';
+    let nextSource;
+    let failure;
     if (summary) {
-      writeSynopsisResult_(sheet, rowNumber, summary, SYNOPSIS_SOURCE.MANUAL);
-      manualProtected++;
-      Utilities.sleep(50);
-      continue;
-    }
-
-    if (!isbn) {
-      writeSynopsisResult_(sheet, rowNumber, '', SYNOPSIS_SOURCE.SKIPPED);
-      skipped++;
-      Utilities.sleep(50);
-      continue;
-    }
-
-    try {
-      const result = fetchSynopsisFromSources_(isbn);
-
-      if (result && result.raw && result.source) {
-        writeSynopsisResult_(sheet, rowNumber, result.raw, result.source);
-        success++;
-      } else {
-        writeSynopsisResult_(sheet, rowNumber, '', SYNOPSIS_SOURCE.NOT_FOUND);
-        notFound++;
+      nextSource = SYNOPSIS_SOURCE.MANUAL;
+    } else if (!isbn) {
+      nextSource = SYNOPSIS_SOURCE.SKIPPED;
+    } else {
+      try {
+        const result = fetchSynopsisFromSources_(isbn);
+        if (result && result.raw && result.source) {
+          raw = result.raw;
+          nextSource = result.source;
+        } else {
+          nextSource = SYNOPSIS_SOURCE.NOT_FOUND;
+        }
+      } catch (e) {
+        console.error(`batchFetchSynopsisRaw row=${rowNumber} isbn=${isbn}:`, e);
+        failure = e;
+        nextSource = SYNOPSIS_SOURCE.ERROR;
       }
-    } catch (e) {
-      console.error(`batchFetchSynopsisRaw row=${rowNumber} isbn=${isbn}:`, e);
-      writeSynopsisResult_(sheet, rowNumber, '', SYNOPSIS_SOURCE.ERROR, e);
-      error++;
     }
 
-    Utilities.sleep(SYNOPSIS_FETCH_CONFIG.SLEEP_MS);
+    if (!canWriteImportRow_(sheet, rowNumber, row, CONFIG.COL.SUMMARY, 2)) {
+      skippedChanged++;
+    } else {
+      writeSynopsisResult_(sheet, rowNumber, raw, nextSource, failure);
+      if (nextSource === SYNOPSIS_SOURCE.MANUAL) manualProtected++;
+      else if (nextSource === SYNOPSIS_SOURCE.SKIPPED) skipped++;
+      else if (nextSource === SYNOPSIS_SOURCE.ERROR) error++;
+      else if (nextSource === SYNOPSIS_SOURCE.NOT_FOUND) notFound++;
+      else success++;
+    }
+    Utilities.sleep(summary || !isbn ? 50 : SYNOPSIS_FETCH_CONFIG.SLEEP_MS);
   }
 
   SpreadsheetApp.flush();
 
-  const result = buildSynopsisBatchResult_(processed, success, notFound, skipped, error, manualProtected);
+  const result = buildSynopsisBatchResult_(processed, success, notFound, skipped, error, manualProtected, skippedChanged);
   if (result.processed > 0) {
     clearLibrarySearchCache_();
   }
@@ -245,14 +254,15 @@ function batchFetchSynopsisRawByLimit_(limit) {
 /**
  * バッチ結果オブジェクト生成
  */
-function buildSynopsisBatchResult_(processed, success, notFound, skipped, error, manualProtected) {
+function buildSynopsisBatchResult_(processed, success, notFound, skipped, error, manualProtected, skippedChanged = 0) {
   return {
     processed,
     success,
     notFound,
     skipped,
     error,
-    manualProtected
+    manualProtected,
+    skippedChanged
   };
 }
 
@@ -1817,17 +1827,22 @@ function escapeRegExp_(text) {
  * @param {*=} errorObj
  */
 function writeSynopsisResult_(sheet, rowNumber, raw, source, errorObj) {
-  sheet
-    .getRange(rowNumber, CONFIG.COL.SUMMARY, 1, 2)
-    .setValues([[escapeSheetFormulaText_(raw || ''), source || '']]);
-
   const sourceCell = sheet.getRange(rowNumber, CONFIG.COL.SUMMARY_SOURCE);
+  const text = escapeSheetFormulaText_(raw || '');
+  if (text) {
+    sheet.getRange(rowNumber, CONFIG.COL.SUMMARY, 1, 2)
+      .setValues([[text, source]]);
+  } else {
+    // Manual and status-only transitions must leave the original cell intact.
+    sourceCell.setValue(source);
+  }
   if (errorObj) {
     const message = errorObj && errorObj.message ? errorObj.message : String(errorObj || 'Unknown error');
     sourceCell.setNote(message.slice(0, 500));
   } else {
     sourceCell.clearNote();
   }
+  SpreadsheetApp.flush();
 }
 
 /**

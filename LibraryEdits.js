@@ -35,33 +35,59 @@ function rememberLibraryEditSource_(spreadsheet) {
   if (!existing) properties.setProperty(LIBRARY_EDIT_CONFIG_.SOURCE_PROPERTY, id);
 }
 
+// getProjectTriggers is scoped to the current user. A saved request on its
+// own is not evidence that this user has a worker scheduled to run it.
+function libraryRetryTriggerCount_() {
+  try {
+    return ScriptApp.getProjectTriggers().filter(trigger =>
+      trigger.getHandlerFunction() === LIBRARY_EDIT_CONFIG_.RETRY_HANDLER).length;
+  } catch (error) {
+    console.error('library edit trigger inspection failed:', String(error));
+    return null;
+  }
+}
+
 function inspectLibraryEditQueue_() {
   SpreadsheetApp.getUi();
   const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
   return withLibraryEditSpreadsheet_(spreadsheet, () => {
     const records = readLibraryEditQueue_().filter(record => record.data.source === spreadsheet.getId());
-    const catalog = readLibraryEditCatalog_(getSheet(CONFIG.SHEETS.MAIN));
+    const catalog = records.length ? readLibraryEditCatalog_(getSheet(CONFIG.SHEETS.MAIN)) : [];
     const entries = records.map(record => ({
       key: record.key, kind: record.data.kind, attempts: record.data.attempts,
       rows: record.data.rows.map((anchor, index) => {
-        const uuid = record.bindings[index] || anchor.uuid;
+        const uuid = record.bindings[index] || record.allocations[index] || anchor.uuid;
         const matches = uuid ? catalog.filter(row => row.uuid === uuid) : [];
         const contentMatches = anchor.title ? catalog.filter(row =>
           row.title === anchor.title && row.isbn === anchor.isbn) : [];
-        return { anchor, binding: record.bindings[index], uuidMatches: matches.map(row => row.row),
+        return { anchor, binding: record.bindings[index], allocation: record.allocations[index], uuidMatches: matches.map(row => row.row),
           contentMatches: contentMatches.map(row => ({ row: row.row, uuid: row.uuid, key: row.key })) };
       })
     }));
-    const result = { pending: entries.length,
-      retryable: entries.filter(entry => entry.attempts < LIBRARY_EDIT_CONFIG_.MAX_RETRIES).length,
-      retryTriggers: ScriptApp.getProjectTriggers().filter(trigger =>
-        trigger.getHandlerFunction() === LIBRARY_EDIT_CONFIG_.RETRY_HANDLER).length, entries };
+    const request = readPendingNewBookImport_();
+    if (request && request.source !== spreadsheet.getId()) {
+      throw new Error('New-book import retry does not match the saved bound spreadsheet.');
+    }
+    const limit = NEW_BOOK_IMPORT_CONFIG.MAX_QUEUED_ATTEMPTS;
+    const retryable = entries.filter(entry => entry.attempts < LIBRARY_EDIT_CONFIG_.MAX_RETRIES).length;
+    const stopped = entries.length - retryable;
+    const retryTriggers = libraryRetryTriggerCount_();
+    const importStopped = Boolean(request && request.attempts >= limit);
+    const result = { pending: entries.length, retryable, stopped, retryTriggers, entries,
+      importPending: Boolean(request), importAttempts: request ? request.attempts : 0, importStopped };
     entries.forEach(entry => console.log(JSON.stringify({ operation: 'libraryEditQueueEntry', entry })));
     console.log(JSON.stringify({ operation: 'libraryEditQueueInspection', result: {
-      pending: result.pending, retryable: result.retryable, retryTriggers: result.retryTriggers,
-      importPending: readPendingNewBookImport_()
+      pending: result.pending, retryable, stopped, retryTriggers, importPending: result.importPending,
+      importAttempts: result.importAttempts, importStopped
     } }));
-    spreadsheet.toast('自動同期: 保留 ' + result.pending + ' 件 / 再試行対象 ' + result.retryable + ' 件。詳細は実行ログに記録しました。', '図書館', 15);
+    const lines = [
+      `通常編集　保留 ${entries.length} 件（再試行対象 ${retryable} 件、上限到達 ${stopped} 件）`,
+      request ? `新刊　${importStopped ? '上限到達' : '処理待ち・実行中'}（試行 ${request.attempts}/${limit} 回）` : '新刊　保留なし',
+      '自分の次回実行予約　' + (retryTriggers === null ? '確認できません' : retryTriggers ? 'あり' : 'なし')
+    ];
+    if (request && (importStopped || !retryTriggers)) lines.push('新刊が処理されない場合は「新刊登録後処理」をもう一度選んでください。');
+    if (stopped || (retryable && !retryTriggers)) lines.push('通常編集の保留が続く場合は実行ログを確認し、「自動同期を復旧」を選んでください。');
+    spreadsheet.toast(lines.join('\n'), '図書館の自動同期', 20);
     return result;
   });
 }
@@ -111,8 +137,18 @@ function recoverLibraryEditQueue_() {
         if (seenUuids.has(row.uuid)) throw new Error('Duplicate book UUID requires explicit resolution; queue retained.');
         seenUuids.add(row.uuid);
       });
+      // A V write may have landed just before execution stopped. Recovery
+      // must follow that UUID even when the book has since been renamed.
+      records.forEach(record => record.allocations.forEach((uuid, index) => {
+        const anchor = record.data.rows[index];
+        if (!uuid || record.bindings[index] || isValidBookUuid_(anchor.uuid)) return;
+        if (seenUuids.has(uuid)) record.bindings[index] = uuid;
+        else if (before.some(row => row.title === anchor.title && row.isbn === anchor.isbn && row.uuid !== anchor.uuid)) {
+          throw new Error('Library edit UUID changed during allocation; queue retained for review.');
+        }
+      }));
       assertLibraryEditRecoveryAnchors_(sheet, before, records);
-      const uuids = repairBookUuidsAll_(sheet);
+      const uuids = repairBookUuidsAll_(sheet, records);
       const retained = reconcileLibraryEditTitleIntents_(sheet, records);
       const plan = preflightSeriesKeyAutoClassification_(sheet);
       if (plan.changed) {
@@ -339,7 +375,7 @@ function readLibraryEditQueue_() {
   const snapshot = PropertiesService.getScriptProperties().getProperties();
   const records = [];
   Object.keys(snapshot).filter(key => key.startsWith(LIBRARY_EDIT_CONFIG_.PREFIX) &&
-    !/\.(?:(?:p|b)\d+|r[\w-]+)$/.test(key)).forEach(key => {
+    !/\.(?:[pba]\d+|r[\w-]+)$/.test(key)).forEach(key => {
     try {
       let data = JSON.parse(snapshot[key]);
       const keys = [key];
@@ -354,15 +390,17 @@ function readLibraryEditQueue_() {
         data = JSON.parse(json);
       }
       if (!Array.isArray(data.rows) || !data.source || !data.kind) throw new Error('Invalid library edit record.');
-      const bindings = data.rows.map((_, index) => {
-        const bindingKey = key + '.b' + index;
-        if (snapshot[bindingKey]) keys.push(bindingKey);
-        return snapshot[bindingKey] || '';
+      const readRowKeys = suffix => data.rows.map((_, index) => {
+        const rowKey = key + suffix + index;
+        if (snapshot[rowKey]) keys.push(rowKey);
+        return snapshot[rowKey] || '';
       });
+      const bindings = readRowKeys('.b');
+      const allocations = readRowKeys('.a');
       const attempts = Object.keys(snapshot).filter(candidate => candidate.startsWith(key + '.r'));
       keys.push(...attempts);
       data.attempts = attempts.length;
-      records.push({ key, keys, data, bindings });
+      records.push({ key, keys, data, bindings, allocations });
     } catch (error) { console.error('library edit queue read failed:', key, String(error)); }
   });
   records.sort((a, b) => a.data.created - b.data.created || a.key.localeCompare(b.key));
@@ -380,7 +418,8 @@ function handleInstalledLibraryEdit_(e) {
 }
 
 function ensureLibraryEditRetry_() {
-  if (!hasPendingNewBookImport_() &&
+  const importPending = hasPendingNewBookImport_();
+  if (!importPending &&
       !readLibraryEditQueue_().some(record => Number(record.data.attempts || 0) < LIBRARY_EDIT_CONFIG_.MAX_RETRIES)) return false;
   const lock = LockService.getUserLock();
   if (!lock.tryLock(1000)) return false;
@@ -391,6 +430,12 @@ function ensureLibraryEditRetry_() {
     ScriptApp.newTrigger(LIBRARY_EDIT_CONFIG_.RETRY_HANDLER)
       .timeBased().after(LIBRARY_EDIT_CONFIG_.RETRY_MS).create();
     return true;
+  } catch (error) {
+    if (!importPending) throw error;
+    // A confirmed import can still run now if ScriptLock becomes available.
+    // Otherwise its notification checks the actual trigger list before claiming success.
+    console.error('new-book import could not schedule a worker:', String(error));
+    return false;
   } finally { lock.releaseLock(); }
 }
 
@@ -437,14 +482,71 @@ function readLibraryEditCatalog_(sheet) {
   return rows;
 }
 
+// Only an unconfirmed, absent proposal may follow a new assignment to the
+// same uniquely identified book. Never follow a replacement already in V.
+function forEachUnwrittenLibraryAllocation_(records, catalog, visit) {
+  const present = new Set(catalog.map(row => row.uuid));
+  records.forEach(record => record.allocations.forEach((uuid, index) => {
+    const anchor = record.data.rows[index];
+    if (!uuid || record.bindings[index] || isValidBookUuid_(anchor.uuid) || !anchor.title || present.has(uuid)) return;
+    const matches = catalog.filter(row => row.title === anchor.title && row.isbn === anchor.isbn);
+    if (matches.length !== 1 || matches[0].uuid !== anchor.uuid) return;
+    visit(record, index, matches[0]);
+  }));
+}
+
+// Imports and maintenance can fill V before a failed edit is retried. Record
+// the planned fresh UUID before writing V, never adopt a different UUID that
+// was already on the sheet. A crash on either side of setValues is retryable.
+function journalLibraryEditUuidRepairs_(sheet, plan, currentUuids, recoveryRecords) {
+  if (!plan.created && !plan.repairedInvalid && !plan.repairedDuplicates) return;
+  const source = sheet.getParent().getId();
+  const records = (recoveryRecords || readLibraryEditQueue_()).filter(record => record.data.source === source);
+  if (plan.repairedDuplicates && records.length) {
+    // The first row is not necessarily the original after a paste and sort.
+    const replaced = new Set();
+    plan.changedIndices.forEach(i => {
+      const previous = normalizeBookUuid_(currentUuids[i][0]);
+      if (isValidBookUuid_(previous) && previous !== plan.values[i][0]) replaced.add(previous);
+    });
+    if (records.some(record => record.data.rows.some((anchor, i) =>
+      [anchor.uuid, record.bindings[i], record.allocations[i]].some(uuid => replaced.has(uuid))))) {
+      throw new Error('保留中の本のUUIDが重複しています。V列の重複を確認し、元の本のUUIDを残してから再実行してください。');
+    }
+  }
+  if (!records.some(record => record.allocations.some(Boolean))) return;
+  const catalog = readLibraryEditCatalog_(sheet);
+  const changed = new Set(plan.changedIndices);
+  const properties = PropertiesService.getScriptProperties();
+  let journaled = false;
+  forEachUnwrittenLibraryAllocation_(records, catalog, (record, index, row) => {
+    const offset = row.row - 2;
+    if (!changed.has(offset)) return;
+    const next = plan.values[offset][0];
+    properties.setProperty(record.key + '.a' + index, next);
+    // During manual recovery keep the in-memory reconciliation on this
+    // identity too. Only a verified edit retry may persist a .b binding.
+    if (recoveryRecords) record.bindings[index] = next;
+    journaled = true;
+  });
+  return journaled ? catalog : null;
+}
+
 function resolveLibraryEditAnchor_(sheet, catalog, record, index, resolved) {
   const anchor = record.data.rows[index];
   if (!anchor.uuid && !anchor.title && !anchor.isbn && !anchor.oldKey) return null;
   const identity = libraryEditAnchorKey_(anchor);
-  let uuid = record.bindings[index] || (isValidBookUuid_(anchor.uuid) ? anchor.uuid : '');
+  // .a is a proposed UUID, .b (including every legacy .b) is definitive.
+  // Check for a persisted proposal first, even if the row moved or changed.
+  const established = record.bindings[index] || (isValidBookUuid_(anchor.uuid) ? anchor.uuid : '');
+  // An earlier unit in this batch may have filled V for the same book.
+  const allocationKey = record.key + '.a' + index;
+  const allocation = record.allocations[index] &&
+    (PropertiesService.getScriptProperties().getProperty(allocationKey) || record.allocations[index]);
+  let uuid = established || allocation;
   if (!uuid && resolved.has(identity)) uuid = resolved.get(identity).uuid;
   let matches = uuid ? catalog.filter(row => row.uuid === uuid) : [];
-  if (!matches.length && !record.bindings[index] && !isValidBookUuid_(anchor.uuid)) {
+  if (!matches.length && !established) {
     // An import may assign a UUID or derive X after capture. Adopt that UUID
     // only when the captured title and ISBN still identify exactly one book.
     // Established UUIDs/bindings never fall back to text or obsolete row numbers.
@@ -452,10 +554,26 @@ function resolveLibraryEditAnchor_(sheet, catalog, record, index, resolved) {
     if (matches.length === 1 && anchor.title) {
       const target = matches[0];
       const previousUuid = target.uuid;
-      uuid = isValidBookUuid_(previousUuid) ? previousUuid : createUniqueBookUuid_(new Set(catalog.map(row => row.uuid)));
-      const bindingKey = record.key + '.b' + index;
-      PropertiesService.getScriptProperties().setProperty(bindingKey, uuid);
-      record.keys.push(bindingKey);
+      if (allocation && previousUuid !== anchor.uuid) throw new Error('Library edit UUID is missing or ambiguous; edit retained.');
+      uuid = previousUuid;
+      if (!isValidBookUuid_(previousUuid)) {
+        // Never transplant a missing proposal onto a text match. Start a
+        // fresh allocation, journal it first, then confirm only after flush.
+        const used = new Set(catalog.map(row => row.uuid));
+        if (allocation) used.add(allocation);
+        uuid = createUniqueBookUuid_(used);
+        const properties = PropertiesService.getScriptProperties();
+        // A previous X edit with a different old key can belong to a separate
+        // retry unit. Journal its unfinished proposal before this V write too.
+        const siblings = readLibraryEditQueue_().filter(other =>
+          other.data.source === record.data.source && other.key !== record.key);
+        forEachUnwrittenLibraryAllocation_(siblings, catalog, (other, i, row) => {
+          if (row.row === target.row) properties.setProperty(other.key + '.a' + i, uuid);
+        });
+        properties.setProperty(allocationKey, uuid);
+        if (!record.keys.includes(allocationKey)) record.keys.push(allocationKey);
+        SpreadsheetApp.flush();
+      }
       const latest = sheet.getRange(target.row, CONFIG.COL.TITLE, 1,
         CONFIG.COL.SERIES_KEY_AUTO - CONFIG.COL.TITLE + 1).getDisplayValues()[0];
       if (String(latest[0] || '') !== anchor.title ||
@@ -464,7 +582,12 @@ function resolveLibraryEditAnchor_(sheet, catalog, record, index, resolved) {
           String(latest[CONFIG.COL.SERIES_KEY_AUTO - CONFIG.COL.TITLE] || '') !== target.key) {
         throw new Error('Library edit identity changed before UUID allocation.');
       }
-      if (previousUuid !== uuid) sheet.getRange(target.row, CONFIG.COL.BOOK_UUID).setValue(uuid);
+      if (previousUuid !== uuid) {
+        const cell = sheet.getRange(target.row, CONFIG.COL.BOOK_UUID);
+        cell.setValue(uuid);
+        SpreadsheetApp.flush();
+        if (normalizeBookUuid_(cell.getValue()) !== uuid) throw new Error('Library edit UUID write was not confirmed.');
+      }
       target.uuid = uuid;
     }
   }
@@ -523,6 +646,7 @@ function expandLibraryEditRecords_(records) {
       const key = record.key + '.s' + index;
       if (!properties.getProperty(key)) {
         if (record.bindings[index]) properties.setProperty(key + '.b0', record.bindings[index]);
+        if (record.allocations[index]) properties.setProperty(key + '.a0', record.allocations[index]);
         for (let attempt = 0; attempt < record.data.attempts; attempt++) {
           properties.setProperty(key + '.rprevious' + attempt, '1');
         }

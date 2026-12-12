@@ -1374,6 +1374,257 @@ function testQueuedBlankUuidAllocationIsUniqueAndRecoverableAfterPartialFailure(
   assert.equal(fixture.catalogSheet.rows[1][21], editUuid(2));
 }
 
+function interruptQueuedUuidWrite(stage) {
+  const fixture = makeFixture({ books: [
+    makeBook('Original', 'Human group'), makeBook('Other', 'other', { uuid: editUuid(2) })
+  ] });
+  const sheet = fixture.catalogSheet;
+  sheet.notes.set('2:24', '残すメモ');
+  fixture.setLockAvailable(false);
+  triggerManualXEdit(fixture, 2);
+  fixture.setLockAvailable(true);
+  sheet[stage] = range => {
+    if (range.getColumn() !== 22) return;
+    sheet[stage] = null;
+    throw Error('interrupted V write');
+  };
+  assert.match(retryQueuedEdits(fixture).error, /interrupted V write/);
+  const [record] = fixture.context.readLibraryEditQueue_();
+  assert.equal(record.data.attempts, 1);
+  assert.equal(record.bindings[0], '', 'no confirmed binding before V is acknowledged');
+  return fixture;
+}
+
+function testRetryInterruptedUuidWriteBeforeAndAfterPersistence() {
+  for (const stage of ['beforeWrite', 'afterWrite']) {
+    const fixture = interruptQueuedUuidWrite(stage);
+    const sheet = fixture.catalogSheet;
+    const persisted = sheet.rows[1][21];
+    assert.equal(fixture.context.isValidBookUuid_(persisted), stage === 'afterWrite');
+    if (persisted) sheet.rows[1][8] = 'Renamed after persistence';
+    [sheet.rows[1], sheet.rows[2]] = [sheet.rows[2], sheet.rows[1]];
+    const note = sheet.getRange(2, 24).getNote();
+    sheet.notes.delete('2:24');
+    sheet.notes.set('3:24', note);
+    assert.equal(retryQueuedEdits(fixture).pending, 0);
+    assert.equal(fixture.context.isValidBookUuid_(sheet.rows[2][21]), true);
+    if (persisted) assert.equal(sheet.rows[2][21], persisted);
+    assert.equal(sheet.rows[1][21], editUuid(2));
+    assert.equal(sheet.rows[2][23], 'Human group');
+    assert.match(sheet.getRange(3, 24).getNote(), /残すメモ/);
+    assert.equal([...fixture.properties.keys()].some(key => key.startsWith('library.edit.pending.v1.')), false);
+  }
+}
+
+function testInterruptedUuidWriteRejectsAmbiguityAndLegacyBindingLoss() {
+  for (const state of ['ambiguous', 'duplicate', 'replacement', 'legacy']) {
+    const fixture = interruptQueuedUuidWrite(state === 'duplicate' ? 'afterWrite' : 'beforeWrite');
+    const sheet = fixture.catalogSheet;
+    const [record] = fixture.context.readLibraryEditQueue_();
+    if (state === 'ambiguous') sheet.rows[2][8] = 'Original';
+    if (state === 'duplicate') sheet.rows[2][21] = sheet.rows[1][21];
+    if (state === 'replacement') sheet.rows[1][21] = editUuid(9);
+    if (state === 'legacy') {
+      fixture.properties.delete(record.key + '.a0');
+      fixture.properties.set(record.key + '.b0', editUuid(8));
+    }
+    const before = snapshotWrites(fixture);
+    assert.match(retryQueuedEdits(fixture).error, /UUID is missing or ambiguous/);
+    if (state === 'replacement') {
+      assert.throws(() => fixture.context.recoverLibraryEditQueue_(), /UUID changed during allocation/);
+      const backupKey = [...fixture.properties.keys()].find(key => key.startsWith('library.edit.backup.v1.'));
+      const backup = readQueueBackup(fixture, backupKey);
+      assert.equal(backup.properties[record.key + '.a0'], record.allocations[0]);
+    }
+    assert.equal(snapshotWrites(fixture), before);
+    assert.equal(fixture.context.readLibraryEditQueue_().length, 1);
+  }
+}
+
+function testSuccessiveEditsCanRetryInterruptedUuidAllocation() {
+  const fixture = makeFixture({ books: [
+    makeBook('Original', 'groupA'), makeBook('Other', 'other', { uuid: editUuid(2) })
+  ] });
+  const { catalogSheet: sheet, context } = fixture;
+  fixture.setLockAvailable(false);
+  triggerManualXEdit(fixture, 2);
+  sheet.rows[1][23] = 'groupB';
+  triggerManualXEdit(fixture, 2);
+  fixture.setLockAvailable(true);
+  sheet.beforeWrite = range => {
+    if (range.getColumn() !== 22) return;
+    sheet.beforeWrite = null;
+    throw Error('interrupted V write');
+  };
+  assert.equal(retryQueuedEdits(fixture).pending, 1);
+  const assigned = sheet.rows[1][21];
+  assert.ok(context.isValidBookUuid_(assigned));
+  assert.equal(context.readLibraryEditQueue_()[0].allocations[0], assigned);
+  assert.equal(retryQueuedEdits(fixture).pending, 0);
+  assert.equal(sheet.rows[1][21], assigned);
+  assert.equal(sheet.rows[1][23], 'groupB');
+  assert.equal(sheet.rows[2][21], editUuid(2));
+}
+
+function testUuidRepairRejectsSortDuringQueueRead() {
+  for (const path of ['import', 'range']) {
+    const fixture = makeFixture({ books: [
+      makeBook('Original', 'group', { uuid: editUuid(1) }), makeBook('Other', 'other')
+    ] });
+    const { catalogSheet: sheet, context } = fixture;
+    fixture.setLockAvailable(false);
+    triggerManualXEdit(fixture, 2);
+    fixture.setLockAvailable(true);
+    const properties = context.PropertiesService.getScriptProperties();
+    let sorted = false;
+    context.PropertiesService.getScriptProperties = () => ({
+      ...properties, getProperties() {
+        if (!sorted) {
+          [sheet.rows[1], sheet.rows[2]] = [sheet.rows[2], sheet.rows[1]];
+          sorted = true;
+        }
+        return properties.getProperties();
+      }
+    });
+    assert.throws(() => path === 'import' ? context.repairBookUuidsAll_(sheet)
+      : context.ensureBookUuidsForEditedRange_(sheet, sheet.getRange(3, 9)), /identity changed before UUID repair/);
+    assert.equal(sheet.rows[1][21], '');
+    assert.equal(sheet.rows[2][21], editUuid(1));
+    assert.equal(retryQueuedEdits(fixture).pending, 0);
+    assert.equal(sheet.rows[2][21], editUuid(1));
+  }
+}
+
+function testUuidRepairRejectsSortOfTwoBlankRowsAtFlush() {
+  for (const path of ['import', 'range']) {
+    const fixture = interruptQueuedUuidWrite('beforeWrite');
+    const { catalogSheet: sheet, context } = fixture;
+    sheet.rows[2][21] = '';
+    const flush = context.SpreadsheetApp.flush;
+    context.SpreadsheetApp.flush = () => {
+      context.SpreadsheetApp.flush = flush;
+      [sheet.rows[1], sheet.rows[2]] = [sheet.rows[2], sheet.rows[1]];
+    };
+    assert.throws(() => path === 'import' ? context.repairBookUuidsAll_(sheet)
+      : context.ensureBookUuidsForEditedRange_(sheet, sheet.getRange(2, 9)), /identity changed before UUID repair/);
+    assert.equal(sheet.rows[1][21], '');
+    assert.equal(sheet.rows[2][21], '');
+    assert.equal(retryQueuedEdits(fixture).pending, 0);
+    assert.equal(sheet.rows[1][21], '');
+    assert.ok(context.isValidBookUuid_(sheet.rows[2][21]));
+  }
+}
+
+function testPendingUuidDuplicateNeverResolvedByRowOrder() {
+  for (const path of ['import', 'range']) {
+    for (const state of ['proposed', 'bound', 'captured']) {
+      const fixture = interruptQueuedUuidWrite('afterWrite');
+      const { context, catalogSheet: sheet, properties } = fixture;
+      const uuid = sheet.rows[1][21];
+      const [record] = context.readLibraryEditQueue_();
+      if (state === 'bound') properties.set(record.key + '.b0', uuid);
+      if (state === 'captured') {
+        properties.delete(record.key + '.a0');
+        const data = JSON.parse(properties.get(record.key));
+        data.rows[0].uuid = uuid;
+        properties.set(record.key, JSON.stringify(data));
+      }
+      sheet.rows[2][21] = uuid;
+      [sheet.rows[1], sheet.rows[2]] = [sheet.rows[2], sheet.rows[1]];
+      const before = queueSnapshotProperties(fixture);
+      assert.throws(() => path === 'import' ? context.repairBookUuidsAll_(sheet)
+        : context.ensureBookUuidsForEditedRange_(sheet, sheet.getRange(3, 9)), /UUID.*重複/);
+      assert.deepEqual(queueSnapshotProperties(fixture), before);
+      assert.equal(sheet.rows[1][21], uuid);
+      assert.equal(sheet.rows[2][21], uuid);
+      assert.equal(retryQueuedEdits(fixture).pending, 1);
+      sheet.rows[1][21] = editUuid(2);
+      assert.equal(retryQueuedEdits(fixture).pending, 0);
+      assert.equal(sheet.rows[2][21], uuid);
+    }
+  }
+}
+
+function testUuidRepairBetweenAllocationFailureAndRetry() {
+  for (const path of ['import', 'range', 'recovery']) {
+    const fixture = interruptQueuedUuidWrite('beforeWrite');
+    const { context, catalogSheet: sheet } = fixture;
+    const [original] = context.readLibraryEditQueue_();
+    const snapshot = queueSnapshotProperties(fixture);
+    if (path === 'import') context.repairBookUuidsAll_(sheet);
+    if (path === 'range') context.ensureBookUuidsForEditedRange_(sheet, sheet.getRange(2, 9));
+    if (path === 'recovery') {
+      sheet.afterWrite = range => {
+        if (range.getRow() === 2 && range.getColumn() === 22) throw Error('interrupt after UUID repair');
+      };
+      assert.throws(() => context.recoverLibraryEditQueue_(), /interrupt after UUID repair/);
+      sheet.afterWrite = null;
+      const backupKey = [...fixture.properties.keys()].find(key => key.startsWith('library.edit.backup.v1.'));
+      assert.deepEqual(readQueueBackup(fixture, backupKey).properties, snapshot);
+    }
+    const assigned = sheet.rows[1][21];
+    assert.ok(context.isValidBookUuid_(assigned));
+    assert.notEqual(assigned, original.allocations[0]);
+    assert.equal(context.readLibraryEditQueue_()[0].allocations[0], assigned);
+    sheet.rows[1][8] = 'Renamed after repair';
+    const result = path === 'recovery' ? context.recoverLibraryEditQueue_() : retryQueuedEdits(fixture);
+    assert.equal(result.pending, 0);
+    assert.equal(sheet.rows[1][21], assigned);
+    assert.equal(sheet.rows[2][21], editUuid(2));
+    assert.equal(sheet.rows[1][23], 'Human group');
+    assert.match(sheet.getRange(2, 24).getNote(), /残すメモ/);
+  }
+}
+
+function testUuidRepairKeepsProposalsSeparateFromEstablishedBindings() {
+  const fixture = interruptQueuedUuidWrite('beforeWrite');
+  const { context, catalogSheet: sheet, properties } = fixture;
+  const [first] = context.readLibraryEditQueue_();
+  const duplicate = first.key + '-duplicate';
+  const bound = first.key + '-bound';
+  properties.set(duplicate, properties.get(first.key));
+  properties.set(duplicate + '.a0', editUuid(7));
+  properties.set(bound, properties.get(first.key));
+  properties.set(bound + '.a0', editUuid(8));
+  properties.set(bound + '.b0', editUuid(8));
+  context.repairBookUuidsAll_(sheet);
+  assert.equal(properties.get(first.key + '.a0'), sheet.rows[1][21]);
+  assert.equal(properties.get(duplicate + '.a0'), sheet.rows[1][21]);
+  assert.equal(properties.get(bound + '.a0'), editUuid(8));
+  assert.equal(properties.get(bound + '.b0'), editUuid(8));
+  assert.equal(retryQueuedEdits(fixture).pending, 1);
+  assert.equal(context.readLibraryEditQueue_()[0].key, bound);
+}
+
+function testUuidRepairDoesNotRepointWrittenOrAmbiguousProposals() {
+  for (const state of ['persisted', 'ambiguous', 'replacement', 'concurrent']) {
+    const fixture = interruptQueuedUuidWrite(state === 'persisted' ? 'afterWrite' : 'beforeWrite');
+    const { context, catalogSheet: sheet, properties } = fixture;
+    const [first] = context.readLibraryEditQueue_();
+    const allocationKey = first.key + '.a0';
+    sheet.rows[2][21] = '';
+    if (state === 'persisted') sheet.rows[1][8] = 'Renamed after persistence';
+    if (state === 'persisted' || state === 'ambiguous') sheet.rows[2][8] = 'Original';
+    if (state === 'replacement') sheet.rows[1][21] = editUuid(9);
+    if (state === 'concurrent') {
+      const original = context.PropertiesService.getScriptProperties();
+      context.PropertiesService.getScriptProperties = () => ({
+        ...original, setProperty(key, value) {
+          original.setProperty(key, value);
+          if (key === allocationKey) sheet.rows[1][21] = editUuid(9);
+        }
+      });
+      assert.throws(() => context.repairBookUuidsAll_(sheet), /identity changed before UUID repair/);
+      assert.equal(sheet.rows[1][21], editUuid(9));
+    } else {
+      context.repairBookUuidsAll_(sheet);
+      assert.equal(properties.get(allocationKey), first.allocations[0]);
+      assert.notEqual(sheet.rows[2][21], first.allocations[0]);
+    }
+    assert.equal(retryQueuedEdits(fixture).pending, state === 'persisted' ? 0 : 1);
+  }
+}
+
 function testAmbiguousBlankUuidRowsFailClosedAndRetainQueue() {
   const fixture = makeFixture({ books: [makeBook('Same title', 'group'), makeBook('Same title', 'group')] });
   const before = snapshotWrites(fixture);
@@ -2146,6 +2397,15 @@ const tests = [
   testQueuedMultiColumnManualPasteAndClearUseLatestNotes,
   testLateSingleCellClearEventCannotMarkDerivedXAsManual,
   testQueuedBlankUuidAllocationIsUniqueAndRecoverableAfterPartialFailure,
+  testRetryInterruptedUuidWriteBeforeAndAfterPersistence,
+  testInterruptedUuidWriteRejectsAmbiguityAndLegacyBindingLoss,
+  testUuidRepairBetweenAllocationFailureAndRetry,
+  testSuccessiveEditsCanRetryInterruptedUuidAllocation,
+  testUuidRepairRejectsSortDuringQueueRead,
+  testUuidRepairRejectsSortOfTwoBlankRowsAtFlush,
+  testPendingUuidDuplicateNeverResolvedByRowOrder,
+  testUuidRepairKeepsProposalsSeparateFromEstablishedBindings,
+  testUuidRepairDoesNotRepointWrittenOrAmbiguousProposals,
   testAmbiguousBlankUuidRowsFailClosedAndRetainQueue,
   testDuplicateValidUuidCannotRebindToAnotherBook,
   testBulkEditDrainsAtMostFourIdentitiesAndRetainsRemainingTokens,

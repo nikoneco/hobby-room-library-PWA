@@ -2037,6 +2037,11 @@ body.sandbox-redesign #searchContainer.centered:has(#advancedSearchArea.is-layou
 body.sandbox-redesign #searchContainer,
 body.sandbox-redesign #result { overflow-anchor: none; }
 
+/* The home form already has these actions. Leave the bookshelf entrance unobstructed. */
+body.sandbox-redesign #searchContainer.centered ~ #mobileAppDock {
+  display: none;
+}
+
 /* The inline filter action owns search while the conditions are open. */
 body.sandbox-redesign:has(#advancedToggleBtn[aria-expanded="true"]) #mobileAppDock,
 body.sandbox-redesign #searchContainer:has(#advancedToggleBtn[aria-expanded="true"]) .button-group > [data-action="search"] {

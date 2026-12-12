@@ -262,6 +262,26 @@ function buildBookUuidRepairPlan_(titles, currentUuids, targetIndexes) {
   return result;
 }
 
+function prepareBookUuidWrite_(sheet, plan, currentUuids, recoveryRecords) {
+  const journaledCatalog = journalLibraryEditUuidRepairs_(sheet, plan, currentUuids, recoveryRecords);
+  // A sort during queue inspection can move an established UUID even if
+  // there are no pending allocations. Also guard normalization-only writes.
+  SpreadsheetApp.flush();
+  const latest = sheet.getRange(2, CONFIG.COL.BOOK_UUID, currentUuids.length, 1).getValues();
+  if (currentUuids.some(([uuid], index) => String(latest[index][0]) !== String(uuid))) {
+    throw new Error('Library edit identity changed before UUID repair; edit retained.');
+  }
+  // Two rows with empty V are indistinguishable in the check above. Read
+  // title, ISBN and UUID together after flush before assigning a proposal.
+  if (journaledCatalog) {
+    const rows = readLibraryEditCatalog_(sheet);
+    if (rows.length !== journaledCatalog.length || journaledCatalog.some((row, i) =>
+      row.title !== rows[i].title || row.isbn !== rows[i].isbn || row.uuid !== rows[i].uuid)) {
+      throw new Error('Library edit identity changed before UUID repair; edit retained.');
+    }
+  }
+}
+
 function ensureBookUuidsForEditedRange_(sheet, editedRange) {
   const lastRow = Math.max(
     getLastDataRow(sheet, CONFIG.COL.TITLE),
@@ -280,6 +300,7 @@ function ensureBookUuidsForEditedRange_(sheet, editedRange) {
 
   const plan = buildBookUuidRepairPlan_(titles, currentUuids, targetIndexes);
   if (plan.changed > 0) {
+    prepareBookUuidWrite_(sheet, plan, currentUuids);
     const writeValues = plan.values.slice(startIndex, endIndex + 1);
     sheet.getRange(startIndex + 2, CONFIG.COL.BOOK_UUID, writeValues.length, 1)
       .setValues(writeValues);
@@ -288,7 +309,7 @@ function ensureBookUuidsForEditedRange_(sheet, editedRange) {
   return Object.assign({ checked: targetIndexes.length }, plan);
 }
 
-function repairBookUuidsAll_(sheet) {
+function repairBookUuidsAll_(sheet, recoveryRecords) {
   const sh = sheet || getSheet(CONFIG.SHEETS.MAIN);
   const headerCell = sh.getRange(1, CONFIG.COL.BOOK_UUID);
   const headerUpdated = String(headerCell.getDisplayValue() || '').trim() !== 'UUID';
@@ -302,8 +323,12 @@ function repairBookUuidsAll_(sheet) {
   const rowCount = lastRow - 1;
   const titles = sh.getRange(2, CONFIG.COL.TITLE, rowCount, 1).getValues();
   const uuidRange = sh.getRange(2, CONFIG.COL.BOOK_UUID, rowCount, 1);
-  const plan = buildBookUuidRepairPlan_(titles, uuidRange.getValues());
-  if (plan.changed > 0) uuidRange.setValues(plan.values);
+  const currentUuids = uuidRange.getValues();
+  const plan = buildBookUuidRepairPlan_(titles, currentUuids);
+  if (plan.changed > 0) {
+    prepareBookUuidWrite_(sh, plan, currentUuids, recoveryRecords);
+    uuidRange.setValues(plan.values);
+  }
 
   return Object.assign({ checked: rowCount, headerUpdated }, plan);
 }

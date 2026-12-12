@@ -85,8 +85,22 @@ function hasPendingNewBookImport_() {
 }
 
 function notifyQueuedNewBookImport_(spreadsheet) {
-  spreadsheet.toast('別の自動更新が実行中のため、新刊登録後処理を予約しました。ロックが空き次第、自動で実行します。', '図書館', 15);
-  return { queued: true, busy: true };
+  const count = libraryRetryTriggerCount_();
+  const request = readPendingNewBookImport_();
+  if (!request) {
+    spreadsheet.toast('新刊の保留はありません。「自動同期の状態を確認」で最新の状態を確認できます。', '図書館', 15);
+    return { queued: false, pending: false };
+  }
+  if (request.source !== spreadsheet.getId()) throw new Error('New-book import retry does not match the saved bound spreadsheet.');
+  const limit = NEW_BOOK_IMPORT_CONFIG.MAX_QUEUED_ATTEMPTS;
+  const stopped = request.attempts >= limit;
+  const queued = !stopped && count > 0;
+  const status = stopped ? '新刊処理の試行が上限に達しました。'
+    : queued ? '新刊登録後処理を予約しました。'
+    : '新刊の依頼は保存しましたが、自動実行の予約を確認できません。';
+  spreadsheet.toast(status + `（試行 ${request.attempts}/${limit} 回）` +
+    (queued ? '' : ' 処理が進まない場合は「新刊登録後処理」をもう一度選んでください。'), '図書館', 20);
+  return { queued, pending: true, busy: true };
 }
 
 function processPendingNewBookImport_(spreadsheet) {
@@ -117,7 +131,14 @@ function processPendingNewBookImport_(spreadsheet) {
       if (current && current.id === request.id) properties.deleteProperty(NEW_BOOK_IMPORT_CONFIG.PENDING_PROPERTY);
     });
   } catch (error) {
-    spreadsheet.toast('新刊登録後処理で停止しました。自動再試行は最大3回です。続く場合は実行ログを確認し、新刊登録後処理をもう一度押してください。', '図書館', 20);
+    const current = readPendingNewBookImport_();
+    if (current && current.id === request.id) {
+      const limit = NEW_BOOK_IMPORT_CONFIG.MAX_QUEUED_ATTEMPTS;
+      const next = current.attempts >= limit ? '上限に達しました。実行ログを確認し、「新刊登録後処理」をもう一度選んでください。'
+        : libraryRetryTriggerCount_() > 0 ? '次の自動実行を予約しています。'
+        : '自動実行の予約を確認できません。「新刊登録後処理」をもう一度選んでください。';
+      spreadsheet.toast(`新刊処理でエラーが発生しました（試行 ${current.attempts}/${limit} 回）。` + next, '図書館', 20);
+    }
     throw error;
   }
   if (result.busy) return notifyQueuedNewBookImport_(spreadsheet);
@@ -164,10 +185,14 @@ function enrichNewBooksAfterImportByLimit_(limit, beforeRun, onComplete) {
       fallbackImage
     };
 
-    const retryPending = yomigana.error + synopsisKobo.error;
+    const fetchErrors = yomigana.error + synopsisKobo.error;
+    const skippedChanged = [yomigana, synopsis, synopsisKobo, fallbackImage]
+      .reduce((total, stage) => total + (stage.skippedChanged || 0), 0);
     SpreadsheetApp.getActive().toast(
-      `New book import: yomi ${yomigana.changed} / series ${series.changed} / UUID ${bookUuids.changed} / synopsis ${synopsis.processed} / Kobo ${synopsisKobo.processed} / image ${fallbackImage.processed}`
-      + (retryPending > 0 ? ` / 再試行待ち ${retryPending}` : '')
+      `読み ${yomigana.changed} / シリーズ ${series.changed} / UUID ${bookUuids.changed} / あらすじ ${synopsis.processed} / Kobo ${synopsisKobo.processed} / 書影 ${fallbackImage.processed}`
+      + (skippedChanged > 0 ? `\n編集・移動を検知して見送り ${skippedChanged} 件` : '')
+      + (fetchErrors > 0 ? `\n読み・Koboの取得エラー ${fetchErrors} 件。再取得するには「新刊登録後処理」をもう一度選んでください。` : ''),
+      '新刊登録後処理', fetchErrors || skippedChanged ? 20 : 5
     );
 
     // The UUID repair plan contains the entire catalog. Logging that array
@@ -196,8 +221,9 @@ function fillMissingYomiganaForImport_(sheet, limit) {
 
   const batchLimit = Math.max(1, Number(limit || NEW_BOOK_IMPORT_CONFIG.DEFAULT_LIMIT));
   const rowCount = lastRow - 1;
-  const readWidth = Math.max(CONFIG.COL.TITLE, CONFIG.COL.ISBN, CONFIG.COL.YOMIGANA);
+  const readWidth = Math.max(CONFIG.COL.TITLE, CONFIG.COL.ISBN, CONFIG.COL.YOMIGANA, CONFIG.COL.BOOK_UUID);
   const rows = sh.getRange(2, 1, rowCount, readWidth).getDisplayValues();
+  const formulas = sh.getRange(2, CONFIG.COL.YOMIGANA, rowCount, 1).getFormulas();
   const properties = PropertiesService.getScriptProperties();
   const cursorKey = NEW_BOOK_IMPORT_CONFIG.YOMIGANA_CURSOR_PREFIX + sh.getParent().getId() + '.' + sh.getSheetId();
   const savedNextRow = Number(properties.getProperty(cursorKey));
@@ -210,6 +236,7 @@ function fillMissingYomiganaForImport_(sheet, limit) {
   let skippedDone = 0;
   let skippedNoTitle = 0;
   let skippedNoIsbn = 0;
+  let skippedChanged = 0;
   let notFound = 0;
   let error = 0;
 
@@ -221,7 +248,7 @@ function fillMissingYomiganaForImport_(sheet, limit) {
     const row = rows[i];
     const rowNumber = i + 2;
     const title = String(row[CONFIG.COL.TITLE - 1] || '').trim();
-    const currentYomi = String(row[CONFIG.COL.YOMIGANA - 1] || '').trim();
+    const currentYomi = row[CONFIG.COL.YOMIGANA - 1];
     const isbn = normalizeIsbn_(row[CONFIG.COL.ISBN - 1]);
 
     if (!title) {
@@ -229,7 +256,7 @@ function fillMissingYomiganaForImport_(sheet, limit) {
       continue;
     }
 
-    if (currentYomi) {
+    if (currentYomi || formulas[i][0]) {
       skippedDone++;
       continue;
     }
@@ -245,8 +272,11 @@ function fillMissingYomiganaForImport_(sheet, limit) {
     try {
       const yomi = fetchYomiganaFromRakutenBooksByIsbn_(isbn);
 
-      if (yomi) {
+      if (!canWriteImportRow_(sh, rowNumber, row, CONFIG.COL.YOMIGANA, 1)) {
+        skippedChanged++;
+      } else if (yomi) {
         sh.getRange(rowNumber, CONFIG.COL.YOMIGANA).setValue(escapeSheetFormulaText_(yomi));
+        SpreadsheetApp.flush();
         changed++;
       } else {
         notFound++;
@@ -267,8 +297,30 @@ function fillMissingYomiganaForImport_(sheet, limit) {
     skippedNoTitle,
     skippedNoIsbn,
     notFound,
-    error
+    error,
+    skippedChanged
   );
+}
+
+// ScriptLock does not prevent edits in Sheets. Check just the candidate row
+// again after I/O, including empty UUIDs on new books and empty-looking formulas.
+// Never chase a moved row or stamp its replacement with a result/status.
+function canWriteImportRow_(sheet, rowNumber, expected, target, width) {
+  const col = CONFIG.COL;
+  const keys = [col.TITLE, col.ISBN, col.BOOK_UUID, col.AUTHOR, col.PUBLISHER];
+  if (target === col.SUMMARY) keys.push(col.SERIES_KEY_AUTO);
+  for (let i = 0; i < width; i++) keys.push(target + i);
+
+  SpreadsheetApp.flush();
+  try {
+    const formulas = sheet.getRange(rowNumber, target, 1, width).getFormulas()[0];
+    if (!formulas || formulas.some(Boolean)) return false;
+    const live = sheet.getRange(rowNumber, 1, 1, Math.max(...keys)).getDisplayValues()[0];
+    return !!live && keys.every(key => live[key - 1] === expected[key - 1]);
+  } catch (error) {
+    if (rowNumber > sheet.getMaxRows()) return false;
+    throw error;
+  }
 }
 
 function fetchYomiganaFromRakutenBooksByIsbn_(isbn) {
@@ -317,7 +369,8 @@ function buildYomiganaImportResult_(
   skippedNoTitle,
   skippedNoIsbn,
   notFound,
-  error
+  error,
+  skippedChanged = 0
 ) {
   return {
     processed,
@@ -325,6 +378,7 @@ function buildYomiganaImportResult_(
     skippedDone,
     skippedNoTitle,
     skippedNoIsbn,
+    skippedChanged,
     notFound,
     error
   };

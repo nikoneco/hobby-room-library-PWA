@@ -23,7 +23,7 @@ function fixture() {
       setProperty: (key, value) => properties.set(key, value),
       deleteProperty: key => properties.delete(key)
     }) },
-    SpreadsheetApp: { getActive: () => spreadsheet, getActiveSpreadsheet: () => spreadsheet,
+    SpreadsheetApp: { getUi: () => ({}), getActive: () => spreadsheet, getActiveSpreadsheet: () => spreadsheet,
       flush: () => state.stages.push('flush') },
     Utilities: { getUuid: () => 'request-' + ++state.id },
     LockService: {
@@ -51,6 +51,7 @@ function fixture() {
   const stage = (name, result = {}) => () => { state.stages.push(name); return result; };
   Object.assign(context, {
     getSheet: () => { assert.equal(context.getLibrarySpreadsheet_(), spreadsheet); return {}; },
+    readLibraryEditCatalog_: () => [],
     beginRakutenBooks429RetryBudget_: stage('begin'), endRakutenBooks429RetryBudget_: stage('end'),
     ensureSynopsisColumns_: stage('synopsisColumns'), ensureFallbackImageColumns_: stage('imageColumns'),
     fillMissingYomiganaForImport_: stage('yomi', { changed: 0, error: 0 }),
@@ -90,6 +91,103 @@ test('a busy lock queues one confirmed import without sheet writes or a thrown e
   assert.equal(f.state.released, 0, 'never release another execution\'s lock');
   assert.match(f.state.toasts.at(-1), /予約/);
 });
+
+test('inspection shows import and edit queues separately, including stopped edits, without changing them', () => {
+  const f = fixture();
+  f.context.enrichNewBooksAfterImport_();
+  let status = f.context.inspectLibraryEditQueue_();
+  assert.equal(status.pending, 0);
+  assert.equal(status.importPending, true);
+  assert.equal(status.importAttempts, 0);
+  assert.equal(status.retryTriggers, 1);
+  assert.match(f.state.toasts.at(-1), /新刊.*試行 0\/3 回[\s\S]*次回実行予約.*あり/);
+  f.addEdit();
+  for (let i = 0; i < 8; i++) f.properties.set(editKey + '.r' + i, '1');
+  const before = Array.from(f.properties);
+  status = f.context.inspectLibraryEditQueue_();
+  assert.equal(status.pending, 1);
+  assert.equal(status.stopped, 1);
+  assert.equal(status.retryable, 0);
+  assert.match(f.state.toasts.at(-1), /上限到達 1 件[\s\S]*自動同期を復旧/);
+  assert.deepEqual(Array.from(f.properties), before);
+  assert.equal(f.triggers.length, 1);
+});
+
+test('a saved import without a confirmed trigger never promises an automatic retry', () => {
+  for (const cause of ['lock', 'creation', 'inspection']) {
+    const f = fixture();
+    const createTrigger = f.context.ScriptApp.newTrigger;
+    if (cause === 'lock') f.context.LockService.getUserLock = () => ({ tryLock: () => false });
+    if (cause === 'creation') f.context.ScriptApp.newTrigger = () => { throw Error('trigger quota'); };
+    if (cause === 'inspection') f.context.ScriptApp.getProjectTriggers = () => { throw Error('temporarily unavailable'); };
+    const result = f.context.enrichNewBooksAfterImport_();
+    assert.equal(result.queued, false, cause);
+    assert.equal(result.pending, true);
+    assert.equal(f.triggers.length, 0);
+    assert.doesNotMatch(f.state.toasts.at(-1), /予約しました|自動で実行します/);
+    assert.match(f.state.toasts.at(-1), /確認できません[\s\S]*新刊登録後処理/);
+    const status = f.context.inspectLibraryEditQueue_();
+    assert.equal(status.retryTriggers, cause === 'inspection' ? null : 0);
+    assert.equal(status.importPending, true);
+    assert.match(f.state.toasts.at(-1), /次回実行予約.*(?:なし|確認できません)[\s\S]*新刊登録後処理/);
+    assert.equal(f.triggers.length, 0, 'inspection is read only');
+    const saved = f.properties.get(pendingKey);
+    f.context.LockService.getUserLock = () => ({ tryLock: () => true, releaseLock() {} });
+    f.context.ScriptApp.newTrigger = createTrigger;
+    f.context.ScriptApp.getProjectTriggers = () => f.triggers.slice();
+    assert.equal(f.context.enrichNewBooksAfterImport_().queued, true);
+    assert.equal(f.triggers.length, 1);
+    assert.equal(f.properties.get(pendingKey), saved);
+  }
+});
+
+test('a trigger already registered by a concurrent handler counts even if the user lock is busy', () => {
+  const f = fixture();
+  f.context.enrichNewBooksAfterImport_();
+  f.context.LockService.getUserLock = () => ({ tryLock: () => false });
+  assert.equal(f.context.enrichNewBooksAfterImport_().queued, true);
+  assert.equal(f.triggers.length, 1);
+});
+
+test('a pending request consumed during scheduling does not produce a false reservation', () => {
+  const f = fixture();
+  f.context.ScriptApp.getProjectTriggers = () => { f.properties.delete(pendingKey); return f.triggers.slice(); };
+  const result = f.context.enrichNewBooksAfterImport_();
+  assert.equal(result.pending, false);
+  assert.equal(result.queued, false);
+  assert.doesNotMatch(f.state.toasts.at(-1), /予約しました/);
+});
+
+test('a busy successor without a new timer reports the remaining import and allows a manual retry', () => {
+  const f = fixture();
+  f.context.enrichNewBooksAfterImport_();
+  f.context.LockService.getUserLock = () => ({ tryLock: () => false });
+  assert.equal(f.retry().queued, false);
+  assert.equal(f.triggers.length, 0);
+  assert.match(f.state.toasts.at(-1), /予約を確認できません/);
+  f.state.busy = false;
+  f.context.fillMissingYomiganaForImport_ = () => ({ changed: 0, error: 0, skippedChanged: 2 });
+  f.context.batchFillFallbackImageUrlsByLimit_ = () => ({ processed: 1, skippedChanged: 1 });
+  assert.equal(f.context.enrichNewBooksAfterImport_().limit, 20);
+  assert.match(f.state.toasts.at(-1), /見送り 3 件/);
+  assert.equal(f.properties.has(pendingKey), false);
+});
+
+for (const queued of [false, true]) {
+  test(`partial fetch failures call for manual retry after ${queued ? 'queued' : 'direct'} completion`, () => {
+    const f = fixture();
+    if (queued) f.context.enrichNewBooksAfterImport_();
+    f.state.busy = false;
+    f.context.fillMissingYomiganaForImport_ = () => ({ changed: 0, error: 1 });
+    const result = queued ? f.retry() : f.context.enrichNewBooksAfterImport_();
+    assert.equal(result.yomigana.error, 1);
+    assert.match(f.state.toasts.at(-1), /取得エラー 1 件.*新刊登録後処理/);
+    assert.doesNotMatch(f.state.toasts.at(-1), /再試行待ち|予約/);
+    assert.equal(f.context.inspectLibraryEditQueue_().importPending, false);
+    if (queued) f.retry();
+    assert.equal(f.triggers.length, 0);
+  });
+}
 
 test('busy workers preserve all retry attempts until the active edit finishes', () => {
   const f = fixture();
@@ -139,10 +237,16 @@ test('three real failures stop automatically and a confirmed manual retry can re
   f.retry();
   assert.equal(f.triggers.length, 0);
   assert.equal(f.properties.has(pendingKey), true, 'failed request is retained for inspection');
+  const status = f.context.inspectLibraryEditQueue_();
+  assert.equal(status.importStopped, true);
+  assert.equal(status.importAttempts, 3);
+  assert.match(f.state.toasts.at(-1), /新刊.*上限到達.*3\/3 回[\s\S]*新刊登録後処理/);
   f.context.ensureSynopsisColumns_ = () => {};
   assert.equal(f.context.enrichNewBooksAfterImport_().limit, 20);
   assert.equal(f.properties.has(pendingKey), false);
   assert.equal(f.state.acquired, f.state.released);
+  assert.equal(f.context.inspectLibraryEditQueue_().importPending, false);
+  assert.match(f.state.toasts.at(-1), /新刊.*保留なし/);
 });
 
 test('a queued request cannot run against a different spreadsheet', () => {

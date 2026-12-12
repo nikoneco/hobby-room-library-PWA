@@ -40,11 +40,13 @@ function retryNotFoundSynopsisFromRakutenKoboByLimit_(limit) {
   const batchLimit = Math.max(1, Number(limit || SYNOPSIS_FETCH_CONFIG.KOBO_RETRY_BATCH_SIZE));
   const rowCount = last - 1;
   const rows = sheet.getRange(2, 1, rowCount, CONFIG.COL.MAX).getDisplayValues();
+  const formulas = sheet.getRange(2, CONFIG.COL.SUMMARY, rowCount, 2).getFormulas();
 
   let processed = 0;
   let success = 0;
   let notFoundDone = 0;
   let skipped = 0;
+  let skippedChanged = 0;
   let error = 0;
 
   for (let i = 0; i < rows.length; i++) {
@@ -57,9 +59,14 @@ function retryNotFoundSynopsisFromRakutenKoboByLimit_(limit) {
 
     const rowNumber = i + 2;
     const row = rows[i];
-    const source = normalizeSynopsisSourceValue_(row[CONFIG.COL.SUMMARY_SOURCE - 1]);
+    const source = row[CONFIG.COL.SUMMARY_SOURCE - 1];
 
     if (source !== SYNOPSIS_SOURCE.NOT_FOUND) continue;
+    // A user may have entered text before onEdit can mark it Manual.
+    if (row[CONFIG.COL.SUMMARY - 1] || formulas[i].some(Boolean)) {
+      skipped++;
+      continue;
+    }
 
     const context = buildRakutenKoboSearchContextFromRow_(row);
     if (!context.title) {
@@ -71,7 +78,9 @@ function retryNotFoundSynopsisFromRakutenKoboByLimit_(limit) {
 
     try {
       const result = fetchBestRakutenKoboSynopsisForContext_(context);
-      if (result && result.raw) {
+      if (!canWriteImportRow_(sheet, rowNumber, row, CONFIG.COL.SUMMARY, 2)) {
+        skippedChanged++;
+      } else if (result && result.raw) {
         writeSynopsisResult_(sheet, rowNumber, result.raw, SYNOPSIS_SOURCE.RAKUTEN_KOBO);
         success++;
       } else {
@@ -91,12 +100,13 @@ function retryNotFoundSynopsisFromRakutenKoboByLimit_(limit) {
 
   SpreadsheetApp.flush();
 
-  const result = buildKoboRetryBatchResult_(processed, success, notFoundDone, skipped, error);
+  const result = buildKoboRetryBatchResult_(processed, success, notFoundDone, skipped, error, skippedChanged);
   if (result.processed > 0) {
     clearLibrarySearchCache_();
   }
   SpreadsheetApp.getActive().toast(
-    `Kobo救済: 処理${result.processed} / 成功${result.success} / 未発見確定${result.notFoundDone} / 再試行待ち${result.error}`
+    `Kobo救済: 処理${result.processed} / 成功${result.success} / 未発見確定${result.notFoundDone} / 取得エラー${result.error}`
+    + (result.error ? '。再取得するには「新刊登録後処理」をもう一度選んでください。' : '')
   );
 
   return result;
@@ -109,14 +119,16 @@ function retryNotFoundSynopsisFromRakutenKoboByLimit_(limit) {
  * @param {number} notFoundDone
  * @param {number} skipped
  * @param {number} error
+ * @param {number=} skippedChanged
  * @returns {Object}
  */
-function buildKoboRetryBatchResult_(processed, success, notFoundDone, skipped, error) {
+function buildKoboRetryBatchResult_(processed, success, notFoundDone, skipped, error, skippedChanged = 0) {
   return {
     processed,
     success,
     notFoundDone,
     skipped,
+    skippedChanged,
     error
   };
 }

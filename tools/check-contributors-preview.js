@@ -38,9 +38,15 @@ function clientFixture() {
   context.isPwaShell_ = () => true;
   context.renderSearchStatus_ = () => {};
   context.syncExtraFilterLabel_ = () => {};
-  context.isAdvancedOpen = () => false;
+  let open = false;
+  context.isAdvancedOpen = () => open;
+  context.setAdvancedSearchPanelOpen_ = value => { open = value; };
+  context.hideAllSuggest = () => {};
+  context.document.getElementById = id => id === 'advancedSearchArea' ? {} : null;
   let params = {};
   context.getEffectiveSearchParams_ = () => params;
+  context.getAdvancedSearchParams_ = () => ({ ...params });
+  context.restoreSearchFormValues_ = values => { params = { ...values }; };
   context.google.script.run = new Proxy({}, {
     get(target, key) {
       if (key === 'withSuccessHandler') return fn => { target.ok = fn; return context.google.script.run; };
@@ -51,7 +57,9 @@ function clientFixture() {
   return {
     c: context, requests, timers, storage,
     setParams(value) { params = value; context.syncSearchStatusPreviewFromForm_(); },
-    state() { return plain(vm.runInContext('searchStatusState', context)); },
+    state() { return plain(vm.runInContext('searchPreviewState_ || searchStatusState', context)); },
+    applied() { return plain(vm.runInContext('searchStatusState', context)); },
+    preview() { return plain(vm.runInContext('searchPreviewState_', context)); },
     runTimer() {
       const entry = Array.from(timers.entries()).find(([, timer]) => timer.delay === 250);
       assert(entry, 'preview has one 250ms debounce');
@@ -260,7 +268,7 @@ async function main() {
   ui.setParams({ keyword:'河童', detailMedia:'小説' }); ui.runTimer();
   assert.equal(ui.c.getSearchStatusCountText_(), 'この条件で2冊を見る');
   ui.setParams({});
-  assert.equal(ui.timers.size, 0); assert.equal(ui.state().previewCount, null);
+  assert.equal(ui.timers.size, 0); assert.equal(ui.preview(), null);
 
   const pending = clientFixture();
   let releaseIndex;
@@ -269,7 +277,7 @@ async function main() {
   pending.setParams({ keyword:'old' }); pending.runTimer();
   assert(pending.state().previewPending && pending.state().previewCount === null, 'missing/loading data does not appear as zero');
   pending.setParams({}); readyCount = 99; releaseIndex(); await Promise.resolve();
-  assert.equal(pending.state().previewCount, null, 'late loaded data cannot revive cleared conditions');
+  assert.equal(pending.preview(), null, 'late loaded data cannot revive cleared conditions');
   assert.equal(pending.requests.length, 0, 'cleared pending probe does not fall back to GAS');
 
   const race = clientFixture();
@@ -282,7 +290,7 @@ async function main() {
   race.setParams({ keyword:'new' }); race.runTimer(); race.requests[2].fail(new Error('offline'));
   assert(race.state().previewUnavailable && race.state().previewCount === null, 'failure is unavailable rather than zero');
   for (const value of [null, undefined, '', '0', NaN, Infinity, -1, 0.5, [], {}]) {
-    race.setParams({ keyword:'invalid' }); race.runTimer(); race.requests.at(-1).ok(value);
+    race.setParams({ keyword:'invalid' + race.requests.length }); race.runTimer(); race.requests.at(-1).ok(value);
     assert(race.state().previewUnavailable && !race.state().previewReady, 'invalid API count is never silently coerced to zero');
   }
   race.setParams({ keyword:'same' }); race.runTimer(); const obsolete = race.requests.at(-1);
@@ -291,7 +299,51 @@ async function main() {
   race.setParams({ keyword:'first' }); race.runTimer(); const first = race.requests.at(-1);
   race.setParams({ keyword:'second' }); race.setParams({ keyword:'first' }); race.runTimer(); first.ok(90);
   assert(race.state().previewPending, 'A-B-A form race still rejects the first A request');
-  race.requests.at(-1).ok(0); assert.equal(race.c.getSearchStatusCountText_(), 'この条件に合う本はありません');
+  race.requests.at(-1).ok(0); assert.equal(race.c.getSearchStatusCountText_(), '変更後の該当冊数は0冊');
+  assert.equal(race.applied().resultCount, 8);
+
+  const panel = clientFixture();
+  const applied = { keyword: '葬送のフリーレン' };
+  const draft = { ...applied, detailMedia: '料理本' };
+  panel.setParams(applied);
+  panel.c.showSearchStatusResult_('normal', 17, applied);
+  const saved = panel.applied();
+  panel.setParams(applied); // blur and metadata refresh after pressing Enter
+  panel.c.syncSearchStatusPreviewFromForm_(true);
+  assert.equal(panel.preview(), null);
+  assert.equal(panel.timers.size, 0);
+  for (const delayed of [true, false]) {
+    panel.c.toggleAdvancedSearch();
+    panel.setParams(draft); panel.runTimer();
+    const request = panel.requests.at(-1);
+    if (!delayed) {
+      request.ok(0);
+      assert.equal(panel.c.getSearchStatusCountText_(), '変更後の該当冊数は0冊');
+    }
+    assert.deepEqual(panel.applied(), saved);
+    panel.c.toggleAdvancedSearch();
+    if (delayed) { request.ok(0); request.fail(new Error('late')); }
+    assert.deepEqual(panel.c.getAdvancedSearchParams_(), applied);
+    assert.equal(panel.preview(), null);
+    assert.deepEqual(panel.state(), saved);
+    assert.match(panel.c.getSearchStatusCountText_(), /17冊/);
+  }
+  panel.c.toggleAdvancedSearch();
+  panel.setParams({});
+  panel.c.search();
+  assert.equal(panel.c.getSearchStatusCountText_(), '検索条件を入力してください');
+  assert.deepEqual(panel.applied(), saved);
+  panel.c.toggleAdvancedSearch();
+  assert.deepEqual(panel.c.getAdvancedSearchParams_(), applied);
+  assert.deepEqual(panel.state(), saved, 'invalid drafts must not clear applied results');
+  panel.setParams({ keyword:'入力途中' });
+  panel.c.toggleAdvancedSearch();
+  panel.setParams(draft);
+  panel.c.toggleAdvancedSearch();
+  panel.runTimer(); panel.requests.at(-1).ok(3);
+  assert.equal(panel.c.getAdvancedSearchParams_().keyword, '入力途中');
+  assert.equal(panel.preview().previewCount, 3, 'resume the pre-existing draft on cancel');
+  assert.deepEqual(panel.applied(), saved);
 
   const native = clientFixture(); native.c.isPwaShell_ = () => false;
   vm.runInContext('PREVIEW_INDEX = []; PREVIEW_INDEX_READY = false;', native.c);

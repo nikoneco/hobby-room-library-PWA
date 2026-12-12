@@ -66,6 +66,11 @@ const cssSources = cssFiles.map(fileName => {
 const combinedCss = cssSources.join('\n');
 assertBalancedBraces(combinedCss);
 
+assert(/id="searchContainer" class="search-container centered"[\s\S]*id="mobileAppDock"/.test(indexSource),
+  'the home form precedes the mobile dock');
+assert(/#searchContainer\.centered\s*~\s*#mobileAppDock\s*\{[^}]*display:\s*none/.test(combinedCss),
+  'hide the duplicate dock only on the home screen so it cannot intercept the bookshelf button');
+
 [
   /\.spinner-panel\b/,
   /\.spinner-shelf\b/,

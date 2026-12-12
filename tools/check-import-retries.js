@@ -6,7 +6,7 @@ const vm = require('node:vm');
 // Exercise the real import, HTTP parsing, retry and sheet-write functions.
 // Only Apps Script services and unrelated sheet setup are replaced; no live I/O.
 const root = path.resolve(__dirname, '..');
-const files = ['config.js', 'あらすじ取得_Main.js', 'あらすじ取得_kobo.js', 'NewBookImport.js'];
+const files = ['config.js', 'あらすじ取得_Main.js', 'あらすじ取得_kobo.js', 'Web画像取得.js', 'NewBookImport.js'];
 const source = files.map(file => fs.readFileSync(path.join(root, file), 'utf8')).join('\n');
 const isbn = '9784098501809';
 const ok = body => ({ status: 200, body: JSON.stringify(body) });
@@ -15,7 +15,7 @@ const kana = ok({ Items: [{ Item: { isbn, titleKana: 'テスト ノ ホン' } }]
 
 function fixture(books, options = {}) {
   const state = {
-    requests: [], writes: [], sleeps: [], toasts: [], logs: [], response: empty,
+    requests: [], writes: [], notes: [], reads: [], sleeps: [], toasts: [], logs: [], response: empty,
     now: options.now ?? Date.UTC(2026, 8, 21, 0, 0, 0, 250)
   };
   const properties = options.properties || new Map();
@@ -49,12 +49,20 @@ function fixture(books, options = {}) {
     for (const [key, value] of Object.entries(book)) row[col[key] - 1] = value;
     return row;
   });
+  const formulas = books.map(() => Array(col.MAX).fill(''));
   const sheet = {
+    getMaxRows: () => rows.length + 1,
     getParent: () => ({ getId: () => options.spreadsheetId || 'fixture-spreadsheet' }),
     getSheetId: () => options.sheetId || 123,
     getRange(row, column, height = 1, width = 1) {
+      if (row + height - 1 > this.getMaxRows()) throw new Error('Row outside sheet');
+      const read = matrix => {
+        state.reads.push({ row, column, height, width });
+        return matrix.slice(row - 2, row - 2 + height).map(values => values.slice(column - 1, column - 1 + width));
+      };
       return {
-        getDisplayValues: () => rows.slice(row - 2, row - 2 + height).map(values => values.slice(column - 1, column - 1 + width)),
+        getDisplayValues: () => read(rows),
+        getFormulas: () => read(formulas),
         setValue(value) { return this.setValues([[value]]); },
         setValues(values) {
           values.forEach((valuesRow, y) => valuesRow.forEach((value, x) => {
@@ -63,7 +71,8 @@ function fixture(books, options = {}) {
           }));
           return this;
         },
-        clearNote() {}, setNote() {}
+        clearNote() { state.notes.push({ row, column, value: '' }); },
+        setNote(value) { state.notes.push({ row, column, value }); }
       };
     }
   };
@@ -71,6 +80,7 @@ function fixture(books, options = {}) {
     getSheet: () => sheet,
     getLastDataRow: () => rows.length + 1,
     ensureSynopsisColumns_() {}, setSynopsisSourceValidation_() {}, clearLibrarySearchCache_() {},
+    ensureFallbackImageColumns_() {}, setFallbackImageSourceValidation_() {},
     buildRakutenKoboKeywordCandidates_: () => ['fixture query']
   });
   if (options.credentials !== false) {
@@ -79,9 +89,11 @@ function fixture(books, options = {}) {
     properties.set(config.RAKUTEN_APKEY_PROPERTY, 'fixture-access');
   }
   return {
-    context, state, rows, col, properties,
+    context, state, rows, formulas, col, properties,
     yomi: limit => context.fillMissingYomiganaForImport_(sheet, limit),
     kobo: limit => context.retryNotFoundSynopsisFromRakutenKoboByLimit_(limit),
+    synopsis: limit => context.batchFetchSynopsisRawByLimit_(limit),
+    image: (limit, retryFailed = false) => context.batchFillFallbackImageUrlsByLimit_(limit, { retryFailed }),
     value: (index, column) => rows[index][col[column] - 1]
   };
 }
@@ -92,7 +104,7 @@ function test(name, run) {
   catch (error) { error.message = `${name}: ${error.message}`; throw error; }
 }
 
-const pending = () => ({ TITLE: '検証用の本', ISBN: isbn, SUMMARY: '既存の説明', SUMMARY_SOURCE: 'NOT_FOUND' });
+const pending = () => ({ TITLE: '検証用の本', ISBN: isbn, SUMMARY_SOURCE: 'NOT_FOUND' });
 const failureCases = [
   ['HTTP 429', { status: 429, body: '{}' }, 4],
   ['HTTP 500', { status: 500, body: '{}' }, 1],
@@ -115,7 +127,7 @@ for (const [name, response, calls] of failureCases) {
     assert.equal(f.state.requests.length, calls);
     assert.equal(f.state.writes.length, 0);
     assert.equal(f.value(0, 'SUMMARY_SOURCE'), 'NOT_FOUND');
-    assert.equal(f.value(0, 'SUMMARY'), '既存の説明');
+    assert.equal(f.value(0, 'SUMMARY'), '');
     // The same row must be eligible again after the service recovers.
     f.state.response = empty;
     const retry = f.kobo(1);
@@ -207,7 +219,7 @@ test('RakutenBooks uses bounded exponential backoff and stops after three HTTP 4
 });
 
 test('an over-budget Retry-After leaves the row unchanged and later import stages continue', () => {
-  const f = fixture([pending()]);
+  const f = fixture([{ ...pending(), SUMMARY: '既存の説明' }]);
   const laterStages = [];
   let released = false;
   f.state.response = { status: 429, body: '{}', headers: { 'Retry-After': '3600' } };
@@ -238,7 +250,7 @@ test('an over-budget Retry-After leaves the row unchanged and later import stage
 });
 
 test('one 20-book import shares its 10 second 429 wait budget and restores standalone retries', () => {
-  const books = Array.from({ length: 20 }, () => pending());
+  const books = Array.from({ length: 20 }, () => ({ ...pending(), SUMMARY: '既存の説明' }));
   const f = fixture(books);
   let released = false;
   let yomiResponses = 0;
@@ -291,13 +303,13 @@ test('Kobo skips untitled and finalized books without spending the request quota
   const f = fixture([
     { ...pending(), TITLE: '' },
     { ...pending(), SUMMARY_SOURCE: 'NOT_FOUND.' },
-    { ...pending(), SUMMARY_SOURCE: 'Manual' },
+    { ...pending(), SUMMARY_SOURCE: 'Manual', SUMMARY: '既存の説明' },
     pending()
   ]);
   const result = f.kobo(1);
   assert.equal(result.skipped, 1);
   assert.equal(result.notFoundDone, 1);
-  assert.deepEqual(f.state.writes.map(write => write.row), [5, 5]);
+  assert.deepEqual(f.state.writes.map(write => write.row), [5]);
   assert.equal(f.value(0, 'SUMMARY_SOURCE'), 'NOT_FOUND');
   assert.equal(f.value(2, 'SUMMARY'), '既存の説明');
 });
@@ -394,8 +406,156 @@ test('the final import toast retains failure counts after subsequent stages', ()
   const result = f.context.enrichNewBooksAfterImportByLimit_(20);
   assert.equal(result.yomigana.error, 1);
   assert.equal(result.synopsisKobo.error, 1);
-  assert.match(f.state.toasts.at(-1), /再試行待ち 2/);
+  assert.match(f.state.toasts.at(-1), /取得エラー 2 件.*新刊登録後処理/);
+  assert.ok(f.state.toasts.some(text => /Kobo救済.*取得エラー1.*新刊登録後処理/.test(text)));
+  assert.ok(f.state.toasts.every(text => !text.includes('再試行待ち')));
   assert.equal(released, true);
+});
+
+const stages = [
+  ['yomi', 'fetchYomiganaFromRakutenBooksByIsbn_', 'YOMIGANA', null, 'よみ'],
+  ['synopsis', 'fetchSynopsisFromSources_', 'SUMMARY', 'SUMMARY_SOURCE', { raw: '本文', source: 'OpenBD' }],
+  ['kobo', 'fetchBestRakutenKoboSynopsisForContext_', 'SUMMARY', 'SUMMARY_SOURCE', { raw: '本文' }],
+  ['image', 'resolveBestFallbackImageUrlByIsbn_', 'FALLBACK_IMAGE_URL', 'FALLBACK_IMAGE_SOURCE',
+    { url: 'https://example.test/cover', source: 'OpenBD' }]
+];
+for (const [stage, fetch, target, status, success] of stages) {
+  const book = { TITLE: '本', ISBN: isbn, BOOK_UUID: 'first', SUMMARY_SOURCE: stage === 'kobo' ? 'NOT_FOUND' : '' };
+  const inputs = ['TITLE', 'ISBN', 'BOOK_UUID', target];
+  if (status) inputs.push(status);
+  if (stage === 'kobo') inputs.push('AUTHOR', 'PUBLISHER', 'SERIES_KEY_AUTO');
+  for (const key of inputs) {
+    test(`${stage} ignores a stale result after ${key} changes`, () => {
+      const f = fixture([book]);
+      f.context[fetch] = () => {
+        f.rows[0][f.col[key] - 1] = key === status ? 'Manual' : '手入力';
+        return success;
+      };
+      const result = f[stage](1);
+      assert.equal(result.skippedChanged, 1);
+      assert.equal(result.success || result.changed || 0, 0);
+      assert.equal(f.state.writes.length + f.state.notes.length, 0);
+    });
+  }
+
+  test(`${stage} handles a sort across identical titles and ISBNs, then retries from fresh rows`, () => {
+    const f = fixture([book, { ...book, BOOK_UUID: 'second' }]);
+    f.context[fetch] = () => { f.rows.reverse(); return null; };
+    const result = f[stage](1);
+    assert.equal(result.skippedChanged, 1);
+    assert.equal(result.notFound || result.notFoundDone || 0, 0);
+    assert.equal(f.state.writes.length + f.state.notes.length, 0);
+    assert.equal(f.state.reads.filter(read => read.height > 1).length, 2); // one scan each for values and formulas
+    f.context[fetch] = () => success;
+    const retry = f[stage](2);
+    assert.equal(retry.success ?? retry.changed, 2);
+    assert.equal(retry.skippedChanged, 0);
+    assert.equal(f.state.writes[0].row, stage === 'yomi' ? 3 : 2);
+    assert.equal(f.value(0, target), success.raw || success.url || success);
+  });
+
+  test(`${stage} skips a deleted row`, () => {
+    const f = fixture([book]);
+    f.context[fetch] = () => { f.rows.pop(); return success; };
+    assert.equal(f[stage](1).skippedChanged, 1);
+    assert.equal(f.state.writes.length + f.state.notes.length, 0);
+  });
+
+  for (const col of [target, status].filter(Boolean)) {
+    test(`${stage} protects formulas in ${col} even with unchanged display text`, () => {
+      const f = fixture([book, { ...book, BOOK_UUID: 'second' }]);
+      f.formulas[0][f.col[col] - 1] = '=""';
+      f.context[fetch] = () => { f.formulas[1][f.col[col] - 1] = '=""'; return success; };
+      const result = f[stage](1);
+      assert.equal(result.processed, 1);
+      assert.equal(result.skippedChanged, 1);
+      assert.equal(f.state.writes.length + f.state.notes.length, 0);
+    });
+  }
+
+  if (stage !== 'synopsis' && stage !== 'image') continue;
+  test(`${stage} protects later rows on Manual, SKIPPED and ERROR paths`, () => {
+    const manual = stage === 'image' ? 'http://example.test/original' : ' 手入力 ';
+    const f = fixture([book, { ...book, ISBN: '' }, { ...book, [target]: manual }]);
+    f.context[fetch] = () => {
+      f.rows[0][f.col[status] - 1] = 'Manual';
+      f.rows[1][f.col.ISBN - 1] = isbn;
+      f.rows[2][f.col[target] - 1] = '';
+      throw new Error('fixture failure');
+    };
+    const result = f[stage](3);
+    assert.equal(result.skippedChanged, 3);
+    assert.equal(result.error, 0);
+    assert.equal(result.changed || 0, 0);
+    assert.equal(f.state.writes.length + f.state.notes.length, 0);
+    assert.equal(f.value(2, target), '');
+  });
+  test(`${stage} only writes the source when there is no new content`, () => {
+    const manual = stage === 'image' ? 'http://example.test/original' : ' 手入力 ';
+    const f = fixture([book, { ...book, ISBN: '' }, { ...book, [target]: manual }, book]);
+    let calls = 0;
+    f.context[fetch] = () => {
+      if (++calls === 1) throw new Error('fixture failure');
+      return null;
+    };
+    const result = f[stage](4);
+    assert.equal(result.skippedChanged, 0);
+    assert.equal(result.error, 1);
+    assert.equal(result.notFound, 1);
+    assert.equal(f.value(2, target), manual);
+    assert.deepEqual(f.state.writes.map(w => w.value), ['ERROR', 'SKIPPED', 'Manual', 'NOT_FOUND']);
+    assert.match(f.state.notes[0].value, /fixture failure/);
+  });
+}
+
+test('failure statuses never authorize overwriting existing user content, including on the next pass', () => {
+  const f = fixture([{ ...pending(), SUMMARY: '既存の説明', FALLBACK_IMAGE_URL: 'https://example.test/manual',
+    FALLBACK_IMAGE_SOURCE: 'ERROR' }]);
+  assert.equal(f.kobo(1).processed, 0);
+  assert.equal(f.image(1, true).processed, 0);
+  assert.equal(f.state.requests.length + f.state.writes.length + f.state.notes.length, 0);
+});
+
+test('image retry leaves a cleared failure status intact', () => {
+  const f = fixture([{ ...pending(), FALLBACK_IMAGE_SOURCE: 'ERROR' }]);
+  f.context.resolveBestFallbackImageUrlByIsbn_ = () => {
+    f.rows[0][f.col.FALLBACK_IMAGE_SOURCE - 1] = '';
+    return null;
+  };
+  assert.equal(f.image(1, true).skippedChanged, 1);
+  assert.equal(f.state.writes.length + f.state.notes.length, 0);
+});
+
+test('image retry still fills an unchanged empty URL after an error', () => {
+  const f = fixture([{ ...pending(), FALLBACK_IMAGE_SOURCE: 'ERROR' }]);
+  const url = 'https://example.test/recovered';
+  f.state.response = ok([{ summary: { cover: url } }]);
+  assert.equal(f.image(1).processed, 0);
+  assert.equal(f.image(1, true).success, 1);
+  assert.equal(f.value(0, 'FALLBACK_IMAGE_URL'), url);
+  assert.equal(f.value(0, 'FALLBACK_IMAGE_SOURCE'), 'OpenBD');
+});
+
+test('Kobo and yomi transport failures preserve edits made in flight and stop retry work', () => {
+  for (const stage of ['kobo', 'yomi']) {
+    const f = fixture([pending(), pending()]);
+    f.state.response = () => {
+      f.rows[0][f.col.SUMMARY - 1] = '入力済み';
+      f.rows[0][f.col.YOMIGANA - 1] = 'にゅうりょくずみ';
+      return { status: 500, body: '{}' };
+    };
+    const result = f[stage](2);
+    assert.equal(result.error, 1);
+    assert.equal(result.processed, 1);
+    assert.equal(f.state.writes.length + f.state.notes.length, 0);
+  }
+});
+
+test('fetched synopsis text keeps formula escaping', () => {
+  const f = fixture([{ TITLE: '本', ISBN: isbn }]);
+  f.context.fetchSynopsisFromSources_ = () => ({ raw: '=1+1', source: 'OpenBD' });
+  assert.equal(f.synopsis(1).success, 1);
+  assert.equal(f.value(0, 'SUMMARY'), "'=1+1");
 });
 
 console.log(`Import retry checks passed (${cases} cases).`);

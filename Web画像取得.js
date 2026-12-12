@@ -122,6 +122,7 @@ function batchFillFallbackImageUrlsByLimit_(limit, options) {
 
   const rowCount = last - 1;
   const rows = sheet.getRange(2, 1, rowCount, CONFIG.COL.MAX).getDisplayValues();
+  const formulas = sheet.getRange(2, CONFIG.COL.FALLBACK_IMAGE_URL, rowCount, 2).getFormulas();
 
   let processed = 0;
   let success = 0;
@@ -130,6 +131,7 @@ function batchFillFallbackImageUrlsByLimit_(limit, options) {
   let skippedManual = 0;
   let skippedNoTitle = 0;
   let skippedNoIsbn = 0;
+  let skippedChanged = 0;
   let error = 0;
   let changed = 0;
 
@@ -146,8 +148,8 @@ function batchFillFallbackImageUrlsByLimit_(limit, options) {
 
     const title = String(row[CONFIG.COL.TITLE - 1] || '').trim();
     const isbn = normalizeIsbn13ForImage_(row[CONFIG.COL.ISBN - 1]);
-    const currentUrl = normalizeFallbackImageUrlForBatch_(row[CONFIG.COL.FALLBACK_IMAGE_URL - 1]);
-    let source = normalizeFallbackImageSourceValue_(row[CONFIG.COL.FALLBACK_IMAGE_SOURCE - 1]);
+    const currentUrl = row[CONFIG.COL.FALLBACK_IMAGE_URL - 1];
+    let source = row[CONFIG.COL.FALLBACK_IMAGE_SOURCE - 1];
 
     // 旧仕様のHanmoto残骸は未処理扱いにする。
     if (source === 'Hanmoto') {
@@ -159,15 +161,21 @@ function batchFillFallbackImageUrlsByLimit_(limit, options) {
       continue;
     }
 
-    if (source === FALLBACK_IMAGE_SOURCE.MANUAL) {
+    if (source === FALLBACK_IMAGE_SOURCE.MANUAL || formulas[i].some(Boolean)) {
       skippedManual++;
       continue;
     }
 
     if (currentUrl && !source) {
-      writeFallbackImageResult_(sheet, rowNumber, currentUrl, FALLBACK_IMAGE_SOURCE.MANUAL);
-      skippedManual++;
-      changed++;
+      if (!normalizeFallbackImageUrlForBatch_(currentUrl)) {
+        skippedManual++;
+      } else if (!canWriteImportRow_(sheet, rowNumber, row, CONFIG.COL.FALLBACK_IMAGE_URL, 2)) {
+        skippedChanged++;
+      } else {
+        writeFallbackImageResult_(sheet, rowNumber, '', FALLBACK_IMAGE_SOURCE.MANUAL);
+        skippedManual++;
+        changed++;
+      }
       continue;
     }
 
@@ -178,6 +186,12 @@ function batchFillFallbackImageUrlsByLimit_(limit, options) {
       continue;
     }
 
+    if (currentUrl) {
+      // A stale failure status must not make a newly entered URL replaceable.
+      skippedManual++;
+      continue;
+    }
+
     if (retryableSource && !retryFailed) {
       skippedDone++;
       continue;
@@ -185,34 +199,38 @@ function batchFillFallbackImageUrlsByLimit_(limit, options) {
 
     processed++;
 
+    let url = '';
+    let nextSource;
+    let failure;
     if (!isbn) {
-      writeFallbackImageResult_(sheet, rowNumber, '', FALLBACK_IMAGE_SOURCE.SKIPPED);
-      skippedNoIsbn++;
-      changed++;
-      Utilities.sleep(40);
-      continue;
-    }
-
-    try {
-      const result = resolveBestFallbackImageUrlByIsbn_(isbn);
-
-      if (result && result.url && result.source) {
-        writeFallbackImageResult_(sheet, rowNumber, result.url, result.source);
-        success++;
-        changed++;
-      } else {
-        writeFallbackImageResult_(sheet, rowNumber, '', FALLBACK_IMAGE_SOURCE.NOT_FOUND);
-        notFound++;
-        changed++;
+      nextSource = FALLBACK_IMAGE_SOURCE.SKIPPED;
+    } else {
+      try {
+        const result = resolveBestFallbackImageUrlByIsbn_(isbn);
+        if (result && result.url && result.source) {
+          url = result.url;
+          nextSource = result.source;
+        } else {
+          nextSource = FALLBACK_IMAGE_SOURCE.NOT_FOUND;
+        }
+      } catch (e) {
+        console.error(`batchFillFallbackImageUrls row=${rowNumber} title=${title} isbn=${isbn}:`, e);
+        failure = e;
+        nextSource = FALLBACK_IMAGE_SOURCE.ERROR;
       }
-    } catch (e) {
-      console.error(`batchFillFallbackImageUrls row=${rowNumber} title=${title} isbn=${isbn}:`, e);
-      writeFallbackImageResult_(sheet, rowNumber, '', FALLBACK_IMAGE_SOURCE.ERROR, e);
-      error++;
-      changed++;
     }
 
-    Utilities.sleep(FALLBACK_IMAGE_FETCH_CONFIG.SLEEP_MS);
+    if (!canWriteImportRow_(sheet, rowNumber, row, CONFIG.COL.FALLBACK_IMAGE_URL, 2)) {
+      skippedChanged++;
+    } else {
+      writeFallbackImageResult_(sheet, rowNumber, url, nextSource, failure);
+      if (nextSource === FALLBACK_IMAGE_SOURCE.SKIPPED) skippedNoIsbn++;
+      else if (nextSource === FALLBACK_IMAGE_SOURCE.ERROR) error++;
+      else if (nextSource === FALLBACK_IMAGE_SOURCE.NOT_FOUND) notFound++;
+      else success++;
+      changed++;
+    }
+    Utilities.sleep(isbn ? FALLBACK_IMAGE_FETCH_CONFIG.SLEEP_MS : 40);
   }
 
   SpreadsheetApp.flush();
@@ -230,7 +248,8 @@ function batchFillFallbackImageUrlsByLimit_(limit, options) {
     skippedNoTitle,
     skippedNoIsbn,
     error,
-    changed
+    changed,
+    skippedChanged
   );
 
   SpreadsheetApp.getActive().toast(
@@ -249,7 +268,8 @@ function buildFallbackImageBatchResult_(
   skippedNoTitle,
   skippedNoIsbn,
   error,
-  changed
+  changed,
+  skippedChanged = 0
 ) {
   return {
     processed,
@@ -259,6 +279,7 @@ function buildFallbackImageBatchResult_(
     skippedManual,
     skippedNoTitle,
     skippedNoIsbn,
+    skippedChanged,
     error,
     changed
   };
@@ -279,19 +300,18 @@ function ensureFallbackImageColumns_(sheet) {
 }
 
 function writeFallbackImageResult_(sheet, rowNumber, url, source, errorObject) {
-  const range = sheet.getRange(rowNumber, CONFIG.COL.FALLBACK_IMAGE_URL, 1, 2);
-
-  range.setValues([[
-    String(url || ''),
-    String(source || '')
-  ]]);
-
   const sourceCell = sheet.getRange(rowNumber, CONFIG.COL.FALLBACK_IMAGE_SOURCE);
+  if (url) {
+    sheet.getRange(rowNumber, CONFIG.COL.FALLBACK_IMAGE_URL, 1, 2).setValues([[url, source]]);
+  } else {
+    sourceCell.setValue(source);
+  }
   if (errorObject) {
     sourceCell.setNote(String(errorObject && errorObject.stack || errorObject).slice(0, 1000));
   } else {
     sourceCell.clearNote();
   }
+  SpreadsheetApp.flush();
 }
 
 function normalizeFallbackImageSourceValue_(value) {

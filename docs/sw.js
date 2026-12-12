@@ -1,6 +1,6 @@
-const CACHE_NAME = "shumi-library-pwa-2537d25917d6";
+const CACHE_NAME = "shumi-library-pwa-783d7223b674";
 const CACHE_PREFIX = 'shumi-library-pwa-';
-const SHELL_REVISION = "3bef7b1bb2";
+const SHELL_REVISION = "6eb25173b8";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -13,7 +13,7 @@ const APP_SHELL = [
   "./assets/css/style.modern-modal.f4968f5df7.css",
   "./assets/css/style.modern-shelf.eb46d731ab.css",
   "./assets/css/style.responsive.2e04482fbc.css",
-  "./assets/css/style.night-library.156eee9207.css",
+  "./assets/css/style.night-library.2f7a8d5895.css",
   "./assets/css/tokens.3be63e18df.css",
   "./assets/css/pwa.a52e463f0f.css",
   "./assets/librarian-presence.jpg",
@@ -24,7 +24,7 @@ const APP_SHELL = [
   "./assets/js/pwa-client.70927809ce.js",
   "./assets/js/script.state.be1f377967.js",
   "./assets/js/script.images.a1017e139e.js",
-  "./assets/js/script.search.d1b974beb0.js",
+  "./assets/js/script.search.0c42121722.js",
   "./assets/js/script.render.ddfbafa62d.js",
   "./assets/js/script.shelf.9c52867185.js",
   "./assets/js/script.modal.63335adfe8.js",
