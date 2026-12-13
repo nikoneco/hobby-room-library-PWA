@@ -10,7 +10,7 @@ let fixtureShim = require('./page-sources').gasRunShimSource('https://example.in
 // Expose private entry points only to the VM, following the series-loading fixture.
 fixtureShim = fixtureShim.replace(/\}\)\(\);\s*$/, `
   window.revisionFixture = {
-    read: invokeLibraryRevisionRead_, activate: activateLocalIndex_, remotePromise: invokeRemotePromise_,
+    read: invokeConditionalIndexRead_, activate: activateLocalIndex_,
     remote: invokeRemoteJsonp_, search: invokeSearchWithFreshIndex_
   };
 })();`);
@@ -41,12 +41,11 @@ const callback = (h, request) => request.frame ? envelope => h.frameReply(reques
   : request.params.get('callback').split('.').reduce((obj, key) => obj[key], h.window);
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 
-function begin() {
+function begin(revision = 'valid') {
   const h = harness(), results = [];
-  h.window.revisionFixture.read(
+  h.window.revisionFixture.read(revision,
     value => results.push({ ok: true, value, atMs: h.window.performance.now() }),
-    error => results.push({ ok: false, code: error.code, atMs: h.window.performance.now() }),
-    { quiet: true, perfName: 'sync:libraryRevision' }
+    error => results.push({ ok: false, code: error.code, atMs: h.window.performance.now() })
   );
   assert.equal(h.requests.length, 1);
   return { h, results };
@@ -62,9 +61,9 @@ function cleaned(h) {
 async function main() {
   // Normal quick response has no backup; advancing past the hedge time adds none.
   {
-    const { h, results } = begin();
+    const { h, results } = begin('one');
     h.advance(1000);
-    h.reply(h.requests[0], { revision: 'one' });
+    h.reply(h.requests[0], { version: 7, unchanged: true, revision: 'one' });
     h.advance(60000);
     assert.equal(h.requests.length, 1);
     assert.equal(results.length, 1);
@@ -73,7 +72,7 @@ async function main() {
   }
   // Hung primary recovers from a backup at 3s plus its ordinary response time.
   {
-    const { h, results } = begin();
+    const { h, results } = begin('one');
     const lateError = h.requests[0].script.onerror, lateReply = callback(h, h.requests[0]);
     h.advance(2999);
     assert.equal(h.requests.length, 1);
@@ -84,7 +83,7 @@ async function main() {
     assert.equal(new URL(h.requests[1].frame.src).searchParams.has('callback'), false);
     assert.match(h.requests[1].params.get('nonce'), /^[a-f0-9]{32}$/);
     h.advance(1000);
-    h.reply(h.requests[1], { revision: 'one' });
+    h.reply(h.requests[1], { version: 7, revision: 'one' });
     assert.equal(results.length, 1);
     assert.equal(results[0].atMs, 4000);
     assert.equal(h.perf[0].result.code, 'CANCELLED');
@@ -96,15 +95,15 @@ async function main() {
     assert.equal(results[0].value.revision, 'one');
     cleaned(h);
   }
-  // Primary script error (e.g. redirected 404/ORB) starts the backup immediately.
+  // Primary frame error starts the backup immediately.
   {
-    const { h, results } = begin();
+    const { h, results } = begin('one');
     h.advance(500);
     h.requests[0].script.onerror();
     assert.equal(h.requests.length, 2);
     assert.equal(results.length, 0);
     h.advance(1000);
-    h.reply(h.requests[1], { revision: 'one' });
+    h.reply(h.requests[1], { version: 7, revision: 'one' });
     h.advance(5000);
     assert.equal(h.requests.length, 2);
     assert.equal(results[0].atMs, 1500);
@@ -112,20 +111,20 @@ async function main() {
   }
   // The backup failing cannot discard the still-pending primary.
   {
-    const { h, results } = begin();
+    const { h, results } = begin('one');
     h.advance(3000);
     h.requests[1].script.onerror();
     assert.equal(results.length, 0);
     assert.equal(h.activeScripts.size, 1);
     h.advance(5000);
-    h.reply(h.requests[0], { revision: 'one' });
+    h.reply(h.requests[0], { version: 7, unchanged: true, revision: 'one' });
     assert.equal(results.length, 1);
     assert.equal(results[0].atMs, 8000);
     cleaned(h);
   }
-  // Two failures settle once, with at most two lightweight revision requests.
+  // Two failures settle once, with one conditional request and one lightweight backup.
   {
-    const { h, results } = begin();
+    const { h, results } = begin('one');
     h.requests[0].script.onerror();
     h.requests[1].script.onerror();
     assert.equal(results.length, 1);
@@ -137,7 +136,7 @@ async function main() {
   }
   // Both hung requests retain the original 60s deadline, not 60s after backup.
   {
-    const { h, results } = begin();
+    const { h, results } = begin('one');
     const latePrimaryError = h.requests[0].script.onerror;
     h.advance(3000);
     const lateBackupError = h.requests[1].script.onerror;
@@ -156,18 +155,43 @@ async function main() {
   }
   // An invalid revision payload is not a successful validation of a stored index.
   {
-    const { h, results } = begin();
+    const { h, results } = begin('one');
     h.reply(h.requests[0], { revision: '' });
     assert.equal(results.length, 0);
     h.advance(3000);
-    h.reply(h.requests[1], { revision: 'valid' });
-    assert.equal(results[0].value.revision, 'valid');
+    h.reply(h.requests[1], { version: 7, revision: 'one' });
+    assert.equal(results[0].value.revision, 'one');
+    cleaned(h);
+  }
+  // A response without the agreed marker, schema and exact saved revision
+  // cannot validate the snapshot. A failed backup must leave it unconfirmed.
+  for (const invalid of [
+    { version: 7, revision: 'one' },
+    { version: 7, unchanged: true, revision: 'other' },
+    { version: 6, unchanged: true, revision: 'one' },
+    { version: 7, unchanged: true, revision: 'one', records: [] },
+    { version: 7, unchanged: true, revision: 'unavailable' }
+  ]) {
+    const { h, results } = begin('one');
+    h.reply(h.requests[0], invalid);
+    assert.equal(results.length, 0);
+    h.requests[1].script.onerror();
+    assert.equal(results[0].ok, false);
+    cleaned(h);
+  }
+  {
+    const { h, results } = begin('one');
+    h.advance(3000);
+    h.reply(h.requests[1], { version: 7, revision: 'new' });
+    h.reply(h.requests[0], { version: 7, unchanged: true, revision: 'one' });
+    assert.equal(results[0].ok, false, 'late unchanged cannot override a newer revision');
+    assert.equal(h.requests.length, 2);
     cleaned(h);
   }
   // Heavy APIs stay single-request; the hedge is not a general retry wrapper.
   for (const method of ['getInitialSearchData', 'getLocalLibraryIndexForPwa_', 'searchBooksSimple', 'getBookDetailsByIds']) {
     const h = harness();
-    h.window.revisionFixture.remotePromise(method, ['fixture'], { quiet: true });
+    h.window.revisionFixture.remote(method, [], () => {}, () => {}, { quiet: true });
     h.advance(5000);
     assert.equal(h.requests.length, 1, method + ' must not be hedged');
   }
@@ -180,7 +204,7 @@ async function main() {
     assert.equal(h.window.ShumiLibraryLocalIndex.getFreshnessState(), 'checking');
     assert.equal(h.window.ShumiLibraryLocalIndex.countMatches([]), null);
     h.advance(3000);
-    h.reply(h.requests[1], { revision: 'revision-one' });
+    h.reply(h.requests[1], { version: 7, revision: 'revision-one' });
     await refresh;
     assert.equal(h.window.ShumiLibraryLocalIndex.getFreshnessState(), 'fresh');
     assert(h.window.ShumiLibraryLocalIndex.countMatches([]) > 0);
@@ -221,7 +245,7 @@ async function main() {
     const backup = h.requests[2];
     assert.equal(backup.params.get('api'), 'libraryRevision');
     h.advance(1000);
-    h.reply(backup, { revision: 'revision-one' });
+    h.reply(backup, { version: 7, revision: 'revision-one' });
     await refresh;
     await flush();
     h.advance(0);
@@ -247,13 +271,15 @@ async function main() {
     h.window.revisionFixture.activate(payload(), false);
     const refresh = h.window.ShumiLibraryLocalIndex.checkForUpdates();
     await flush();
-    h.reply(h.requests[0], { revision: 'revision-new' });
-    await flush();
-    assert.equal(h.requests[1].params.get('api'), 'localIndex');
+    assert.equal(h.requests.length, 1);
+    assert.equal(h.requests[0].params.get('api'), 'localIndex');
+    assert.equal(Buffer.from(h.requests[0].params.get('ifRevisionB64'), 'base64url').toString(), 'revision-one');
+    assert.equal(Buffer.from(h.requests[0].params.get('ifVersionB64'), 'base64url').toString(), '7');
     assert.equal(h.window.ShumiLibraryLocalIndex.countMatches([]), null);
     const fresh = payload(); fresh.revision = 'revision-new';
-    h.reply(h.requests[1], fresh);
+    h.reply(h.requests[0], fresh);
     await refresh;
+    assert.equal(h.requests.length, 1, 'activate the first response without a second download');
     assert.equal(h.window.ShumiLibraryLocalIndex.getRevision(), 'revision-new');
     assert.equal(h.window.ShumiLibraryLocalIndex.getFreshnessState(), 'fresh');
   }
@@ -273,7 +299,8 @@ async function main() {
   }
   // Manual refresh supersedes all revision waits, including an already failed
   // primary whose backup would otherwise hang until the original 60s deadline.
-  for (const phase of ['primary pending', 'backup pending', 'primary failed', 'backup failed', 'revision just succeeded']) {
+  for (const phase of ['primary pending', 'backup pending', 'primary failed', 'backup failed',
+    'revision just succeeded', 'conditional full just arrived']) {
     const h = harness();
     h.window.revisionFixture.activate(payload(), false);
     const auto = h.window.ShumiLibraryLocalIndex.checkForUpdates();
@@ -285,8 +312,9 @@ async function main() {
     if (phase === 'backup failed') h.requests[1].script.onerror();
     const lateErrors = h.requests.map(request => request.script.onerror).filter(Boolean);
     const lateReplies = h.requests.map(request => callback(h, request));
-    if (phase === 'revision just succeeded') h.reply(h.requests[0], { revision: 'revision-one' });
-    const revisionCount = h.requests.length;
+    if (phase === 'revision just succeeded') h.reply(h.requests[0], { version: 7, unchanged: true, revision: 'revision-one' });
+    if (phase === 'conditional full just arrived') h.reply(h.requests[0], { ...payload(), revision: 'conditional-new' });
+    const revisionCount = h.requests.length - 1;
     const force = h.window.ShumiLibraryLocalIndex.forceRefresh();
     const duplicateForce = h.window.ShumiLibraryLocalIndex.forceRefresh();
     assert.equal(h.activeScripts.size, 0, phase + ': manual request synchronously cancels the revision transports');
@@ -294,9 +322,10 @@ async function main() {
     assert.equal(h.messageListeners.size, 0, phase + ': manual request removes the listener');
     assert.equal(h.timers.size, 0, phase + ': manual request clears both transport and hedge deadlines');
     await flush();
-    const full = h.requests.find(request => request.params.get('api') === 'localIndex');
+    const full = h.requests.find(request => request.params.get('api') === 'localIndex' && !request.params.has('ifRevisionB64'));
     assert(full, phase + ': manual force starts its full acquisition without waiting for another revision event');
-    assert.equal(h.requests.filter(request => request.params.get('api') === 'localIndex').length, 1);
+    assert.equal(h.window.ShumiLibraryLocalIndex.getRevision(), 'revision-one', phase + ': superseded conditional result stays inactive');
+    assert.equal(h.requests.filter(request => request.params.get('api') === 'localIndex' && !request.params.has('ifRevisionB64')).length, 1);
     assert.equal(h.requests.filter(request => request.params.get('api') === 'libraryRevision').length, revisionCount);
     assert.equal(h.activeScripts.size, 1, 'manual fallback cancels any pending revision backup');
     lateErrors.forEach(error => error());
@@ -310,8 +339,33 @@ async function main() {
     assert.equal(h.window.ShumiLibraryLocalIndex.getRevision(), 'manual-new');
     h.advance(60000);
     assert.equal(h.requests.filter(request => request.params.get('api') === 'libraryRevision').length, revisionCount);
-    assert.equal(h.requests.filter(request => request.params.get('api') === 'localIndex').length, 1);
+    assert.equal(h.requests.filter(request => request.params.get('api') === 'localIndex' && !request.params.has('ifRevisionB64')).length, 1);
     cleaned(h);
+  }
+  // A superseding manual download can lose connectivity after the conditional
+  // response has already established that the saved snapshot is outdated.
+  {
+    const h = harness(), manager = h.window.ShumiLibraryLocalIndex;
+    h.window.revisionFixture.activate(payload(), false);
+    const auto = manager.checkForUpdates();
+    await flush();
+    h.reply(h.requests[0], { ...payload(), revision: 'conditional-new' });
+    const manual = manager.forceRefresh();
+    await flush();
+    assert.equal(h.requests.length, 2);
+    assert(!h.requests[1].params.has('ifRevisionB64'));
+    h.c.navigator.onLine = false;
+    h.requests[1].script.onerror();
+    await auto;
+    assert.equal((await manual).success, false);
+    assert.equal(manager.getRevision(), 'revision-one');
+    let saved;
+    const receive = (books, info) => { saved = info.savedSearch; };
+    receive.acceptsSavedSearch = () => true;
+    h.window.google.script.run.withSuccessHandler(receive).searchBooksSimple('クビキリサイクル');
+    h.advance(0);
+    assert.equal(saved?.state(), 'unconfirmed');
+    assert.equal(h.requests.length, 2);
   }
   // Synchronous callback/registration boundaries cannot retain a stale cancel
   // handle or lose a force request that arrived before that handle was returned.
@@ -324,14 +378,14 @@ async function main() {
     h.document.head.appendChild = function(script) {
       append(script);
       const request = h.requests[h.requests.length - 1];
-      if (request.params.get('api') !== 'libraryRevision') return;
+      if (!request.params.has('ifRevisionB64')) return;
       force = manager.forceRefresh();
-      if (immediateSuccess) h.reply(request, { revision: 'revision-one' });
+      if (immediateSuccess) h.reply(request, { version: 7, unchanged: true, revision: 'revision-one' });
     };
     const auto = manager.checkForUpdates();
     await flush();
     assert(force, 'transport registration triggered the manual request');
-    const full = h.requests.find(request => request.params.get('api') === 'localIndex');
+    const full = h.requests.find(request => request.params.get('api') === 'localIndex' && !request.params.has('ifRevisionB64'));
     assert(full, 'synchronous registration force starts the full acquisition');
     assert.equal(h.activeScripts.size, 1);
     assert.equal(h.requests.length, 2);

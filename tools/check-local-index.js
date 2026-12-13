@@ -383,8 +383,9 @@ function createSearchRaceHarness(options) {
       appendChild(script) {
         const params = new URL(script.src).searchParams;
         const api = params.get('api');
-        const route = routes[api] || {};
-        requests.push({ api, at: clock.now() });
+        const conditional = api === 'localIndex' && params.has('ifRevisionB64');
+        const route = (conditional ? routes.conditionalIndex : routes[api]) || {};
+        requests.push({ api, conditional, at: clock.now() });
         clock.setTimeout(() => {
           if (route.error) {
             // Removing a cancelled script also removes its event handler.
@@ -396,7 +397,9 @@ function createSearchRaceHarness(options) {
             : route.data;
           const data = routeData !== undefined
             ? routeData
-            : api === 'libraryRevision'
+            : conditional
+              ? { version: 7, revision: payload.revision, unchanged: true }
+              : api === 'libraryRevision'
               ? { version: 7, revision: payload.revision }
               : api === 'localIndex'
                 ? payload
@@ -522,26 +525,26 @@ async function checkManualForceJoinsAutoRefresh() {
     payload: downloaded,
     stored: { key: 'active', schemaVersion: 7, revision: storedPayload.revision, payload: storedPayload },
     routes: {
-      libraryRevision: { delay: 60, data: { version: 7, revision: storedPayload.revision } },
+      conditionalIndex: { delay: 60 },
       localIndex: { delay: 25, data: downloaded }
     }
   });
   harness.fireLoad();
   await flushMicrotasks();
-  assert(harness.requests.filter(request => request.api === 'libraryRevision').length === 1,
+  assert(harness.requests.length === 1 && harness.requests[0].conditional,
     'page load has one automatic revision check in flight');
   const first = harness.window.ShumiLibraryLocalIndex.forceRefresh();
   const duplicate = harness.window.ShumiLibraryLocalIndex.forceRefresh();
   await flushMicrotasks();
   await harness.clock.advance(60);
-  assert(harness.requests.filter(request => request.api === 'localIndex').length === 1,
+  assert(harness.requests.filter(request => request.api === 'localIndex' && !request.conditional).length === 1,
     'manual force joined to the auto check bypasses the matching revision result');
   await harness.clock.advance(25);
   const results = await Promise.all([first, duplicate]);
   assert(results.every(result => result.success), 'both callers observe the shared forced acquisition');
-  assert(harness.requests.filter(request => request.api === 'libraryRevision').length === 1,
+  assert(harness.requests.length === 2 && harness.requests.filter(request => request.conditional).length === 1,
     'coalesced force requests do not start another revision check');
-  assert(harness.requests.filter(request => request.api === 'localIndex').length === 1,
+  assert(harness.requests.filter(request => request.api === 'localIndex' && !request.conditional).length === 1,
     'duplicate force requests start exactly one index acquisition');
   assert(harness.window.ShumiLibraryLocalIndex.getRecordCount() === downloaded.records.length,
     'the shared acquisition activates the downloaded index');
@@ -554,7 +557,7 @@ async function checkForceRequestSurvivesRevisionFailure() {
     payload: downloaded,
     stored: { key: 'active', schemaVersion: 7, revision: storedPayload.revision, payload: storedPayload },
     routes: {
-      libraryRevision: { delay: 30, error: true },
+      conditionalIndex: { delay: 30, error: true },
       localIndex: { delay: 15, data: downloaded }
     }
   });
@@ -563,7 +566,7 @@ async function checkForceRequestSurvivesRevisionFailure() {
   const update = harness.window.ShumiLibraryLocalIndex.forceRefresh();
   await flushMicrotasks();
   await harness.clock.advance(30);
-  assert(harness.requests.filter(request => request.api === 'localIndex').length === 1,
+  assert(harness.requests.filter(request => request.api === 'localIndex' && !request.conditional).length === 1,
     'manual force supersedes the in-flight revision with one full acquisition');
   await harness.clock.advance(15);
   const result = await update;
@@ -627,19 +630,21 @@ async function checkStartupLoadRefresh() {
   const payload = createPayload();
   const saved = createSearchRaceHarness({
     payload, stored: { key: 'active', schemaVersion: 7, revision: payload.revision, payload },
-    routes: { libraryRevision: { delay: 100 } }
+    routes: { conditionalIndex: { delay: 100 } }
   });
   const savedManager = saved.window.ShumiLibraryLocalIndex;
   await savedManager.whenLoaded();
   assert(savedManager.getFreshnessState() !== 'fresh', 'saved index starts unvalidated');
   saved.fireLoad();
   await flushMicrotasks();
-  assert(saved.requests.length === 1 && saved.requests[0].api === 'libraryRevision',
+  assert(saved.requests.length === 1 && saved.requests[0].conditional,
     'saved-index load still requests server revision validation');
   assert(savedManager.countMatches(['推しの子']) === null,
     'saved index cannot answer local preview before revision validation');
   await saved.clock.advance(100);
   assert(savedManager.getFreshnessState() === 'fresh', 'matching startup revision permits local queries');
+  assert(!saved.getWrites().length && saved.requests.length === 1,
+    'unchanged reply keeps the existing saved snapshot and sends no second request');
 
   const completed = createSearchRaceHarness({ routes: { localIndex: { delay: 100 } }, writeMode: 'pending' });
   const completedManager = completed.window.ShumiLibraryLocalIndex;
@@ -668,7 +673,7 @@ async function checkFreshRevisionWinsBeforeRemoteSearch() {
     payload,
     stored,
     routes: {
-      libraryRevision: { delay: 100 },
+      conditionalIndex: { delay: 100 },
       searchSimple: { delay: 2000, data: [{ title: 'server search result' }] }
     }
   });
@@ -691,8 +696,9 @@ async function checkSavedSearch() {
     const next = appendFixtureBook(createPayload(), 'New arrival');
     if (mode !== 'manual') next.revision = 'new-revision';
     const h = createSearchRaceHarness({ payload, stored, readDelay: 25, routes: {
-      libraryRevision: { delay: 800, data: { revision: mode === 'same' ? payload.revision : next.revision } },
-      localIndex: { delay: 1000, data: next, error: mode === 'failed' }
+      conditionalIndex: mode === 'same' ? { delay: 800 } : { delay: 1800, data: next, error: mode === 'failed' },
+      libraryRevision: { data: { version: 7, revision: next.revision } },
+      localIndex: { delay: 1000, data: next }
     } });
     const manager = h.window.ShumiLibraryLocalIndex;
     const results = [];
@@ -730,6 +736,9 @@ async function checkSavedSearch() {
     assert(!h.requests.some(r => r.api.startsWith('search')), 'the snapshot did not launch an extra remote search');
     if (expected === 'updated') {
       assert(results.every(r => r.saved.searchAgain().length === 3), 'refresh reuses the submitted query against new records');
+      if (mode === 'changed') assert(h.requests.length === 1 && h.requests[0].conditional &&
+        h.getWrites().length === 1 && h.getWrites()[0].payload.revision === next.revision,
+        'one conditional response updates the saved snapshot exactly once');
     }
     if (mode === 'failed') {
       run.withSuccessHandler(receive).searchBooksSimple('推しの子');
@@ -745,8 +754,7 @@ async function checkSnapshotDisconnects() {
     const next = appendFixtureBook(createPayload(), 'New arrival');
     next.revision = 'new-revision';
     const h = createSearchRaceHarness({ payload, stored: { key: 'active', schemaVersion: 7, payload }, routes: {
-      libraryRevision: { delay: 20, data: { revision: next.revision } },
-      localIndex: { delay: 400, data: next, error: cut !== 'recover' }
+      conditionalIndex: { delay: 420, data: next, error: cut !== 'recover' }
     } });
     const results = [];
     const receive = (books, info) => results.push({ books, saved: info.savedSearch });
@@ -782,6 +790,33 @@ async function checkSnapshotDisconnects() {
   }
 }
 
+async function checkSlowConditionalUpdate() {
+  const payload = createPayload();
+  const next = appendFixtureBook(createPayload(), 'New arrival');
+  next.revision = 'new-revision';
+  const h = createSearchRaceHarness({ payload, stored: { key: 'active', schemaVersion: 7, payload }, routes: {
+    conditionalIndex: { delay: 5000, data: next },
+    libraryRevision: { delay: 100, data: { version: 7, revision: next.revision } }
+  } });
+  h.fireLoad();
+  await flushMicrotasks();
+  await h.clock.advance(3200);
+  const manager = h.window.ShumiLibraryLocalIndex;
+  assert(manager.getStartupSync().phase === 'downloading', 'a slow update can announce the confirmed download');
+  const results = [];
+  const receive = (books, info) => results.push({ books, saved: info.savedSearch });
+  receive.acceptsSavedSearch = () => true;
+  h.window.google.script.run.withSuccessHandler(receive).searchBooksSimple('推しの子');
+  await h.clock.advance(1);
+  assert(results[0]?.saved && results[0].books.length === 2 && manager.countMatches([]) === null,
+    'a confirmed mismatch keeps saved searches available while the original request finishes');
+  await h.clock.advance(1800);
+  assert(results[0].saved.state() === 'updated' && results[0].saved.searchAgain().length === 3,
+    'the original request supplies the new snapshot');
+  assert(h.requests.length === 2 && h.requests[0].conditional && h.requests[1].api === 'libraryRevision',
+    'the delayed backup reads only the revision, never a second full index');
+}
+
 async function checkStartupNotice() {
   const client = require('./page-sources').readPage('pwa-client.js');
   const bind = client.slice(client.indexOf('function bindStartupIndexNotice_()'), client.indexOf('function bindLocalIndexRefresh_()'));
@@ -791,9 +826,10 @@ async function checkStartupNotice() {
     const h = createSearchRaceHarness({
       stored: first ? null : { key: 'active', schemaVersion: 7, payload },
       routes: {
-        libraryRevision: { delay: mode === 'fast' ? 100 : 700,
-          data: { revision: ['same', 'fast'].includes(mode) ? payload.revision : 'changed' } },
-        localIndex: { delay: 900, error: mode === 'failed' || mode === 'first-failure' }
+        conditionalIndex: ['same', 'fast'].includes(mode) ? { delay: mode === 'fast' ? 100 : 700 }
+          : { delay: 1600, data: { ...payload, revision: 'changed' }, error: mode === 'failed' },
+        libraryRevision: { error: true },
+        localIndex: { delay: 900, error: mode === 'first-failure' }
       }
     });
     const classes = new Set();
@@ -818,7 +854,7 @@ async function checkStartupNotice() {
       if (mode === 'same') {
         assert(classes.has('is-leaving') && phase() === 'checking', 'unchanged fades without a success tip');
       } else {
-        assert(phase() === 'downloading', 'show the real download stage');
+        assert(phase() === (first ? 'downloading' : 'checking'), 'stay honest while the conditional reply is pending');
         await h.clock.advance(first ? 200 : 900);
         const error = mode === 'failed' || mode === 'first-failure';
         assert(phase() === (error ? 'failed' : 'updated'), 'finish state ' + mode);
@@ -921,7 +957,7 @@ async function checkIndexFailureFallsBackToRemote() {
     stored: { key: 'active', schemaVersion: 7, revision: stalePayload.revision, payload: stalePayload },
     routes: {
       libraryRevision: { delay: 100, data: { version: 7, revision: freshPayload.revision } },
-      localIndex: { delay: 200, error: true },
+      conditionalIndex: { delay: 200, error: true },
       searchSimple: { delay: 800, data: [{ title: 'server latest result' }] }
     }
   });
@@ -1017,6 +1053,7 @@ async function checkSeriesOrderSchemaUpgrade() {
   await checkFreshRevisionWinsBeforeRemoteSearch();
   await checkSavedSearch();
   await checkSnapshotDisconnects();
+  await checkSlowConditionalUpdate();
   await checkStartupNotice();
   await checkFirstDownloadSearchBackup();
   await checkDownloadedIndexWinsLateRemote(false);
@@ -1244,12 +1281,14 @@ async function checkSeriesOrderSchemaUpgrade() {
     const callback = new URL(script.src).searchParams.get('callback');
     jsonpCallback(targetWindow, callback)({ ok: true, data, error: null });
   };
-  const revisionScript = onlineScripts.find(script => getScriptApi(script) === 'libraryRevision');
+  const revisionScript = onlineScripts.find(script => getScriptApi(script) === 'localIndex' &&
+    new URL(script.src).searchParams.has('ifRevisionB64'));
   const searchScript = onlineScripts.find(script => getScriptApi(script) === 'searchSimple');
-  assert(revisionScript, 'page load requests the lightweight server revision');
+  assert(revisionScript, 'page load checks and retrieves the index in one request');
   assert(!searchScript, 'foreground search waits briefly before starting its remote fallback');
 
   invokeScriptCallback(onlineWindow, revisionScript, {
+    unchanged: true,
     version: 7,
     revision: payload.revision
   });

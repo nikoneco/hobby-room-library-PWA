@@ -250,7 +250,7 @@ assert(newBookImportSource.includes('const bookUuids = repairBookUuidsAll_(sheet
 [
   'getInitialSearchDataForPwa_(perf)',
   'getLibraryDatasetRevisionForPwa_()',
-  'getLocalLibraryIndexForPwa_(perf)',
+  'getLocalLibraryIndexForPwa_(perf, params)',
   'getSuggestData()',
   'getAdvancedSearchOptions()',
   'countPreviewMatchesAuthoritative(',

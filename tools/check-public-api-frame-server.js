@@ -39,6 +39,38 @@ function message(output) {
 function test(fn) { fn(); passed += 1; }
 test(() => {
   const ctx = context();
+  const b64 = value => Buffer.from(value).toString('base64url');
+  const condition = { ifRevisionB64: b64('saved'), ifVersionB64: b64('7') };
+  let revision = 'saved', reads = 0, preferences = 0;
+  ctx.getLibraryDatasetRevision_ = () => revision;
+  ctx.getLibraryDataset_ = () => { reads++; return { datasetRevision: 'actual-snapshot' }; };
+  ctx.buildLocalLibraryIndexPayload_ = dataset =>
+    ({ version: 7, revision: dataset.datasetRevision, metadata: {}, records: [['fixture']] });
+  ctx.getWebAppUserPreferences_ = () => { preferences++; return {}; };
+  const conditional = params => message(request(ctx, 'localIndex', params)).envelope;
+  const same = conditional({ ...condition, perf: '1' });
+  assert.deepEqual(same.data, { unchanged: true, version: 7, revision: 'saved' });
+  assert.equal(same.perf.unchanged, true);
+  assert.equal(reads + preferences, 0, 'match avoids dataset and preference reads');
+  const full = params => {
+    const before = reads;
+    const reply = conditional(params);
+    assert.equal(reply.ok, true);
+    assert.equal(reply.data.revision, 'actual-snapshot', 'stamp the dataset, not the pre-check');
+    assert.equal(reply.data.records.length, 1);
+    assert.equal(reads, before + 1);
+    assert.equal(preferences, reads);
+  };
+  full({});
+  full({ ifRevisionB64: b64('saved') });
+  full({ ...condition, ifVersionB64: b64('6') });
+  revision = 'changed';
+  full(condition);
+  revision = 'unavailable';
+  full({ ...condition, ifRevisionB64: b64('unavailable') });
+});
+test(() => {
+  const ctx = context();
   let calls = 0;
   ctx.dispatchWebAppJsonpApi_ = () => { calls += 1; return []; };
   for (const api of ['', 'unknown', 'constructor', 'toString', '__proto__', 'setPreferences', 'diagnoseLibraryColdRead_']) {

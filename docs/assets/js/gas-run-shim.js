@@ -196,7 +196,7 @@
   const METHOD_CONFIG = {
     getInitialSearchData: { api: 'initial', argNames: [] },
     getLibraryDatasetRevisionForPwa_: { api: 'libraryRevision', argNames: [] },
-    getLocalLibraryIndexForPwa_: { api: 'localIndex', argNames: [] },
+    getLocalLibraryIndexForPwa_: { api: 'localIndex', argNames: ['ifRevision', 'ifVersion'] },
     getSuggestData: { api: 'suggest', argNames: [] },
     getAdvancedSearchOptions: { api: 'advancedOptions', argNames: [] },
     getPreviewIndex: { api: 'previewIndex', argNames: [] },
@@ -636,7 +636,8 @@
     if (!payload || Number(payload.version) !== LOCAL_INDEX_SCHEMA_VERSION) {
       throw createError_('ローカル索引の形式が未対応です。', 'LOCAL_INDEX_VERSION');
     }
-    if (!Array.isArray(payload.records) || typeof payload.revision !== 'string') {
+    if (!Array.isArray(payload.records) || typeof payload.revision !== 'string' ||
+        !payload.revision.trim() || payload.revision === 'unavailable') {
       throw createError_('ローカル索引が壊れています。', 'LOCAL_INDEX_INVALID');
     }
     if (!payload.metadata || typeof payload.metadata !== 'object') {
@@ -1281,11 +1282,11 @@
       [], success, failure, options, true);
   }
 
-  // Only the lightweight revision read has a bounded backup. Its original
-  // deadline covers both transports; one failed attempt cannot reject the other.
-  function invokeLibraryRevisionRead_(success, failure, options) {
-    const opt = options || { quiet: true };
+  // One conditional index request. A delayed backup can only validate the
+  // saved revision, never launch a second full download alongside the first.
+  function invokeConditionalIndexRead_(savedRevision, success, failure) {
     const attempts = [];
+    let changedRevision = '';
     let settled = false;
     let hedgeTimer = null;
     let deadlineTimer = null;
@@ -1321,23 +1322,45 @@
           finish_(failure, error);
           return;
         }
-        if (!backup && error && (error.code === 'SCRIPT_ERROR' || error.code === 'TIMEOUT')) startBackup_();
+        if (!backup && error && error.code === 'OFFLINE') return finish_(failure, error);
+        if (!backup) startBackup_();
         if (attempts.length === 2 && attempts.every(function(item) { return item.failed; })) finish_(failure, error);
       }
-      const requestOptions = Object.assign({}, opt, {
+      const requestOptions = {
         quiet: true,
-        perfName: backup ? (opt.perfName || 'api:libraryRevision') + ':hedge' : opt.perfName
-      });
+        perfName: backup ? 'sync:libraryRevision:hedge' : 'sync:localIndex'
+      };
       function accepted_(payload) {
-        if (!payload || typeof payload.revision !== 'string' || !payload.revision.trim()) {
+        if (!payload || payload.version !== LOCAL_INDEX_SCHEMA_VERSION ||
+            typeof payload.revision !== 'string' || !payload.revision.trim() || payload.revision === 'unavailable') {
           failed_(createError_('Invalid library revision response', 'INVALID_LIBRARY_REVISION'));
+          return;
+        }
+        if (backup) {
+          if (payload.revision === savedRevision) {
+            finish_(success, { unchanged: true, version: payload.version, revision: savedRevision });
+            return;
+          }
+          changedRevision = payload.revision;
+          if (!attempts[0].failed) reportStartupSync_('downloading');
+          // A different revision cannot validate local data. Keep waiting for
+          // the in-flight index and reject a conflicting, late "unchanged".
+          failed_(createError_('Index update required', 'INDEX_UPDATE_REQUIRED'));
+          return;
+        }
+        const valid = payload.unchanged === true
+          ? payload.revision === savedRevision && !('records' in payload)
+          : !('unchanged' in payload) && Array.isArray(payload.records);
+        if (!valid || (changedRevision && payload.revision !== changedRevision)) {
+          failed_(createError_('Invalid conditional index response', 'LOCAL_INDEX_INVALID'));
           return;
         }
         finish_(success, payload);
       }
       const cancel = backup
         ? invokeLibraryRevisionFrame_(accepted_, failed_, requestOptions)
-        : invokeRemoteJsonp_('getLibraryDatasetRevisionForPwa_', [], accepted_, failed_, requestOptions);
+        : invokeRemoteJsonp_('getLocalLibraryIndexForPwa_', [savedRevision, LOCAL_INDEX_SCHEMA_VERSION],
+          accepted_, failed_, requestOptions);
       if (settled && typeof cancel === 'function') cancel();
       else attempt.cancel = cancel;
     }
@@ -1352,37 +1375,35 @@
     };
   }
 
-  function invokeRemotePromise_(methodName, args, options) {
+  function readIndexPromise_(savedRevision) {
     return new Promise(function(resolve, reject) {
-      if (methodName === 'getLibraryDatasetRevisionForPwa_') {
-        const operation = { cancel: null };
-        localIndexRevisionRead = operation;
-        function complete_(callback, value) {
-          if (localIndexRevisionRead === operation) localIndexRevisionRead = null;
-          callback(value);
-        }
-        operation.cancel = invokeLibraryRevisionRead_(function(payload) {
-          complete_(resolve, payload);
-        }, function(error) {
-          complete_(reject, error);
-        }, options);
-        // A synchronous transport hook can request a force refresh before the
-        // cancel handle has been assigned. Honor that request after registration.
-        if (localIndexRevisionRead === operation && localIndexForceDownloadRequested &&
-            localIndexRefreshPhase === 'checking') {
-          operation.cancel(createError_('Full index refresh requested', 'FORCED_REFRESH'));
-        }
-      } else {
-        invokeRemoteJsonp_(methodName, args || [], resolve, reject, options || { quiet: true });
+      if (!savedRevision) {
+        invokeRemoteJsonp_('getLocalLibraryIndexForPwa_', [], resolve, reject,
+          { quiet: true, perfName: 'sync:localIndex' });
+        return;
+      }
+      const operation = { cancel: null };
+      localIndexRevisionRead = operation;
+      function complete_(callback, value) {
+        if (localIndexRevisionRead === operation) localIndexRevisionRead = null;
+        callback(value);
+      }
+      operation.cancel = invokeConditionalIndexRead_(savedRevision, function(payload) {
+        complete_(resolve, payload);
+      }, function(error) {
+        complete_(reject, error);
+      });
+      // A synchronous transport hook can request a force refresh before the
+      // cancel handle has been assigned. Honor that request after registration.
+      if (localIndexRevisionRead === operation && localIndexForceDownloadRequested &&
+          localIndexRefreshPhase === 'checking') {
+        operation.cancel(createError_('Full index refresh requested', 'FORCED_REFRESH'));
       }
     });
   }
 
-  async function downloadAndActivateLocalIndex_() {
-    const payload = await invokeRemotePromise_('getLocalLibraryIndexForPwa_', [], {
-      quiet: true,
-      perfName: 'sync:localIndex'
-    });
+  async function downloadAndActivateLocalIndex_(received) {
+    const payload = received || await readIndexPromise_();
     const updatedAt = new Date().toISOString();
     activateLocalIndex_(payload, true, updatedAt);
     const acquisitionId = localIndexLastAcquisitionId;
@@ -1433,13 +1454,13 @@
     return !localIndexPayload && localIndexRefreshPhase === 'downloading';
   }
 
-  function startLocalIndexDownload_() {
+  function startLocalIndexDownload_(received) {
     if (!localIndexPayload) initialIndexDownloadStartedAt = Date.now();
     localIndexForceDownloadRequested = false;
     localIndexRefreshPhase = 'downloading';
     reportStartupSync_('downloading');
     localIndexCurrentDownloadAcquisitionId = 0;
-    return downloadAndActivateLocalIndex_();
+    return downloadAndActivateLocalIndex_(received);
   }
 
   function refreshLocalIndex_(force, knownRevision, forceDownload) {
@@ -1477,18 +1498,21 @@
         localIndexFreshnessState = 'checking';
         localIndexRefreshPhase = 'checking';
         localIndexLastCheckedAt = now;
-        if (!localIndexPayload || localIndexForceDownloadRequested) {
+        if (!hasSearchSnapshot_() || localIndexForceDownloadRequested) {
           return startLocalIndexDownload_();
         }
 
         reportStartupSync_('checking');
         let revision = String(knownRevision || '').trim();
         if (!revision) {
-          const revisionPayload = await invokeRemotePromise_('getLibraryDatasetRevisionForPwa_', [], {
-            quiet: true,
-            perfName: 'sync:libraryRevision'
-          });
-          revision = String(revisionPayload && revisionPayload.revision || '').trim();
+          const response = await readIndexPromise_(localIndexPayload.revision);
+          // Keep the old snapshot labelled if a superseding manual fetch fails.
+          if (!response.unchanged) localIndexKnownOutdated = true;
+          // A manual request can join after the transport settles but before
+          // this continuation. It still requires its own unconditional fetch.
+          if (localIndexForceDownloadRequested) return startLocalIndexDownload_();
+          if (!response.unchanged) return startLocalIndexDownload_(response);
+          revision = response.revision;
         }
 
         if (localIndexPayload && revision && revision === String(localIndexPayload.revision || '')) {
@@ -1502,6 +1526,9 @@
         return startLocalIndexDownload_();
       })
       .catch(function(error) {
+        // A conditional request may have been transferring a newer snapshot
+        // when it failed. Keep the saved-search label even after going offline.
+        if (localIndexRefreshPhase === 'checking' && hasSearchSnapshot_()) localIndexKnownOutdated = true;
         if (localIndexForceDownloadRequested && !(navigator && navigator.onLine === false)) {
           console.warn('local index revision check failed; honoring manual refresh request', error);
           return startLocalIndexDownload_().catch(function(downloadError) {

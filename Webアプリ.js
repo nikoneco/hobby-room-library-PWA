@@ -830,7 +830,16 @@ function getLibraryDatasetRevisionForPwa_() {
   };
 }
 
-function getLocalLibraryIndexForPwa_(perf) {
+function getLocalLibraryIndexForPwa_(perf, params) {
+  // Older clients and explicit refreshes omit both conditions. Never build the
+  // dataset merely to confirm a saved snapshot, or echo a client-supplied ID.
+  if (params && params.ifRevision && params.ifVersion === String(LOCAL_LIBRARY_INDEX_VERSION_)) {
+    const current = getLibraryDatasetRevisionForPwa_();
+    if (current.revision !== 'unavailable' && current.revision === params.ifRevision) {
+      if (perf) perf.unchanged = true;
+      return { unchanged: true, version: current.version, revision: current.revision };
+    }
+  }
   const dataset = getLibraryDataset_(perf);
   const startedAt = Date.now();
   const payload = buildLocalLibraryIndexPayload_(dataset);
@@ -2795,7 +2804,7 @@ const WEBAPP_JSONP_DEFAULT_CALLBACK_ = '__shumiLibraryJsonpCallback';
 const PUBLIC_WEBAPP_JSONP_API_HANDLERS_ = Object.freeze({
   initial: (params, perf) => getInitialSearchDataForPwa_(perf),
   libraryRevision: () => getLibraryDatasetRevisionForPwa_(),
-  localIndex: (params, perf) => getLocalLibraryIndexForPwa_(perf),
+  localIndex: (params, perf) => getLocalLibraryIndexForPwa_(perf, params),
   suggest: () => getSuggestData(),
   advancedOptions: () => getAdvancedSearchOptions(),
   previewIndex: () => [],
