@@ -460,7 +460,8 @@ function clearSearchResultBookDetailPrefetch_() {
 
 function syncSearchResultBookDetailPrefetch_(books, resultKind) {
   const kind = String(resultKind || 'none');
-  const isSearchResult = kind === 'search' || kind === 'random';
+  const isSearchResult = (kind === 'search' || kind === 'random') &&
+    !(typeof savedSearchSources_ !== 'undefined' && savedSearchSources_.has(books));
   if (!isSearchResult || !Array.isArray(books) || !books.length) {
     if (searchResultDetailPrefetchSource || searchResultDetailPrefetchKind !== 'none') {
       clearSearchResultBookDetailPrefetch_();

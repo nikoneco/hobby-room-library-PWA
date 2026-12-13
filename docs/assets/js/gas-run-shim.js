@@ -190,6 +190,7 @@
   const LOCAL_INDEX_CHECK_INTERVAL_MS = 15 * 60 * 1000;
   const LOCAL_INDEX_CHECK_THROTTLE_MS = 5 * 60 * 1000;
   const LOCAL_SEARCH_REFRESH_GRACE_MS = 250;
+  const INITIAL_INDEX_SEARCH_BACKUP_MS = 3500;
   const LIBRARY_REVISION_HEDGE_DELAY_MS = 3000;
 
   const METHOD_CONFIG = {
@@ -493,7 +494,9 @@
   let localIndexRevisionRead = null;
   let localIndexLastCheckedAt = 0;
   let localIndexFreshnessState = 'unchecked';
+  let localIndexKnownOutdated = false;
   let localIndexRefreshPhase = 'idle';
+  let initialIndexDownloadStartedAt = 0;
   let localIndexForceDownloadRequested = false;
   let localIndexLastSuccessfulUpdateAt = '';
   let localIndexPersistenceState = 'unknown';
@@ -851,10 +854,41 @@
       if (typeof failureHandler === 'function') failureHandler(error);
     }
 
+    // Only the results screen can display a labelled snapshot. Counts, series,
+    // shelves and ordinary API callers still require a confirmed index online.
+    function canShowSaved_() {
+      return options && options.acceptsSavedSearch && options.acceptsSavedSearch() && !remoteStarted &&
+        localIndexPayload && String(localIndexPayload.revision || '').trim() &&
+        !localIndexKnownOutdated && !localIndexForceDownloadRequested &&
+        localIndexRefreshPromise && localIndexRefreshPhase !== 'downloading' &&
+        (localIndexFreshnessState === 'unchecked' || localIndexFreshnessState === 'checking');
+    }
+
     function tryLocalSearch_() {
-      if (settled || localQueued || localFailed || !canHandleLocally_(methodName, args)) return false;
+      if (settled || localQueued || localFailed ||
+          (!canHandleLocally_(methodName, args) && !canShowSaved_())) return false;
       localQueued = true;
       invokeLocal_(methodName, args, function(result, info) {
+        // The timer may have crossed a revision change, a manual download or
+        // a failed check. Never report an unconfirmed result as current.
+        if (!canHandleLocally_(methodName, args)) {
+          if (!canShowSaved_()) {
+            localQueued = false;
+            if (!localIndexRefreshPromise) startRemoteSearch_();
+            return;
+          }
+          const acquisition = localIndexLastAcquisitionId;
+          info.savedSearch = {
+            checked: localIndexRefreshPromise,
+            state: function() {
+              if (localIndexFreshnessState !== 'fresh') return 'unconfirmed';
+              return acquisition === localIndexLastAcquisitionId ? 'same' : 'updated';
+            },
+            searchAgain: function() {
+              return methodName === 'searchBooksSimple' ? searchLocalSimple_(args[0]) : searchLocalAdvanced_(args);
+            }
+          };
+        }
         finishSuccess_(result, false, info);
       }, failureHandler, function() {
         localQueued = false;
@@ -866,6 +900,11 @@
 
     function startRemoteSearch_() {
       if (settled || remoteStarted) return;
+      if (options && options.acceptsSavedSearch && !options.acceptsSavedSearch()) {
+        settled = true;
+        cleanupWait_();
+        return;
+      }
       if (!localFailed && tryLocalSearch_()) return;
       remoteStarted = true;
       const cancel = invokeRemoteJsonp_(methodName, args, function(result, info) {
@@ -886,6 +925,16 @@
     }
     graceTimer = window.setTimeout(function() {
       graceTimer = null;
+      // The first download also answers the query. Give it a head start
+      // measured from dispatch, never another full wait per keystroke/search.
+      // A slow IDB read, revision check or failure keeps the fast fallback.
+      if (options && options.acceptsSavedSearch && isInitialDownloadPending_()) {
+        const elapsed = Math.max(0, Date.now() - initialIndexDownloadStartedAt);
+        if (elapsed < INITIAL_INDEX_SEARCH_BACKUP_MS) {
+          graceTimer = window.setTimeout(startRemoteSearch_, INITIAL_INDEX_SEARCH_BACKUP_MS - elapsed);
+          return;
+        }
+      }
       startRemoteSearch_();
     }, LOCAL_SEARCH_REFRESH_GRACE_MS);
 
@@ -901,6 +950,9 @@
   }
 
   function invokeJsonp_(methodName, args, successHandler, failureHandler, options) {
+    if (successHandler && typeof successHandler.acceptsSavedSearch === 'function') {
+      options = Object.assign({}, options, { acceptsSavedSearch: successHandler.acceptsSavedSearch });
+    }
     const pwa = window.ShumiLibraryPwa;
     const trace = /^searchBooks(Simple|Advanced)$/.test(methodName) && pwa &&
       typeof pwa.getSearch === 'function' ? pwa.getSearch() : null;
@@ -911,7 +963,7 @@
       pwa.dispatchSearch(trace);
       successHandler = function(data, info) {
         pwa.receiveSearch(trace, info || {});
-        if (typeof success === 'function') success(data);
+        if (typeof success === 'function') success(data, info);
       };
       failureHandler = function(error) {
         pwa.failSearch(trace, error && error.code || 'API_ERROR');
@@ -1045,6 +1097,7 @@
       localIndexByRowIndex.set(Number(record.book.rowIndex), record);
     });
     if (updated) {
+      localIndexKnownOutdated = false;
       localIndexFreshnessState = 'fresh';
       localIndexLastSuccessfulUpdateAt = updatedAt || new Date().toISOString();
       localIndexLastAcquisitionId += 1;
@@ -1355,7 +1408,12 @@
     return localIndexLoadPromise;
   }
 
+  function isInitialDownloadPending_() {
+    return !localIndexPayload && localIndexRefreshPhase === 'downloading';
+  }
+
   function startLocalIndexDownload_() {
+    if (!localIndexPayload) initialIndexDownloadStartedAt = Date.now();
     localIndexForceDownloadRequested = false;
     localIndexRefreshPhase = 'downloading';
     localIndexCurrentDownloadAcquisitionId = 0;
@@ -1411,11 +1469,13 @@
         }
 
         if (localIndexPayload && revision && revision === String(localIndexPayload.revision || '')) {
+          localIndexKnownOutdated = false;
           localIndexFreshnessState = 'fresh';
           dispatchLocalIndexReady_(false);
           if (localIndexForceDownloadRequested) return startLocalIndexDownload_();
           return false;
         }
+        localIndexKnownOutdated = true;
         return startLocalIndexDownload_();
       })
       .catch(function(error) {
@@ -1460,6 +1520,7 @@
   window.ShumiLibraryLocalIndex = {
     isSupported: function() { return Boolean(window.indexedDB); },
     isReady: function() { return Boolean(localIndexPayload); },
+    isInitialDownloadPending: isInitialDownloadPending_,
     whenLoaded: function() { return ensureLocalIndexLoaded_(); },
     whenReadyForSearch: function() { return refreshLocalIndex_(false, ''); },
     countMatches: function(args) {

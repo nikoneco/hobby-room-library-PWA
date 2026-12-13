@@ -166,11 +166,10 @@ function restoreSearchFormValues_(values) {
   const endMonth = document.getElementById('detailReleasedToMonth');
   Object.entries(values).forEach(([key, value]) => {
     if (key === 'detailReleasedToYear' || key === 'detailReleasedToMonth') return;
-    const input = document.getElementById(key);
-    if (input) input.value = value;
+    restoreSearchField_(document.getElementById(key), value);
   });
   syncReleasedRangeOptions_();
-  if (endYear && 'detailReleasedToYear' in values) endYear.value = values.detailReleasedToYear;
+  if ('detailReleasedToYear' in values) restoreSearchField_(endYear, values.detailReleasedToYear);
   syncReleasedRangeOptions_();
   if (endMonth && 'detailReleasedToMonth' in values) endMonth.value = values.detailReleasedToMonth;
 }

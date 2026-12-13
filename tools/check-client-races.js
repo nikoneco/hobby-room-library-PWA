@@ -342,6 +342,94 @@ for (const start of ['simple', 'advanced', 'rerun', 'status']) {
   assert.deepEqual(rendered, [['Second']], start);
 }
 
+// A real select clears its value if the new options omit the active choice.
+// A catalogue update must not turn a submitted query into a different draft.
+{
+  const { c, read } = client();
+  const field = id => c.document.getElementById(id);
+  c.document.createElement = () => ({});
+  for (const id of ['detailPublisher', 'detailTheme', 'detailReleasedFromYear', 'detailReleasedToYear',
+    'detailReleasedFromMonth', 'detailReleasedToMonth']) {
+    const el = field(id);
+    let selected = '', options = [];
+    Object.assign(el, { id, tagName: 'SELECT', appendChild(option) { options.push(option); } });
+    Object.defineProperties(el, {
+      innerHTML: { set() { selected = ''; options = []; } },
+      options: { get: () => options },
+      value: { get: () => selected, set(value) { selected = options.some(o => o.value === value) ? value : ''; } }
+    });
+  }
+  read("ADVANCED_OPTIONS = {publishers:['Old'], themeGenres:['Old theme'], releaseYears:['2020','2021']}");
+  c.populateAdvancedOptions();
+  const previous = { detailPublisher: 'Old', detailTheme: 'Old theme', detailReleasedFromYear: '2020',
+    detailReleasedFromMonth: '08', detailReleasedToYear: '2020', detailReleasedToMonth: '09' };
+  c.restoreSearchFormValues_(previous);
+  read("ADVANCED_OPTIONS = {publishers:['New'], themeGenres:['New theme'], releaseYears:['2021']}");
+  c.populateAdvancedOptions();
+  for (const [id, value] of Object.entries(previous)) assert.equal(field(id).value, value);
+  assert(field('detailPublisher').options.some(option => option.value === 'Old' && option.hidden));
+  field('detailPublisher').value = 'New';
+  field('detailReleasedFromYear').value = '2021';
+  c.syncReleasedRangeOptions_();
+  assert.equal(field('detailReleasedToYear').value, '', 'range validation still clears an earlier end year');
+  c.populateAdvancedOptions();
+  c.restoreSearchFormValues_(previous);
+  for (const [id, value] of Object.entries(previous)) assert.equal(field(id).value, value, 'cancel restores ' + id);
+  field('detailReleasedFromMonth').value = '10';
+  c.syncReleasedRangeOptions_();
+  assert.equal(field('detailReleasedToMonth').value, '', 'invalid end months stay excluded');
+}
+
+// Only the untouched results screen may be replaced after validation. Simulate
+// settling the shared check after each user action, including a zero-hit preview.
+for (const scenario of ['same', 'updated', 'zero', 'unconfirmed', 'draft', 'next', 'reset',
+  'modal-open', 'shelf-room-map-modal-open', 'scroll', 'view', 'jump', 'focused', 'advanced']) {
+  const { c, read, requests, rendered } = client();
+  const keyword = c.document.getElementById('keyword');
+  keyword.value = 'First';
+  const callbacks = [];
+  let reruns = 0;
+  const savedSearch = {
+    checked: { then(fn) { callbacks.push(fn); } },
+    state: () => ['same', 'unconfirmed'].includes(scenario) ? scenario : 'updated',
+    searchAgain() { reruns++; return [{ title: 'New arrival' }]; }
+  };
+  c.showSearchStatusResult_ = (mode, count, params) => {
+    c.params = params;
+    read("searchStatusState.mode = 'result'; searchStatusState.params = params; submittedSearchParams_ = null");
+  };
+  c.search();
+  const first = scenario === 'zero' ? [] : [{ title: 'Saved', isbn: '9784088916507' }];
+  assert.equal(requests[0].ok.acceptsSavedSearch(), true);
+  requests[0].ok(first, { savedSearch });
+  assert.match(c.getSearchStatusCountText_(), /保存分.*更新確認中/);
+  if (first.length) assert.match(c.buildBookImageCandidates_(first[0])[0].url, /^data:image\/svg/);
+  if (scenario === 'next') {
+    keyword.value = 'Second';
+    c.search();
+    requests[1].ok([{ title: 'Second' }]);
+  }
+  if (scenario === 'reset') c.resetSearch();
+  if (scenario === 'draft') keyword.value = 'Editing';
+  if (scenario === 'scroll') c.window.scrollY = 250;
+  if (scenario === 'view') read("currentViewMode = 'list'");
+  if (scenario === 'jump') c.cancelShelfJump_();
+  if (scenario === 'advanced') read('advancedSearchSession_ = {}');
+  if (scenario === 'focused') c.document.getElementById('result').contains = () => true;
+  c.document.body.classList.contains = name => name === scenario;
+  callbacks.forEach(fn => fn());
+  const update = scenario === 'updated' || scenario === 'zero';
+  assert.equal(reruns, Number(update), scenario);
+  assert.equal(rendered.length, update || scenario === 'next' ? 2 : 1, scenario);
+  if (update) assert.deepEqual(rendered[1], ['New arrival']);
+  else if (scenario === 'same') {
+    assert.doesNotMatch(c.getSearchStatusCountText_(), /保存分/);
+    assert.match(c.buildBookImageCandidates_(first[0])[0].url, /^https:\/\/hanmoto/);
+  } else if (scenario === 'unconfirmed') assert.match(c.getSearchStatusCountText_(), /確認できません/);
+  else if (scenario === 'next') assert.deepEqual(rendered[1], ['Second']);
+  else if (scenario !== 'reset') assert.match(c.getSearchStatusCountText_(), /再検索/);
+}
+
 // Cancelling a random request permits a new draw; the old draw cannot unlock it.
 {
   const { c, read, requests, rendered } = client();

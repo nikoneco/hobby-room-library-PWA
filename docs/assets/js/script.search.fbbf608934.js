@@ -327,12 +327,6 @@ function syncPreviewIndexFromLocal_() {
 
 function applyInitialSearchData_(data) {
   const payload = data || {};
-  requestBookDetailCacheRevisionSync_(payload.datasetRevision);
-
-  const localIndexManager = window.ShumiLibraryLocalIndex;
-  if (localIndexManager && typeof localIndexManager.noteServerRevision === 'function') {
-    localIndexManager.noteServerRevision(payload.datasetRevision);
-  }
 
   if (!resultViewModeChangedLocally && payload.userPreferences) {
     const initialViewMode = getPreferredResultViewMode_(payload.userPreferences);
@@ -341,7 +335,13 @@ function applyInitialSearchData_(data) {
     updateViewToggleButtons_();
   }
 
+  // A late bootstrap must not roll back the active detail/series revision.
   if (syncPreviewIndexFromLocal_()) return;
+  requestBookDetailCacheRevisionSync_(payload.datasetRevision);
+  const localIndexManager = window.ShumiLibraryLocalIndex;
+  if (localIndexManager && typeof localIndexManager.noteServerRevision === 'function') {
+    localIndexManager.noteServerRevision(payload.datasetRevision);
+  }
   appliedLocalSearchMetadata = null;
   SUGGEST_DATA = normalizeContributorSuggestions_(payload.suggest);
   ADVANCED_OPTIONS = payload.advancedOptions || getEmptyAdvancedOptions_();
@@ -390,6 +390,7 @@ function fetchInitialSearchData() {
     typeof manager.whenLoaded === 'function'
   ) {
     const localIndexWaitMs = 1500;
+    const initialDownloadWaitMs = 12000;
     let settled = false;
     let fallbackTimer = null;
     let waitingForDownload = false;
@@ -437,8 +438,17 @@ function fetchInitialSearchData() {
       finishLocalBootstrap_();
     }
 
-    // Bound boot metadata wait even if IndexedDB is slow or the index download is cold.
-    fallbackTimer = window.setTimeout(fallbackToInitialData_, localIndexWaitMs);
+    // initial and localIndex build the same GAS dataset. Only give the actual
+    // first download extra time. An IDB stall or a failed download still falls
+    // back promptly, and foreground searches keep their own shorter deadline.
+    fallbackTimer = window.setTimeout(function() {
+      if (settled || useLocalIndex_()) return;
+      if (waitingForDownload && manager.isInitialDownloadPending?.()) {
+        fallbackTimer = window.setTimeout(fallbackToInitialData_, initialDownloadWaitMs - localIndexWaitMs);
+        return;
+      }
+      fallbackToInitialData_();
+    }, localIndexWaitMs);
     manager.whenLoaded()
       .then(function() {
         if (settled || useLocalIndex_()) return;
@@ -528,6 +538,23 @@ function fetchPreviewIndex() {
     .getPreviewIndex();
 }
 
+// A catalogue update can remove the last book from a publisher, genre or
+// year. Keep a submitted or edited value without offering it as a new choice.
+function restoreSearchField_(input, value) {
+  if (!input) return;
+  input.value = value;
+  if (!value || input.value === value || input.tagName !== 'SELECT') return;
+  if (input.id.endsWith('Month')) return;
+  if (input.id === 'detailReleasedToYear' &&
+      Number(value) < Number(document.getElementById('detailReleasedFromYear')?.value)) return;
+  const retained = document.createElement('option');
+  retained.hidden = true;
+  retained.value = value;
+  retained.textContent = value;
+  input.appendChild(retained);
+  input.value = value;
+}
+
 function populateSelect(selectId, values) {
   const select = document.getElementById(selectId);
   if (!select) return;
@@ -542,7 +569,7 @@ function populateSelect(selectId, values) {
     select.appendChild(option);
   });
 
-  select.value = current || '';
+  restoreSearchField_(select, current || '');
 }
 
 function populateReleaseSelect_(selectId, values, placeholder, formatter) {
@@ -562,10 +589,8 @@ function populateReleaseSelect_(selectId, values, placeholder, formatter) {
     select.appendChild(option);
   });
 
-  select.value = current;
-  if (String(select.value || '') !== current) {
-    select.value = '';
-  }
+  restoreSearchField_(select, current);
+  if (select.value !== current) select.value = '';
 }
 
 function getReleaseMonthValues_() {
@@ -1202,11 +1227,10 @@ function restoreSearchFormValues_(values) {
   const endMonth = document.getElementById('detailReleasedToMonth');
   Object.entries(values).forEach(([key, value]) => {
     if (key === 'detailReleasedToYear' || key === 'detailReleasedToMonth') return;
-    const input = document.getElementById(key);
-    if (input) input.value = value;
+    restoreSearchField_(document.getElementById(key), value);
   });
   syncReleasedRangeOptions_();
-  if (endYear && 'detailReleasedToYear' in values) endYear.value = values.detailReleasedToYear;
+  if ('detailReleasedToYear' in values) restoreSearchField_(endYear, values.detailReleasedToYear);
   syncReleasedRangeOptions_();
   if (endMonth && 'detailReleasedToMonth' in values) endMonth.value = values.detailReleasedToMonth;
 }
@@ -2048,6 +2072,8 @@ function getSearchStatusCountText_(status = searchPreviewState_ || searchStatusS
   if (status.mode === 'random') return status.resultCount + '冊を選びました';
   if (status.mode === 'shelf') return '全' + status.resultCount + '冊を表示中';
   if (status.mode === 'result') {
+    const savedCount = savedSearchCount_(lastResult);
+    if (savedCount) return savedCount;
     if (!status.resultCount) return '該当する本はありません';
     if (status.seriesGroupCount > 0) {
       return `${status.seriesGroupCount}シリーズ・${status.resultCount}冊`;
@@ -2424,6 +2450,73 @@ function isCurrentResultRequest_(generation) {
   return generation === resultRequestGeneration;
 }
 
+// A discovery return may restore the original array after a different query.
+// Keep the label with that array, never with the last network request.
+const savedSearchSources_ = new WeakMap();
+
+function savedSearchCount_(books) {
+  const saved = savedSearchSources_.get(books);
+  if (!saved) return '';
+  const suffix = saved.status === 'checking' ? '更新確認中'
+    : saved.status === 'updated' ? '再検索で最新に' : '更新を確認できません';
+  return '保存分 ' + books.length + '冊・' + suffix;
+}
+
+function watchSavedSearch_(saved, books, generation, params) {
+  const key = getSearchParamsKey_(params);
+  const viewMode = getCurrentViewMode_();
+  const jump = shelfJumpGeneration;
+  const source = { status: 'checking', checked: saved.checked };
+  savedSearchSources_.set(books, source);
+  books.forEach(book => savedSearchSources_.set(book, source));
+
+  saved.checked.then(function() {
+    source.status = saved.state();
+    if (source.status === 'same') {
+      savedSearchSources_.delete(books);
+      books.forEach(book => savedSearchSources_.delete(book));
+    }
+    if (lastResult !== books || lastResultKind !== 'search' || searchStatusState.mode !== 'result') return;
+
+    // Keep the user's place if they have already interacted with this screen.
+    // A changed index is then available to the next explicit search.
+    const ownsScreen = isCurrentResultRequest_(generation) &&
+      getSearchParamsKey_(searchStatusState.params) === key;
+    if (source.status === 'updated' && ownsScreen && !searchPreviewState_ &&
+        !advancedSearchSession_ && getSearchParamsKey_(getEffectiveSearchParams_()) === key &&
+        viewMode === getCurrentViewMode_() && jump === shelfJumpGeneration &&
+        !window.scrollY && !document.getElementById('result')?.contains?.(document.activeElement) &&
+        !['modal-open', 'shelf-room-map-modal-open', 'cover-fullscreen-open', 'pwa-settings-open']
+          .some(name => document.body.classList.contains(name))) {
+      const updated = saved.searchAgain();
+      lastResult = updated;
+      searchStatusState.resultCount = updated.length;
+      showResult(updated);
+      return;
+    }
+    // Do not rebuild the chips, move focus or reset an edited draft.
+    if (!searchPreviewState_ && !searchStatusState.removingChipKey) {
+      const count = document.getElementById('searchStatusCount');
+      if (count) count.textContent = getSearchStatusCountText_();
+    }
+    if (source.status === 'same' && ownsScreen) syncSearchResultBookDetailPrefetch_(books, 'search');
+  });
+}
+
+function searchResultHandler_(generation, mode, params, discovery, beforeShow) {
+  function receive(data, info) {
+    if (!isCurrentResultRequest_(generation)) return;
+    if (beforeShow) beforeShow();
+    lastResultKind = 'search';
+    lastResult = data;
+    if (info?.savedSearch) watchSavedSearch_(info.savedSearch, data, generation, params);
+    showResult(data, pwaSearchPerf_('getSearch', generation));
+    showSearchStatusResult_(mode, data.length, params, discovery);
+  }
+  receive.acceptsSavedSearch = () => isCurrentResultRequest_(generation);
+  return receive;
+}
+
 function rerunSearchWithParams_(params, loadingMessage, keepDiscoverySource, removingChipKey) {
   syncSearchInputClearButtons_();
   const requestGeneration = beginResultRequest_('search', keepDiscoverySource);
@@ -2460,13 +2553,7 @@ function rerunSearchWithParams_(params, loadingMessage, keepDiscoverySource, rem
 
   if (hasAdvancedCondition) {
     google.script.run
-      .withSuccessHandler(function(data) {
-        if (!isCurrentResultRequest_(requestGeneration)) return;
-        lastResultKind = 'search';
-        lastResult = data;
-        showResult(data, pwaSearchPerf_('getSearch', requestGeneration));
-        showSearchStatusResult_('advanced', data.length, params, spinnerOptions.kind);
-      })
+      .withSuccessHandler(searchResultHandler_(requestGeneration, 'advanced', params, spinnerOptions.kind))
       .withFailureHandler(function(err) {
         if (!isCurrentResultRequest_(requestGeneration)) return;
         console.error('rerun advanced search failed:', err);
@@ -2493,13 +2580,7 @@ function rerunSearchWithParams_(params, loadingMessage, keepDiscoverySource, rem
   }
 
   google.script.run
-    .withSuccessHandler(function(data) {
-      if (!isCurrentResultRequest_(requestGeneration)) return;
-      lastResultKind = 'search';
-      lastResult = data;
-      showResult(data, pwaSearchPerf_('getSearch', requestGeneration));
-      showSearchStatusResult_('normal', data.length, { keyword: params.keyword }, spinnerOptions.kind);
-    })
+    .withSuccessHandler(searchResultHandler_(requestGeneration, 'normal', { keyword: params.keyword }, spinnerOptions.kind))
     .withFailureHandler(function(err) {
       if (!isCurrentResultRequest_(requestGeneration)) return;
       console.error('rerun simple search failed:', err);
@@ -2658,17 +2739,12 @@ function search() {
     showSpinner('条件に合う棚を探しています', { kind: 'advanced' });
 
     google.script.run
-      .withSuccessHandler(function(data) {
-        if (!isCurrentResultRequest_(requestGeneration)) return;
+      .withSuccessHandler(searchResultHandler_(requestGeneration, 'advanced', params, undefined, function() {
         if (advancedSearchSession_ === submittedSession &&
             getSearchParamsKey_(getEffectiveSearchParams_()) === getSearchParamsKey_(params)) {
           closeAdvancedSearchPanel_();
         }
-        lastResultKind = 'search';
-        lastResult = data;
-        showResult(data, pwaSearchPerf_('getSearch', requestGeneration));
-        showSearchStatusResult_('advanced', data.length, params);
-      })
+      }))
       .withFailureHandler(function(err) {
         if (!isCurrentResultRequest_(requestGeneration)) return;
         console.error('searchBooksAdvanced failed:', err);
@@ -2701,13 +2777,7 @@ function search() {
   showSpinner('本棚を探しています', { kind: 'search' });
 
   google.script.run
-    .withSuccessHandler(function(data) {
-      if (!isCurrentResultRequest_(requestGeneration)) return;
-      lastResultKind = 'search';
-      lastResult = data;
-      showResult(data, pwaSearchPerf_('getSearch', requestGeneration));
-      showSearchStatusResult_('normal', data.length, { keyword: keyword });
-    })
+    .withSuccessHandler(searchResultHandler_(requestGeneration, 'normal', { keyword: keyword }))
     .withFailureHandler(function(err) {
       if (!isCurrentResultRequest_(requestGeneration)) return;
       console.error('searchBooksSimple failed:', err);

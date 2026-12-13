@@ -378,6 +378,8 @@ function getSearchStatusCountText_(status = searchPreviewState_ || searchStatusS
   if (status.mode === 'random') return status.resultCount + '冊を選びました';
   if (status.mode === 'shelf') return '全' + status.resultCount + '冊を表示中';
   if (status.mode === 'result') {
+    const savedCount = savedSearchCount_(lastResult);
+    if (savedCount) return savedCount;
     if (!status.resultCount) return '該当する本はありません';
     if (status.seriesGroupCount > 0) {
       return `${status.seriesGroupCount}シリーズ・${status.resultCount}冊`;

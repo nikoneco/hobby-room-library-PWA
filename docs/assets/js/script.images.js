@@ -418,6 +418,10 @@ function buildGeneratedBookCoverUrl_(book) {
   }
 }
 
+function savedCoverSource_(book) {
+  return typeof savedSearchSources_ !== 'undefined' && savedSearchSources_.get(book);
+}
+
 function buildBookImageCandidates_(book) {
   if (isSensitiveBook_(book) && !isSensitiveCoverVisible_()) {
     return [{
@@ -425,6 +429,11 @@ function buildBookImageCandidates_(book) {
       label: 'NO_IMAGE',
       detail: 'SensitiveHidden'
     }];
+  }
+
+  if (savedCoverSource_(book) && !isSensitiveCoverVisible_()) {
+    const url = buildGeneratedBookCoverUrl_(book);
+    return [{ url, label: 'NO_IMAGE', detail: 'SavedCover', generated: url !== NO_IMAGE_URL }];
   }
 
   const candidates = [];
@@ -501,7 +510,21 @@ function getBookImageLoadPlan_(book) {
   return { key, candidates };
 }
 
+const pendingCoverChecks_ = new WeakMap();
+
 function setupBookImageElement_(img, book, options) {
+  // The sensitive flag itself may have changed since this index was saved.
+  // Release covers in place only if the same book and image are still shown.
+  pendingCoverChecks_.delete(img);
+  const source = savedCoverSource_(book);
+  if (source?.status === 'checking' && !isSensitiveCoverVisible_() && !isSensitiveBook_(book)) {
+    pendingCoverChecks_.set(img, book);
+    source.checked.then(function() {
+      if (source.status === 'same' && img.isConnected && pendingCoverChecks_.get(img) === book) {
+        setupBookImageElement_(img, book, options);
+      }
+    });
+  }
   const opt = options || {};
   const plan = getBookImageLoadPlan_(book);
   const candidates = plan.candidates;
@@ -546,8 +569,15 @@ function setupBookImageElement_(img, book, options) {
       }
     }
 
-    if (track) {
-      recordImageLoadResult_(trackKey, candidates[currentIndex], trackRunId);
+    if (track && current?.detail === 'SavedCover' && source?.status === 'checking') {
+      // A confirmed cover will settle the same tracking key after validation.
+      source.checked.then(function() {
+        if (source.status !== 'same' && pendingCoverChecks_.get(img) === book) {
+          recordImageLoadResult_(trackKey, current, trackRunId);
+        }
+      });
+    } else if (track) {
+      recordImageLoadResult_(trackKey, current, trackRunId);
     }
 
     if (onSettled) {

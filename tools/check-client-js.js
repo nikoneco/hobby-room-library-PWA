@@ -190,6 +190,7 @@ async function checkInitialSearchDataFlow() {
     const manager = {
       isSupported: () => true,
       isReady: () => ready,
+      isInitialDownloadPending: () => Boolean(options.downloading) && !ready,
       whenLoaded: () => Promise.resolve(false),
       checkForUpdates() {
         refreshCalls += 1;
@@ -309,6 +310,23 @@ async function checkInitialSearchDataFlow() {
       assert(timer && timerId, 'cold metadata fallback is bounded at 1500ms');
       timeoutCallbacks.delete(timerId);
       timer.callback();
+      if (options.downloading) {
+        assert(initialCalls.length === 0 && timeoutCallbacks.size === 1,
+          'slow cold index does not compete with initial for the same dataset');
+        if (options.finishDownload) {
+          ready = true;
+          document.dispatchEvent({ type: 'shumi-library-local-index-ready' });
+          resolveRefresh(true);
+          await Promise.resolve();
+          assert(initialCalls.length === 0 && timeoutCallbacks.size === 0 && context.PREVIEW_INDEX_READY,
+            'successful cold download supplies metadata and cancels the backup');
+          return;
+        }
+        const [[id, deadline]] = timeoutCallbacks;
+        assert(deadline.delay + timer.delay === 12000, 'cold download has a finite recovery deadline');
+        timeoutCallbacks.delete(id);
+        deadline.callback();
+      }
       assert(initialCalls.length === 1, 'slow index starts initial metadata after the bounded grace period');
 
       ready = true;
@@ -334,6 +352,8 @@ async function checkInitialSearchDataFlow() {
   await runFixture('success', { oldBackend: true, promiseOnly: true });
   await runFixture('failure');
   await runFixture('slow');
+  await runFixture('slow', { downloading: true, finishDownload: true });
+  await runFixture('slow', { downloading: true });
 }
 
 checkInitialSearchDataFlow().catch(error => {

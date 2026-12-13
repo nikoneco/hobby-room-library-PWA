@@ -816,6 +816,7 @@ function canPrefetchBookDetails_() {
 }
 
 function canRunBackgroundBookDetailPrefetch_() {
+  if (typeof savedSearchSources_ !== 'undefined' && savedSearchSources_.has(lastResult)) return false;
   clearStaleBookDetailPrefetch_();
   return canPrefetchBookDetails_() && (!isBookPopupOpen_() || isSeriesPopupOpen_());
 }
@@ -1709,7 +1710,8 @@ function clearSearchResultBookDetailPrefetch_() {
 
 function syncSearchResultBookDetailPrefetch_(books, resultKind) {
   const kind = String(resultKind || 'none');
-  const isSearchResult = kind === 'search' || kind === 'random';
+  const isSearchResult = (kind === 'search' || kind === 'random') &&
+    !(typeof savedSearchSources_ !== 'undefined' && savedSearchSources_.has(books));
   if (!isSearchResult || !Array.isArray(books) || !books.length) {
     if (searchResultDetailPrefetchSource || searchResultDetailPrefetchKind !== 'none') {
       clearSearchResultBookDetailPrefetch_();

@@ -31,6 +31,33 @@ function harness() {
 }
 const svg = url => decodeURIComponent(url.split(',').slice(1).join(','));
 
+for (const outcome of ['same', 'unconfirmed']) {
+  const { context: c, read, image } = harness();
+  const book = { title: '確認中の本', isbn: '9784757564510' };
+  const callbacks = [];
+  const source = { status: 'checking', checked: { then(fn) { callbacks.push(fn); } } };
+  c.savedSearchSources_ = new WeakMap([[book, source]]);
+  c.resetImageLoadStats_([book]);
+  const img = image();
+  img.isConnected = true;
+  c.setupBookImageElement_(img, book, { track: true, trackKey: 'preview' });
+  assert.match(img.src, /^data:image\/svg/);
+  img.load();
+  assert.equal(read('IMAGE_LOAD_STATS.settledKeys.size'), 0, 'temporary cover is not final');
+  source.status = outcome;
+  if (outcome === 'same') c.savedSearchSources_.delete(book);
+  callbacks.forEach(fn => fn());
+  if (outcome === 'same') {
+    assert.match(img.src, /^https:\/\/hanmoto/);
+    img.load();
+    assert.equal(read('IMAGE_LOAD_STATS.loaded'), 1);
+  } else {
+    assert.equal(img.assignments.length, 1);
+    assert.equal(read('IMAGE_LOAD_STATS.noImage'), 1);
+  }
+  assert.equal(read('IMAGE_LOAD_STATS.settledKeys.size'), 1);
+}
+
 {
   const { context: c } = harness();
   const book = { title: '日本語の本', author: '木皿 泉', volume: 3, isbn: '9784757564510',

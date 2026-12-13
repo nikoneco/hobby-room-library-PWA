@@ -684,6 +684,80 @@ async function checkFreshRevisionWinsBeforeRemoteSearch() {
   assert(search.callbackCount() === 1, 'matching-revision local search calls its handler once');
 }
 
+async function checkSavedSearch() {
+  for (const mode of ['same', 'changed', 'manual', 'failed']) {
+    const payload = createPayload();
+    const stored = { key: 'active', schemaVersion: 7, payload };
+    const next = appendFixtureBook(createPayload(), 'New arrival');
+    if (mode !== 'manual') next.revision = 'new-revision';
+    const h = createSearchRaceHarness({ payload, stored, readDelay: 25, routes: {
+      libraryRevision: { delay: 800, data: { revision: mode === 'same' ? payload.revision : next.revision } },
+      localIndex: { delay: 500, data: next, error: mode === 'failed' }
+    } });
+    const manager = h.window.ShumiLibraryLocalIndex;
+    const results = [];
+    const receive = (books, info) => results.push({ books, saved: info.savedSearch });
+    receive.acceptsSavedSearch = () => true;
+    h.fireLoad();
+    await flushMicrotasks();
+    const run = h.window.google.script.run;
+    run.withSuccessHandler(receive).searchBooksSimple('推しの子');
+    await h.clock.advance(25);
+    run.withSuccessHandler(receive).searchBooksAdvanced('推しの子');
+    await h.clock.advance(0);
+    assert(results.length === 2 && results.every(r => r.saved && r.books.length === 2),
+      'both foreground searches may display a labelled snapshot as soon as storage loads');
+    assert(results[0].saved.checked === results[1].saved.checked && manager.countMatches([]) === null,
+      'foreground searches join one validation without treating the preview count as authoritative');
+    if (mode === 'manual') manager.forceRefresh();
+    await h.clock.advance(810);
+    assert(!h.requests.some(r => r.api.startsWith('search')), 'no redundant GAS search behind the saved results');
+    if (mode === 'failed') {
+      run.withSuccessHandler(receive).searchBooksSimple('推しの子');
+      await h.clock.advance(1);
+      assert(results.length === 2, 'a known outdated index cannot start another snapshot');
+    }
+    await h.clock.advance(600);
+    await results[0].saved.checked;
+    const expected = mode === 'same' ? 'same' : mode === 'failed' ? 'unconfirmed' : 'updated';
+    assert(results.slice(0, 2).every(r => r.saved.state() === expected), 'check result for ' + mode);
+    assert(results.length === (mode === 'failed' ? 3 : 2), 'only one delivery per foreground query');
+    if (expected === 'updated') {
+      assert(results.every(r => r.saved.searchAgain().length === 3), 'refresh reuses the submitted query against new records');
+    }
+    if (mode === 'failed') assert(!results[2].saved, 'known mismatch uses server fallback after failure');
+  }
+}
+
+async function checkFirstDownloadSearchBackup() {
+  for (const mode of ['success', 'failed', 'slow', 'cancel', 'idb']) {
+    const h = createSearchRaceHarness({
+      readDelay: mode === 'idb' ? 800 : 0,
+      routes: {
+        localIndex: { delay: mode === 'success' ? 3000 : mode === 'failed' ? 400 : 5000, error: mode === 'failed' },
+        searchSimple: { delay: 30 }
+      }
+    });
+    const results = [];
+    let current = true;
+    const receive = data => results.push(data);
+    receive.acceptsSavedSearch = () => current;
+    h.fireLoad();
+    await flushMicrotasks();
+    if (mode === 'slow') await h.clock.advance(2000);
+    h.window.google.script.run.withSuccessHandler(receive).searchBooksSimple('推しの子');
+    await h.clock.advance(300);
+    if (mode === 'cancel') current = false;
+    await h.clock.advance(5500);
+    const searches = h.requests.filter(r => r.api === 'searchSimple');
+    const expected = { slow: 3500, failed: 400, idb: 250 }[mode];
+    assert(searches.length === Number(Boolean(expected)) && (!expected || searches[0].at === expected),
+      'bounded backup measured from initial dispatch for ' + mode + ': ' + JSON.stringify(h.requests));
+    if (mode !== 'cancel') assert(results.length === 1, 'single winner after initial ' + mode);
+    if (mode === 'success') assert(results[0].length === 2, 'initial download itself satisfies the query');
+  }
+}
+
 async function checkDownloadedIndexWinsLateRemote(remoteFails) {
   const payload = createPayload();
   const harness = createSearchRaceHarness({
@@ -833,6 +907,8 @@ async function checkSeriesOrderSchemaUpgrade() {
   await checkForceRequestSurvivesRevisionFailure();
   await checkOutOfOrderIndexPersistenceKeepsLatest();
   await checkFreshRevisionWinsBeforeRemoteSearch();
+  await checkSavedSearch();
+  await checkFirstDownloadSearchBackup();
   await checkDownloadedIndexWinsLateRemote(false);
   await checkDownloadedIndexWinsLateRemote(true);
   await checkIndexFailureFallsBackToRemote();

@@ -70,12 +70,6 @@ function syncPreviewIndexFromLocal_() {
 
 function applyInitialSearchData_(data) {
   const payload = data || {};
-  requestBookDetailCacheRevisionSync_(payload.datasetRevision);
-
-  const localIndexManager = window.ShumiLibraryLocalIndex;
-  if (localIndexManager && typeof localIndexManager.noteServerRevision === 'function') {
-    localIndexManager.noteServerRevision(payload.datasetRevision);
-  }
 
   if (!resultViewModeChangedLocally && payload.userPreferences) {
     const initialViewMode = getPreferredResultViewMode_(payload.userPreferences);
@@ -84,7 +78,13 @@ function applyInitialSearchData_(data) {
     updateViewToggleButtons_();
   }
 
+  // A late bootstrap must not roll back the active detail/series revision.
   if (syncPreviewIndexFromLocal_()) return;
+  requestBookDetailCacheRevisionSync_(payload.datasetRevision);
+  const localIndexManager = window.ShumiLibraryLocalIndex;
+  if (localIndexManager && typeof localIndexManager.noteServerRevision === 'function') {
+    localIndexManager.noteServerRevision(payload.datasetRevision);
+  }
   appliedLocalSearchMetadata = null;
   SUGGEST_DATA = normalizeContributorSuggestions_(payload.suggest);
   ADVANCED_OPTIONS = payload.advancedOptions || getEmptyAdvancedOptions_();
@@ -133,6 +133,7 @@ function fetchInitialSearchData() {
     typeof manager.whenLoaded === 'function'
   ) {
     const localIndexWaitMs = 1500;
+    const initialDownloadWaitMs = 12000;
     let settled = false;
     let fallbackTimer = null;
     let waitingForDownload = false;
@@ -180,8 +181,17 @@ function fetchInitialSearchData() {
       finishLocalBootstrap_();
     }
 
-    // Bound boot metadata wait even if IndexedDB is slow or the index download is cold.
-    fallbackTimer = window.setTimeout(fallbackToInitialData_, localIndexWaitMs);
+    // initial and localIndex build the same GAS dataset. Only give the actual
+    // first download extra time. An IDB stall or a failed download still falls
+    // back promptly, and foreground searches keep their own shorter deadline.
+    fallbackTimer = window.setTimeout(function() {
+      if (settled || useLocalIndex_()) return;
+      if (waitingForDownload && manager.isInitialDownloadPending?.()) {
+        fallbackTimer = window.setTimeout(fallbackToInitialData_, initialDownloadWaitMs - localIndexWaitMs);
+        return;
+      }
+      fallbackToInitialData_();
+    }, localIndexWaitMs);
     manager.whenLoaded()
       .then(function() {
         if (settled || useLocalIndex_()) return;
@@ -271,6 +281,23 @@ function fetchPreviewIndex() {
     .getPreviewIndex();
 }
 
+// A catalogue update can remove the last book from a publisher, genre or
+// year. Keep a submitted or edited value without offering it as a new choice.
+function restoreSearchField_(input, value) {
+  if (!input) return;
+  input.value = value;
+  if (!value || input.value === value || input.tagName !== 'SELECT') return;
+  if (input.id.endsWith('Month')) return;
+  if (input.id === 'detailReleasedToYear' &&
+      Number(value) < Number(document.getElementById('detailReleasedFromYear')?.value)) return;
+  const retained = document.createElement('option');
+  retained.hidden = true;
+  retained.value = value;
+  retained.textContent = value;
+  input.appendChild(retained);
+  input.value = value;
+}
+
 function populateSelect(selectId, values) {
   const select = document.getElementById(selectId);
   if (!select) return;
@@ -285,7 +312,7 @@ function populateSelect(selectId, values) {
     select.appendChild(option);
   });
 
-  select.value = current || '';
+  restoreSearchField_(select, current || '');
 }
 
 function populateReleaseSelect_(selectId, values, placeholder, formatter) {
@@ -305,10 +332,8 @@ function populateReleaseSelect_(selectId, values, placeholder, formatter) {
     select.appendChild(option);
   });
 
-  select.value = current;
-  if (String(select.value || '') !== current) {
-    select.value = '';
-  }
+  restoreSearchField_(select, current);
+  if (select.value !== current) select.value = '';
 }
 
 function getReleaseMonthValues_() {

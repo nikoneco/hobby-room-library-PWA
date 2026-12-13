@@ -210,6 +210,7 @@ function canPrefetchBookDetails_() {
 }
 
 function canRunBackgroundBookDetailPrefetch_() {
+  if (typeof savedSearchSources_ !== 'undefined' && savedSearchSources_.has(lastResult)) return false;
   clearStaleBookDetailPrefetch_();
   return canPrefetchBookDetails_() && (!isBookPopupOpen_() || isSeriesPopupOpen_());
 }
