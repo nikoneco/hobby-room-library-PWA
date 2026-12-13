@@ -524,15 +524,23 @@ function isSeriesRegistryV2Active_() {
 }
 
 function loadSeriesRegistryLookup_(perf, includeCatalogUsage) {
+  const mark = perf && createLibraryStageTimer_(perf);
+  const setup = perf && createLibraryStageTimer_(perf);
   if (!isSeriesRegistryV2Active_()) return null;
+  if (setup) setup('registryActiveMs');
   const spreadsheet = getLibrarySpreadsheet_();
   const masterSheet = spreadsheet.getSheetByName(SERIES_REGISTRY_CONFIG_.MASTER_SHEET);
   const aliasSheet = spreadsheet.getSheetByName(SERIES_REGISTRY_CONFIG_.ALIAS_SHEET);
   if (!masterSheet || !aliasSheet) return null;
+  if (setup) setup('registrySheetsMs');
 
   const masterLastRow = Math.max(1, Number(masterSheet.getLastRow()) || getLastDataRow(masterSheet, 1));
+  if (setup) setup('registryMasterLastRowMs');
   const aliasLastRow = Math.max(1, Number(aliasSheet.getLastRow()) || getLastDataRow(aliasSheet, 1));
+  if (setup) setup('registryAliasLastRowMs');
   const masterColumnCount = getSeriesRegistryMasterColumnCount_(masterSheet);
+  if (setup) setup('registryHeadersMs');
+  if (mark) mark('registrySetupMs');
   const masterRows = masterLastRow >= 2
     ? masterSheet.getRange(
         2,
@@ -541,9 +549,11 @@ function loadSeriesRegistryLookup_(perf, includeCatalogUsage) {
         masterColumnCount
       ).getDisplayValues()
     : [];
+  if (mark) mark('registryMasterReadMs');
   const aliasSheetRows = aliasLastRow >= 2
     ? aliasSheet.getRange(2, 1, aliasLastRow - 1, 6).getDisplayValues()
     : [];
+  if (mark) mark('registryAliasReadMs');
 
   const masterById = new Map();
   const allMasterById = new Map();
@@ -665,6 +675,7 @@ function loadSeriesRegistryLookup_(perf, includeCatalogUsage) {
     masterSheet,
     aliasSheet
   };
+  if (mark) mark('registryIndexMs');
   // Web dataset resolution needs registry identity, not catalog write-validation usage.
   // Default callers retain the full usage scan for merge/edit safety checks.
   if (includeCatalogUsage !== false) {

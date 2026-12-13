@@ -61,4 +61,94 @@ test('opt-in dataset retains lookup and skipped catalog stage fields without pay
 test('skip preserves existing accumulated perf fields and catalog default exceptions',()=>{
  const a=registryFixture(true),perf={seriesCatalogUsageMs:12,seriesCatalogLastRowMs:3,seriesCatalogColumnsMs:4};a.x.loadSeriesRegistryLookup_(perf,false);assert.equal(perf.seriesCatalogUsageMs,12);a.x.readSeriesRegistryCatalogUsage_=()=>{throw Error('fixture failure');};assert.throws(()=>a.x.loadSeriesRegistryLookup_(),/fixture failure/);assert.doesNotThrow(()=>a.x.loadSeriesRegistryLookup_(undefined,false));
 });
+function measuredFixture(){
+ const {x}=registryFixture(true);
+ let tick=1000,clocks=0,hint='2';
+ x.Date=class extends Date { static now(){clocks++;return tick;} };
+ const timed=(ms,value)=>{tick+=ms;return value;};
+ const row=Array(20).fill('');
+ row[0]='Fixture 1';row[2]='著者';row[14]='冒険';row[15]='fixture';
+ const catalog={
+  getParent:()=>ss,getMaxRows:()=>10,
+  getRange:r=>timed(1,{
+   getDisplayValue:()=>timed(4,r===2?row[0]:''),
+   getDisplayValues:()=>timed(100,[row])
+  })
+ };
+ const sheets={
+  '目録':catalog,
+  'データ':{getLastRow:()=>2,getRange:()=>({
+   getDisplayValue:()=>timed(3,hint),getDisplayValues:()=>timed(8,[['出版社']])
+  })},
+  genre_master:{getLastRow:()=>2,getRange:()=>({getDisplayValues:()=>timed(7,[['冒険','ストーリー','true']])})},
+  series_order:{getLastRow:()=>timed(3,2),getLastColumn:()=>4,getRange:()=>({getValues:()=>timed(20,[[],[]])})}
+ };
+ const registry=x.getLibrarySpreadsheet_();
+ const ss={getSheetByName:name=>sheets[name]||registry.getSheetByName(name)};
+ x.SpreadsheetApp={getActiveSpreadsheet:()=>timed(2,ss)};
+ x.getLibrarySpreadsheet_=()=>ss;
+ x.getLastDataRow=()=>timed(61,2);
+ x.normalizeBookUuid_=String;x.isValidBookUuid_=()=>false;
+ x.getLibraryDatasetRevision_=()=>timed(2,'stable');
+ for(const [fn,ms] of [['normalizeKana',3],['buildBookSearchLinks_',11]]){
+  const original=x[fn];x[fn]=(...args)=>timed(ms,original(...args));
+ }
+ const entries=new Map();
+ const cache={
+  get:key=>timed(4,entries.get(key)||null),remove:key=>entries.delete(key),removeAll:keys=>keys.forEach(k=>entries.delete(k)),
+  putAll:obj=>{for(const [k,v] of Object.entries(obj))entries.set(k,v);tick+=30;},
+  getAll:keys=>timed(21,Object.fromEntries(keys.map(k=>[k,entries.get(k)])))
+ };
+ x.getLibraryCache_=()=>cache;
+ x.LockService={getScriptLock:()=>timed(5,{tryLock:()=>timed(6,true),releaseLock:()=>{tick+=9;}})};
+ return {x,timed,get clocks(){return clocks;},invalidateHint(){hint='bad';}};
+}
+test('cold profile partitions real build paths, isolates verification and leaves warm and conditional reads clean',()=>{
+ const {x}=measuredFixture(),perf={};
+ const cold=x.getLocalLibraryIndexForPwa_(perf);
+ assert.equal(cold.records.length,1);
+ assert.equal(perf.cacheStatus,'miss-built');
+ const expected={
+  buildAttempts:1,catalogDisplayValuesMs:100,catalogHintCellMs:3,catalogHintTitleMs:5,catalogHintNextMs:5,
+  catalogLastRowMs:13,buildCatalogMs:116,genreReadMs:9,publisherReadMs:10,
+  rowNormalizeMs:9,seriesOrderSetupMs:3,seriesOrderValuesMs:20,seriesLinksMs:11,
+  cacheMetaMs:8,writePutAllMs:30,writeReadBackMs:25,verifyMetaMs:4,verifyChunksMs:21,
+  cacheInitialRevisionMs:2,lockOpenMs:5,lockWaitMs:6,revisionAfterLockMs:2,revisionAfterWriteMs:2,lockReleaseMs:9
+ };
+ for(const [key,n] of Object.entries(expected))assert.equal(perf[key],n,key);
+ assert.equal(perf.cacheChunksMs,undefined);
+ function partition(parent,fields){
+  assert.equal(perf[parent],fields.split(' ').reduce((total,k)=>total+perf[k],0),parent);
+ }
+ partition('datasetMs','cacheReadMs lockOpenMs lockWaitMs revisionAfterLockMs buildMs cacheWriteMs revisionAfterWriteMs lockReleaseMs');
+ partition('buildMs','buildRevisionBeforeMs buildDataMs buildRevisionAfterMs');
+ partition('buildDataMs','buildCatalogMs buildGenresMs buildPublishersMs seriesRegistryLookupMs buildIndexMs seriesOrderReadMs seriesOrderJoinMs seriesGroupMs seriesTitlesMs buildSeriesDetailsMs buildOptionsMs');
+ partition('seriesRegistryLookupMs','registrySetupMs registryMasterReadMs registryAliasReadMs registryIndexMs');
+ partition('registrySetupMs','registryActiveMs registrySheetsMs registryMasterLastRowMs registryAliasLastRowMs registryHeadersMs');
+ partition('buildIndexMs','rowContributorsMs rowSeriesResolveMs rowVolumeMs rowGenresMs rowNormalizeMs rowReleaseAndContributorsMs rowSearchKeyMs rowRecordMs');
+ partition('buildSeriesDetailsMs','seriesAttachMs seriesLinksMs');
+ partition('cacheWriteMs','writeSetupMs writeStringifyMs writeSplitMs writePrepareChunksMs writeClearMs writePutAllMs writeReadBackMs writeCompareMs');
+ const warm={},hit=x.getLocalLibraryIndexForPwa_(warm);
+ assert.equal(warm.cacheStatus,'hit');assert.equal(warm.cacheChunksMs,21);
+ assert.equal(warm.buildAttempts,undefined);assert.equal(warm.verifyChunksMs,undefined);
+ assert.equal(JSON.stringify(cold),JSON.stringify(hit));
+ assert.equal(JSON.stringify(cold),JSON.stringify(measuredFixture().x.getLocalLibraryIndexForPwa_()));
+ const same={};
+ assert.equal(x.getLocalLibraryIndexForPwa_(same,{ifRevision:cold.revision,ifVersion:String(cold.version)}).unchanged,true);
+ assert.deepEqual(same,{unchanged:true});
+});
+test('ordinary build does not start stage clocks, invalid hint times the fallback, retries accumulate',()=>{
+ const f=measuredFixture(),{x}=f;
+ const ordinary=x.buildLibraryDataset_();
+ assert.equal(f.clocks,0);
+ const perf={};f.invalidateHint();
+ assert.equal(JSON.stringify(x.buildLibraryDataset_(perf)),JSON.stringify(ordinary));
+ assert.equal(perf.catalogFallbackScanMs,61);
+ const revisions=['a','b','b','b'],attempts={};
+ x.getLibraryDatasetRevision_=()=>f.timed(3,revisions.shift());
+ const build=()=>f.timed(20,{});
+ assert.equal(x.buildRevisionStampedDataset_(build,attempts).stable,false);
+ assert.equal(x.buildRevisionStampedDataset_(build,attempts).stable,true);
+ assert.deepEqual(attempts,{buildAttempts:2,buildRevisionBeforeMs:6,buildDataMs:40,buildRevisionAfterMs:6});
+});
 console.log(JSON.stringify({passed:tests.length,testCount:tests.length,scope:'cold optimization regression checks'}));

@@ -64,27 +64,33 @@ function normalizeWebAppApiInteger_(value, options) {
 /**
  * 目録シートから I列(タイトル)〜AB列(WEB_IMAGE_SOURCE) をまとめて取得する共通関数
  * タイトル空行は除外する
+ * @param {Object=} perf
  * @returns {string[][]} 2次元配列（ヘッダ除くデータ部）
  */
-function loadMainBookData_() {
+function loadMainBookData_(perf) {
+  const mark = perf && createLibraryStageTimer_(perf);
   const ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (mark) mark('catalogOpenMs');
   const sheet = ss.getSheetByName(CONFIG.SHEETS.MAIN);
+  if (mark) mark('catalogSheetMs');
   if (!sheet) {
     console.error(`シート「${CONFIG.SHEETS.MAIN}」が見つかりません。`);
     return [];
   }
 
-  const lastRow = getMainLastDataRowForWebApp_(sheet);
+  const lastRow = getMainLastDataRowForWebApp_(sheet, perf);
+  if (mark) mark('catalogLastRowMs');
   if (lastRow <= 1) return [];
 
   // Webアプリ検索データはAB列のWeb画像管理列まで読む。
   const webappEndCol = CONFIG.COL.WEBAPP_MAX || CONFIG.COL.SERIES_KEY_AUTO;
   const colCount = webappEndCol - CONFIG.COL.TITLE + 1;
-  const values = sheet
-    .getRange(2, CONFIG.COL.TITLE, lastRow - 1, colCount)
-    .getDisplayValues();
+  const range = sheet.getRange(2, CONFIG.COL.TITLE, lastRow - 1, colCount);
+  if (mark) mark('catalogRangeMs');
+  const values = range.getDisplayValues();
+  if (mark) mark('catalogDisplayValuesMs');
 
-  return values.filter(row => {
+  const rows = values.filter(row => {
     const title = String(row[CONFIG.IDX.TITLE] || '')
       .replace(/\u00A0/g, ' ')
       .replace(/\u200B/g, '')
@@ -92,22 +98,29 @@ function loadMainBookData_() {
       .trim();
     return title !== '';
   });
+  if (mark) mark('catalogFilterMs');
+  return rows;
 }
 
 /**
  * Webアプリ用の目録最終データ行を取得する。
  * 通常は データ!L2 の数式結果を使用し、値が不正な場合だけ従来の列スキャンへフォールバックする。
  * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet 目録シート
+ * @param {Object=} perf
  * @returns {number}
  */
-function getMainLastDataRowForWebApp_(sheet) {
-  const hintedRow = getMainLastDataRowHintForWebApp_(sheet);
+function getMainLastDataRowForWebApp_(sheet, perf) {
+  const mark = perf && createLibraryStageTimer_(perf);
+  const hintedRow = getMainLastDataRowHintForWebApp_(sheet, perf);
+  if (mark) mark('catalogHintMs');
   if (hintedRow !== null) {
     return hintedRow;
   }
 
   console.warn('データ!L2 の最終行ヒントが不正なため、従来の getLastDataRow() にフォールバックします。');
-  return getLastDataRow(sheet, CONFIG.COL.TITLE);
+  const lastRow = getLastDataRow(sheet, CONFIG.COL.TITLE);
+  if (mark) mark('catalogFallbackScanMs');
+  return lastRow;
 }
 
 /**
@@ -116,16 +129,19 @@ function getMainLastDataRowForWebApp_(sheet) {
  * - ヒント行のタイトルが空なら null
  * - ヒント行の次行にもタイトルがあるなら、ヒントが古い可能性があるため null
  * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet 目録シート
+ * @param {Object=} perf
  * @returns {number|null}
  */
-function getMainLastDataRowHintForWebApp_(sheet) {
+function getMainLastDataRowHintForWebApp_(sheet, perf) {
   try {
+    const mark = perf && createLibraryStageTimer_(perf);
     const ss = sheet.getParent();
     const dataSheet = ss.getSheetByName(CONFIG.SHEETS.DATA);
     const a1 = (CONFIG.WEBAPP && CONFIG.WEBAPP.MAIN_LAST_ROW_A1) || 'L2';
     if (!dataSheet) return null;
 
     const rawValue = dataSheet.getRange(a1).getDisplayValue();
+    if (mark) mark('catalogHintCellMs');
     const hintText = String(rawValue || '').replace(/,/g, '').trim();
     if (!hintText) return null;
     const hintedRow = Number(hintText);
@@ -143,6 +159,7 @@ function getMainLastDataRowHintForWebApp_(sheet) {
       .replace(/\u200B/g, '')
       .replace(/\uFEFF/g, '')
       .trim();
+    if (mark) mark('catalogHintTitleMs');
 
     if (!titleAtHint) return null;
 
@@ -152,6 +169,7 @@ function getMainLastDataRowHintForWebApp_(sheet) {
         .replace(/\u200B/g, '')
         .replace(/\uFEFF/g, '')
         .trim();
+      if (mark) mark('catalogHintNextMs');
 
       if (titleAtNextRow) return null;
     }
@@ -326,14 +344,19 @@ function getCachedJson_(key, perf) {
  * @param {string} key
  * @param {*} value
  * @param {number=} ttlSeconds
+ * @param {Object=} perf
  * @returns {boolean}
  */
-function putCachedJson_(key, value, ttlSeconds) {
+function putCachedJson_(key, value, ttlSeconds, perf) {
   try {
+    const mark = perf && createLibraryStageTimer_(perf);
     const cache = getLibraryCache_();
     const ttl = ttlSeconds || CACHE_CONFIG.TTL_SECONDS;
+    if (mark) mark('writeSetupMs');
     const json = JSON.stringify(value);
+    if (mark) mark('writeStringifyMs');
     const chunks = splitUtf8ByByteLimit_(json, CACHE_CONFIG.CHUNK_BYTE_LIMIT);
+    if (mark) mark('writeSplitMs');
     const chunkCount = chunks.length;
     const totalByteLength = getUtf8ByteLength_(json);
     const payload = {};
@@ -351,11 +374,27 @@ function putCachedJson_(key, value, ttlSeconds) {
       payload[`${key}:chunk:${i}`] = chunk;
     }
 
+    if (mark) mark('writePrepareChunksMs');
     clearCachedJson_(key);
+    if (mark) mark('writeClearMs');
     cache.putAll(payload, ttl);
+    if (mark) mark('writePutAllMs');
 
-    const restored = getCachedJson_(key);
-    if (JSON.stringify(restored) !== json) {
+    // Verification is part of cacheWriteMs, never part of the initial cacheReadMs.
+    const readBackPerf = perf && {};
+    const restored = getCachedJson_(key, readBackPerf);
+    if (mark) mark('writeReadBackMs');
+    const matches = JSON.stringify(restored) === json;
+    if (mark) mark('writeCompareMs');
+    if (readBackPerf) {
+      for (const field of ['cacheMetaMs', 'cacheChunksMs', 'cacheParseMs']) {
+        if (field in readBackPerf) {
+          const target = 'verify' + field.slice('cache'.length);
+          perf[target] = (perf[target] || 0) + readBackPerf[field];
+        }
+      }
+    }
+    if (!matches) {
       clearCachedJson_(key);
       throw new Error(`Cache round-trip verification failed: key=${key}`);
     }
@@ -412,6 +451,20 @@ function addWebAppPerfDuration_(perf, key, startedAt) {
   perf[key] = Math.max(0, Number(perf[key] || 0)) + duration;
 }
 
+/**
+ * Opt-in wall time between consecutive boundaries. Repeated rows and retries
+ * accumulate into fixed numeric fields. Each timer partitions one parent span,
+ * so never add children to their parent when reporting totals.
+ */
+function createLibraryStageTimer_(perf) {
+  let previous = Date.now();
+  return key => {
+    const now = Date.now();
+    perf[key] = (perf[key] || 0) + Math.max(0, now - previous);
+    previous = now;
+  };
+}
+
 function stampDatasetRevision_(dataset, revision) {
   if (!dataset || typeof dataset !== 'object') return dataset;
   dataset.datasetRevision = String(revision || '0');
@@ -431,10 +484,16 @@ function isDatasetSnapshotValidForRevision_(dataset, revision, isValid) {
   );
 }
 
-function buildRevisionStampedDataset_(buildDataset) {
+function buildRevisionStampedDataset_(buildDataset, perf) {
+  const mark = perf && createLibraryStageTimer_(perf);
+  if (perf) perf.buildAttempts = (perf.buildAttempts || 0) + 1;
   const revisionBefore = getLibraryDatasetRevision_();
-  const dataset = stampDatasetRevision_(buildDataset(), revisionBefore);
+  if (mark) mark('buildRevisionBeforeMs');
+  const built = buildDataset();
+  if (mark) mark('buildDataMs');
+  const dataset = stampDatasetRevision_(built, revisionBefore);
   const revisionAfter = getLibraryDatasetRevision_();
+  if (mark) mark('buildRevisionAfterMs');
   return {
     dataset,
     revisionBefore,
@@ -449,6 +508,7 @@ function getOrBuildCachedDataset_(cacheKey, isValid, buildDataset, perf) {
   try {
     let stepStartedAt = Date.now();
     let expectedRevision = getLibraryDatasetRevision_();
+    addWebAppPerfDuration_(perf, 'cacheInitialRevisionMs', stepStartedAt);
     const cached = getCachedJson_(cacheKey, perf);
     addWebAppPerfDuration_(perf, 'cacheReadMs', stepStartedAt);
     if (isDatasetSnapshotValidForRevision_(cached, expectedRevision, isValid)) {
@@ -457,7 +517,9 @@ function getOrBuildCachedDataset_(cacheKey, isValid, buildDataset, perf) {
     }
 
     if (perf) perf.cacheStatus = 'miss';
+    if (perf) stepStartedAt = Date.now();
     const lock = LockService.getScriptLock();
+    addWebAppPerfDuration_(perf, 'lockOpenMs', stepStartedAt);
     let locked = false;
 
     try {
@@ -470,7 +532,7 @@ function getOrBuildCachedDataset_(cacheKey, isValid, buildDataset, perf) {
         let fallbackSnapshot = null;
         for (let attempt = 0; attempt < 2; attempt++) {
           stepStartedAt = Date.now();
-          fallbackSnapshot = buildRevisionStampedDataset_(buildDataset);
+          fallbackSnapshot = buildRevisionStampedDataset_(buildDataset, perf);
           addWebAppPerfDuration_(perf, 'buildMs', stepStartedAt);
           if (fallbackSnapshot.stable) return fallbackSnapshot.dataset;
         }
@@ -478,7 +540,9 @@ function getOrBuildCachedDataset_(cacheKey, isValid, buildDataset, perf) {
         return fallbackSnapshot ? fallbackSnapshot.dataset : null;
       }
 
+      if (perf) stepStartedAt = Date.now();
       expectedRevision = getLibraryDatasetRevision_();
+      addWebAppPerfDuration_(perf, 'revisionAfterLockMs', stepStartedAt);
       stepStartedAt = Date.now();
       const cachedAfterLock = getCachedJson_(cacheKey, perf);
       addWebAppPerfDuration_(perf, 'cacheReadMs', stepStartedAt);
@@ -490,7 +554,7 @@ function getOrBuildCachedDataset_(cacheKey, isValid, buildDataset, perf) {
       let lastSnapshot = null;
       for (let attempt = 0; attempt < 2; attempt++) {
         stepStartedAt = Date.now();
-        lastSnapshot = buildRevisionStampedDataset_(buildDataset);
+        lastSnapshot = buildRevisionStampedDataset_(buildDataset, perf);
         addWebAppPerfDuration_(perf, 'buildMs', stepStartedAt);
 
         const dataset = lastSnapshot.dataset;
@@ -505,10 +569,12 @@ function getOrBuildCachedDataset_(cacheKey, isValid, buildDataset, perf) {
         }
 
         stepStartedAt = Date.now();
-        const stored = putCachedJson_(cacheKey, dataset, CACHE_CONFIG.TTL_SECONDS);
+        const stored = putCachedJson_(cacheKey, dataset, CACHE_CONFIG.TTL_SECONDS, perf);
         addWebAppPerfDuration_(perf, 'cacheWriteMs', stepStartedAt);
 
+        if (perf) stepStartedAt = Date.now();
         const revisionAfterWrite = getLibraryDatasetRevision_();
+        addWebAppPerfDuration_(perf, 'revisionAfterWriteMs', stepStartedAt);
         if (revisionAfterWrite !== lastSnapshot.revisionBefore) {
           // putCachedJson_の途中で編集された場合、後勝ちした旧データを残さない。
           clearCachedJson_(cacheKey);
@@ -524,7 +590,11 @@ function getOrBuildCachedDataset_(cacheKey, isValid, buildDataset, perf) {
       if (perf) perf.cacheStatus = 'miss-unstable-uncached';
       return lastSnapshot ? lastSnapshot.dataset : null;
     } finally {
-      if (locked) lock.releaseLock();
+      if (locked) {
+        if (perf) stepStartedAt = Date.now();
+        lock.releaseLock();
+        addWebAppPerfDuration_(perf, 'lockReleaseMs', stepStartedAt);
+      }
     }
   } finally {
     addWebAppPerfDuration_(perf, 'datasetMs', datasetStartedAt);
@@ -537,6 +607,7 @@ function getOrBuildCachedDataset_(cacheKey, isValid, buildDataset, perf) {
  * B列: 大ジャンル
  * C列: 使用可否
  *
+ * @param {Object=} perf
  * @returns {{
  *   genreToCategory: Object<string, string>,
  *   options: {
@@ -548,7 +619,8 @@ function getOrBuildCachedDataset_(cacheKey, isValid, buildDataset, perf) {
  *   }
  * }}
  */
-function getGenreMasterData_() {
+function getGenreMasterData_(perf) {
+  const mark = perf && createLibraryStageTimer_(perf);
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sheet = ss.getSheetByName(CONFIG.SHEETS.GENRE_MASTER);
   if (!sheet) {
@@ -568,6 +640,7 @@ function getGenreMasterData_() {
   }
 
   const values = sheet.getRange(2, 1, lastRow - 1, 3).getDisplayValues();
+  if (mark) mark('genreReadMs');
 
   const genreToCategory = {};
   const options = {
@@ -612,9 +685,11 @@ function getGenreMasterData_() {
 
 /**
  * 出版社候補を取得（データ!B2:B）
+ * @param {Object=} perf
  * @returns {string[]}
  */
-function getPublisherOptions_() {
+function getPublisherOptions_(perf) {
+  const mark = perf && createLibraryStageTimer_(perf);
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sheet = ss.getSheetByName(CONFIG.SHEETS.DATA);
   if (!sheet) {
@@ -626,6 +701,7 @@ function getPublisherOptions_() {
   if (lastRow < 2) return [];
 
   const values = sheet.getRange(2, 2, lastRow - 1, 1).getDisplayValues();
+  if (mark) mark('publisherReadMs');
   return values
     .map(r => String(r[0] || '').trim())
     .filter(v => v !== '');
@@ -1618,13 +1694,17 @@ function matchesSearchCriteria_(idx, criteria) {
 
 
 /** series_order is optional; read failures must propagate so incomplete orders are never cached. */
-function loadSeriesOrderValues_() {
+function loadSeriesOrderValues_(perf) {
+  const mark = perf && createLibraryStageTimer_(perf);
   const sheet = getLibrarySpreadsheet_().getSheetByName(CONFIG.SHEETS.SERIES_ORDER);
   if (!sheet) return [];
   const lastRow = sheet.getLastRow();
   const lastColumn = sheet.getLastColumn();
+  if (mark) mark('seriesOrderSetupMs');
   if (lastRow < 2 || lastColumn < 4) return [];
-  return sheet.getRange(1, 1, lastRow, lastColumn).getValues();
+  const values = sheet.getRange(1, 1, lastRow, lastColumn).getValues();
+  if (mark) mark('seriesOrderValuesMs');
+  return values;
 }
 
 function normalizeSeriesOrderNumber_(value) {
@@ -1691,15 +1771,20 @@ function applySeriesOrdersToIndex_(rows, index, values, registry) {
  * }}
  */
 function buildLibraryDataset_(perf) {
-  const rows = loadMainBookData_();
-  const genreMaster = getGenreMasterData_();
-  const publisherOptions = getPublisherOptions_();
-  const seriesRegistryStartedAt = perf ? Date.now() : 0;
+  // These consecutive stages partition buildDataMs. Nested timers distinguish
+  // sheet calls from local work without extra reads or copies of the catalogue.
+  const mark = perf && createLibraryStageTimer_(perf);
+  const rows = loadMainBookData_(perf);
+  if (mark) mark('buildCatalogMs');
+  const genreMaster = getGenreMasterData_(perf);
+  if (mark) mark('buildGenresMs');
+  const publisherOptions = getPublisherOptions_(perf);
+  if (mark) mark('buildPublishersMs');
   let seriesRegistry;
   try {
     seriesRegistry = loadSeriesRegistryLookup_(perf, false);
   } finally {
-    if (perf) addWebAppPerfDuration_(perf, 'seriesRegistryLookupMs', seriesRegistryStartedAt);
+    if (mark) mark('seriesRegistryLookupMs');
   }
   const seriesRegistryDisplayNames = new Map();
 
@@ -1710,11 +1795,13 @@ function buildLibraryDataset_(perf) {
   const genreSet = new Set();
   const releaseYearSet = new Set();
 
+  const rowMark = perf && createLibraryStageTimer_(perf);
   rows.forEach(row => {
     const title = row[CONFIG.IDX.TITLE] || '';
     const yomi = row[CONFIG.IDX.YOMIGANA] || '';
     const author = row[CONFIG.IDX.AUTHOR] || '';
     const contributors = parseBookContributors_(author);
+    if (rowMark) rowMark('rowContributorsMs');
     const rawSeriesKeyAuto = row[CONFIG.IDX.SERIES_KEY_AUTO] || '';
     const resolvedSeries = resolveSeriesRegistryKey_(rawSeriesKeyAuto, seriesRegistry);
     const seriesKeyAuto = resolvedSeries
@@ -1723,7 +1810,9 @@ function buildLibraryDataset_(perf) {
     if (resolvedSeries && String(resolvedSeries.displayName || '').trim()) {
       seriesRegistryDisplayNames.set(seriesKeyAuto, String(resolvedSeries.displayName).trim());
     }
+    if (rowMark) rowMark('rowSeriesResolveMs');
     const volume = extractVolumeNumber(title);
+    if (rowMark) rowMark('rowVolumeMs');
     const publisher = row[CONFIG.IDX.PUBLISHER] || '';
     const released = row[CONFIG.IDX.RELEASED] || '';
     const genreText = row[CONFIG.IDX.GENRE] || '';
@@ -1778,21 +1867,27 @@ function buildLibraryDataset_(perf) {
       }
     });
 
+    if (rowMark) rowMark('rowGenresMs');
     const normalizedTitle = normalizeKana(title);
     const normalizedYomi = normalizeKana(yomi);
     const normalizedAuthor = normalizeKana(author);
+    if (rowMark) rowMark('rowNormalizeMs');
     const releasedYm = normalizeReleasedYm_(released);
 
     if (releasedYm) {
       releaseYearSet.add(Math.floor(releasedYm / 100));
     }
 
+    const normalizedContributors = contributors.map(normalizeKana);
+    if (rowMark) rowMark('rowReleaseAndContributorsMs');
+    const searchKey = buildSearchKey_(title, yomi, author);
+    if (rowMark) rowMark('rowSearchKeyMs');
     index.push({
       title: normalizedTitle,
       yomi: normalizedYomi,
       author: normalizedAuthor,
-      contributors: contributors.map(normalizeKana),
-      searchKey: buildSearchKey_(title, yomi, author),
+      contributors: normalizedContributors,
+      searchKey,
       publisher: String(publisher).trim(),
       genresRaw: rawGenres,
       genres,
@@ -1813,9 +1908,14 @@ function buildLibraryDataset_(perf) {
     if (title) titleSet.add(title);
     if (yomi) yomiSet.add(yomi);
     contributors.forEach(name => authorSet.add(name));
+    if (rowMark) rowMark('rowRecordMs');
   });
+  if (mark) mark('buildIndexMs');
 
-  applySeriesOrdersToIndex_(rows, index, loadSeriesOrderValues_(), seriesRegistry);
+  const orderValues = loadSeriesOrderValues_(perf);
+  if (mark) mark('seriesOrderReadMs');
+  applySeriesOrdersToIndex_(rows, index, orderValues, seriesRegistry);
+  if (mark) mark('seriesOrderJoinMs');
 
   const seriesMaxMap = buildSeriesMaxVolumeMap_({ index });
   const seriesGroupMap = new Map();
@@ -1831,6 +1931,7 @@ function buildLibraryDataset_(perf) {
     group.indices.push(i);
     group.titles.push(rows[i] ? (rows[i][CONFIG.IDX.TITLE] || '') : '');
   });
+  if (mark) mark('seriesGroupMs');
 
   const seriesMetaMap = new Map();
   seriesGroupMap.forEach((group, key) => {
@@ -1839,7 +1940,9 @@ function buildLibraryDataset_(perf) {
       searchTitle: seriesRegistryDisplayNames.get(key) || chooseSeriesSearchTitle_(group.titles)
     });
   });
+  if (mark) mark('seriesTitlesMs');
 
+  const linkMark = perf && createLibraryStageTimer_(perf);
   index.forEach((item, i) => {
     if (!item) return;
 
@@ -1857,13 +1960,16 @@ function buildLibraryDataset_(perf) {
     item.seriesCount = seriesCount;
     item.seriesSearchTitle = seriesSearchTitle;
     item.isExtraSeries = isExtraSeries;
+    if (linkMark) linkMark('seriesAttachMs');
     item.links = buildBookSearchLinks_(
       rows[i] ? (rows[i][CONFIG.IDX.TITLE] || '') : '',
       seriesSearchTitle,
       seriesCount,
       isExtraSeries
     );
+    if (linkMark) linkMark('seriesLinksMs');
   });
+  if (mark) mark('buildSeriesDetailsMs');
 
   const sortedReleaseYears = Array.from(releaseYearSet).sort((a, b) => a - b);
   let releaseYears = [];
@@ -1876,7 +1982,7 @@ function buildLibraryDataset_(perf) {
     }
   }
 
-  return {
+  const dataset = {
     rows,
     index,
     suggest: {
@@ -1895,6 +2001,8 @@ function buildLibraryDataset_(perf) {
       releaseYears: releaseYears
     }
   };
+  if (mark) mark('buildOptionsMs');
+  return dataset;
 }
 
 
