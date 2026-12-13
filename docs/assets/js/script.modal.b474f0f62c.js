@@ -267,7 +267,10 @@ function setPopupModalOpen_(enabled) {
   const body = document.body;
   const root = document.documentElement;
   if (!body || !body.classList) return;
-  if (!enabled) resetPopupCardFlip_();
+  if (!enabled) {
+    cancelBookImageLoad_(document.getElementById('image-popup-img'));
+    resetPopupCardFlip_();
+  }
   if (!enabled && isBookLocationShelfMapOpen_()) closeBookLocationShelfMap_();
 
   if (enabled) {
@@ -1896,6 +1899,7 @@ function closeCoverFullscreen_() {
   overlay.style.removeProperty('--cover-drag-opacity');
   document.body.classList.remove('cover-fullscreen-open');
   if (img) {
+    cancelBookImageLoad_(img);
     img.removeAttribute('src');
     img.removeAttribute('role');
     img.removeAttribute('tabindex');

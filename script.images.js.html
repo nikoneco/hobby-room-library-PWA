@@ -511,24 +511,133 @@ function getBookImageLoadPlan_(book) {
   return { key, candidates };
 }
 
-const pendingCoverChecks_ = new WeakMap();
+const COVER_PREVIEW_DELAY_MS = 150;
+const COVER_SCROLL_IDLE_MS = 100;
+const bookImageLoads_ = new WeakMap();
+const queuedCoverPreviews_ = new Set();
+let coverPreviewObserver_ = null;
+let coverPreviewFrame_ = 0;
+let coverScrollUntil_ = 0;
+
+// The real image keeps its src, lazy loading, priority and load/error handlers.
+// Only visible, still-pending requests get a temporary background.
+function hideCoverPreview_(img, load) {
+  if (load.timer) window.clearTimeout(load.timer);
+  load.timer = 0;
+  queuedCoverPreviews_.delete(img);
+  if (!load.showing) return;
+  load.showing = false;
+  img.classList.remove('book-image-preview');
+  img.style.removeProperty('--book-cover-preview');
+}
+
+function stopCoverPreview_(img, load) {
+  if (load.observed) coverPreviewObserver_.unobserve(img);
+  load.observed = false;
+  hideCoverPreview_(img, load);
+}
+
+function cancelBookImageLoad_(img) {
+  const load = bookImageLoads_.get(img);
+  if (!load) return;
+  stopCoverPreview_(img, load);
+  bookImageLoads_.delete(img);
+  img.onload = img.onerror = null;
+}
+
+function scheduleCoverPreviews_() {
+  if (coverPreviewFrame_ || !queuedCoverPreviews_.size) return;
+  coverPreviewFrame_ = window.requestAnimationFrame(function drawPreviews() {
+    coverPreviewFrame_ = 0;
+    if (!queuedCoverPreviews_.size) return;
+    const delay = coverScrollUntil_ - Date.now();
+    if (delay > 0) {
+      coverPreviewFrame_ = window.setTimeout(function() {
+        coverPreviewFrame_ = 0;
+        scheduleCoverPreviews_();
+      }, delay);
+      return;
+    }
+    // Bound SVG decoding work when several rows enter the viewport together.
+    let budget = 2;
+    for (const img of queuedCoverPreviews_) {
+      queuedCoverPreviews_.delete(img);
+      const load = bookImageLoads_.get(img);
+      if (!load?.observed || !img.isConnected || img.complete) continue;
+      img.style.setProperty('--book-cover-preview', 'url("' + load.preview + '")');
+      img.classList.add('book-image-preview');
+      load.showing = true;
+      if (--budget === 0) break;
+    }
+    scheduleCoverPreviews_();
+  });
+}
+
+function observeCoverPreview_(img, load) {
+  if (!load.preview || typeof window.IntersectionObserver !== 'function') return;
+  if (!coverPreviewObserver_) {
+    window.addEventListener('scroll', function() {
+      coverScrollUntil_ = Date.now() + COVER_SCROLL_IDLE_MS;
+    }, { capture: true, passive: true });
+    coverPreviewObserver_ = new window.IntersectionObserver(function(entries) {
+      entries.forEach(entry => {
+        const target = entry.target;
+        const current = bookImageLoads_.get(target);
+        if (!current?.observed) return;
+        if (!target.isConnected) {
+          stopCoverPreview_(target, current);
+          return;
+        }
+        current.visible = entry.isIntersecting && entry.intersectionRatio >= 0.001;
+        if (!current.visible) {
+          hideCoverPreview_(target, current);
+          return;
+        }
+        // Saved covers only need visibility tracking until the index is verified.
+        if (current.checking || current.showing || current.timer) return;
+        current.timer = window.setTimeout(function() {
+          current.timer = 0;
+          if (!current.observed || !target.isConnected) return;
+          queuedCoverPreviews_.add(target);
+          scheduleCoverPreviews_();
+        }, Math.max(0, current.due - Date.now()));
+      });
+    }, { threshold: 0.001 });
+  }
+  load.observed = true;
+  coverPreviewObserver_.observe(img);
+}
 
 function setupBookImageElement_(img, book, options) {
-  // The sensitive flag itself may have changed since this index was saved.
-  // Release covers in place only if the same book and image are still shown.
-  pendingCoverChecks_.delete(img);
-  const source = savedCoverSource_(book);
-  if (source?.status === 'checking' && !isSensitiveCoverVisible_() && !isSensitiveBook_(book)) {
-    pendingCoverChecks_.set(img, book);
-    source.checked.then(function() {
-      if (source.status === 'same' && img.isConnected && pendingCoverChecks_.get(img) === book) {
-        setupBookImageElement_(img, book, options);
-      }
-    });
-  }
   const opt = options || {};
   const plan = getBookImageLoadPlan_(book);
   const candidates = plan.candidates;
+  const generated = candidates.find(item => item.generated);
+  const source = savedCoverSource_(book);
+  const checking = source?.status === 'checking' && candidates[0]?.detail === 'SavedCover';
+  const preview = (checking || candidates[0]?.label !== 'NO_IMAGE') && generated?.url;
+  const previous = bookImageLoads_.get(img);
+  // A detail refresh may reuse the same image while the cover is in flight.
+  // Do not restart the grace period or blank a visible saved-index cover.
+  const same = preview && previous?.preview === preview && previous.observed;
+  const keep = same && (previous.showing || previous.checking && previous.visible &&
+    img.classList.contains('book-image-loaded') && img.getAttribute('src') === preview);
+  const due = same ? previous.due : Date.now() + COVER_PREVIEW_DELAY_MS;
+  cancelBookImageLoad_(img);
+  const load = { preview, due, checking };
+  bookImageLoads_.set(img, load);
+  // The sensitive flag itself may have changed since this index was saved.
+  // Release covers in place only if the same book and image are still shown.
+  if (checking) {
+    source.checked.then(function() {
+      if (bookImageLoads_.get(img) !== load) return;
+      if (source.status === 'same' && img.isConnected) {
+        setupBookImageElement_(img, book, options);
+      } else {
+        stopCoverPreview_(img, load);
+      }
+    });
+  }
   const track = Boolean(opt.track);
   const trackKey = opt.trackKey || '';
   const trackRunId = IMAGE_LOAD_STATS_RUN_ID;
@@ -539,7 +648,7 @@ function setupBookImageElement_(img, book, options) {
   let currentIndex = -1;
   let settled = false;
 
-  img.classList.remove('book-image-loaded');
+  img.classList.remove('book-image-loaded', 'book-image-preview-kept');
   img.classList.remove('book-image-generated-cover');
   img.classList.add('book-image-loading');
   img.loading = loading;
@@ -557,10 +666,12 @@ function setupBookImageElement_(img, book, options) {
   function settleCurrentCandidate() {
     if (settled) return;
     settled = true;
+    const current = candidates[currentIndex];
+    if (load.showing && current?.generated) img.classList.add('book-image-preview-kept');
+    if (!checking) stopCoverPreview_(img, load);
     img.classList.remove('book-image-loading');
     img.classList.add('book-image-loaded');
 
-    const current = candidates[currentIndex];
     if (current && current.label !== 'NO_IMAGE' && img.naturalWidth > 0 &&
         !(img.naturalWidth === 50 && img.naturalHeight === 71)) {
       bookImageResolvedUrls_.delete(plan.key);
@@ -573,7 +684,7 @@ function setupBookImageElement_(img, book, options) {
     if (track && current?.detail === 'SavedCover' && source?.status === 'checking') {
       // A confirmed cover will settle the same tracking key after validation.
       source.checked.then(function() {
-        if (source.status !== 'same' && pendingCoverChecks_.get(img) === book) {
+        if (source.status !== 'same' && bookImageLoads_.get(img) === load) {
           recordImageLoadResult_(trackKey, current, trackRunId);
         }
       });
@@ -601,10 +712,12 @@ function setupBookImageElement_(img, book, options) {
   }
 
   img.onerror = function() {
+    if (bookImageLoads_.get(img) !== load) return;
     moveNextCandidate();
   };
 
   img.onload = function() {
+    if (bookImageLoads_.get(img) !== load) return;
     const current = candidates[currentIndex];
 
     if (!current) {
@@ -626,6 +739,12 @@ function setupBookImageElement_(img, book, options) {
   };
 
   setCandidate(0);
+  if (keep) {
+    img.style.setProperty('--book-cover-preview', 'url("' + preview + '")');
+    img.classList.add('book-image-preview');
+    load.showing = true;
+  }
+  observeCoverPreview_(img, load);
 }
 
 function prefetchBookCoverImage_(book) {

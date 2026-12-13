@@ -19,8 +19,10 @@ function harness() {
     const classes = new Set();
     const assignments = [];
     return {
-      classes, assignments, naturalWidth: 0, naturalHeight: 0,
-      classList: { add: name => classes.add(name), remove: name => classes.delete(name) },
+      classes, assignments, naturalWidth: 0, naturalHeight: 0, isConnected: true,
+      classList: { add: name => classes.add(name), remove: (...names) => names.forEach(name => classes.delete(name)), contains: name => classes.has(name) },
+      style: { setProperty(key, value) { this[key] = value; }, removeProperty(key) { delete this[key]; } },
+      getAttribute(name) { return this[name]; },
       setAttribute() {},
       set src(value) { this.currentSrc = value; assignments.push(value); },
       get src() { return this.currentSrc; },
@@ -30,6 +32,138 @@ function harness() {
   return { context, read, image };
 }
 const svg = url => decodeURIComponent(url.split(',').slice(1).join(','));
+
+function previewHarness() {
+  const h = harness();
+  const timers = new Map(), frames = [], observed = new Set();
+  let now = 0, id = 0, notify, scroll;
+  h.context.Date = { now: () => now };
+  Object.assign(h.context.window, {
+    addEventListener(name, cb, options) {
+      assert.equal(name, 'scroll');
+      assert(options.capture && options.passive, 'also observe horizontal shelf scrolling');
+      scroll = cb;
+    },
+    IntersectionObserver: class {
+      constructor(cb) { notify = cb; }
+      observe(img) { observed.add(img); }
+      unobserve(img) { observed.delete(img); }
+    },
+    requestAnimationFrame(cb) { frames.push(cb); return ++id; },
+    setTimeout(cb, delay) { timers.set(++id, { cb, due: now + delay }); return id; },
+    clearTimeout(key) { timers.delete(key); }
+  });
+  return Object.assign(h, {
+    observed, scroll: () => scroll(),
+    visible(target, shown = true) {
+      notify([{ target, isIntersecting: shown, intersectionRatio: Number(shown) }]);
+    },
+    tick(ms) {
+      now += ms;
+      for (const [key, timer] of timers) {
+        if (timer.due <= now) { timers.delete(key); timer.cb(); }
+      }
+      frames.splice(0).forEach(cb => cb());
+    }
+  });
+}
+
+const pending = img => img.classes.has('book-image-preview');
+const sample = { title: '星の本', isbn: '9784757564510', fallbackImg: 'https://example.test/extra' };
+{
+  const { context: c, read, image, visible, tick, observed } = previewHarness();
+  const img = image();
+  let settled = 0;
+  c.resetImageLoadStats_([sample]);
+  c.setupBookImageElement_(img, sample, { track: true, trackKey: 'slow', onSettled() { settled++; } });
+  assert.match(img.src, /^https:\/\/hanmoto/, 'request starts without waiting for visibility');
+  visible(img);
+  tick(149);
+  assert(!pending(img));
+  tick(1);
+  assert(pending(img) && img.classes.has('book-image-loading'));
+  assert.equal(img.assignments.length, 1, 'preview must not replace or restart the real request');
+  assert.equal(settled, 0);
+  assert.equal(read('IMAGE_LOAD_STATS.settledKeys.size'), 0);
+  img.load(50, 71);
+  assert(pending(img) && img.src === sample.fallbackImg, 'keep the preview while trying another source');
+  img.load();
+  assert.equal(settled, 1);
+  assert.equal(read('IMAGE_LOAD_STATS.loaded'), 1);
+  assert(!pending(img) && !observed.size && !img.style['--book-cover-preview']);
+}
+{
+  const { context: c, image, visible, tick, scroll, observed } = previewHarness();
+  const imgs = Array.from({ length: 5 }, () => image());
+  for (const img of imgs) c.setupBookImageElement_(img, sample);
+  tick(500);
+  assert(!imgs.some(pending), 'offscreen images do not draw temporary covers');
+  imgs.forEach(img => visible(img));
+  scroll(); tick(60); scroll(); tick(95);
+  assert(!imgs.some(pending), 'do not decode previews while scrolling');
+  visible(imgs[4], false);
+  imgs[3].isConnected = false;
+  tick(5);
+  assert.equal(imgs.filter(pending).length, 2, 'spread visible decodes over frames');
+  tick(16);
+  assert.equal(imgs.filter(pending).length, 3);
+  visible(imgs[0], false);
+  assert(!pending(imgs[0]));
+  visible(imgs[0]); tick(1);
+  assert(pending(imgs[0]), 'an already slow request can resume on reentry');
+  const hidden = image();
+  c.setupBookImageElement_(hidden, { ...sample, isSensitive: true });
+  assert(!observed.has(hidden));
+  assert.equal(hidden.src, c.NO_IMAGE_URL);
+}
+{
+  const { context: c, image, visible, tick, observed } = previewHarness();
+  const img = image();
+  c.setupBookImageElement_(img, sample);
+  visible(img); tick(100); img.load(); tick(100);
+  assert(!pending(img) && !observed.size, 'fast responses skip the preview');
+  c.setupBookImageElement_(img, sample);
+  visible(img); tick(151);
+  const lateLoad = img.onload, lateError = img.onerror;
+  c.setupBookImageElement_(img, { ...sample, title: '月の本', isbn: '9784098501809' });
+  visible(img); tick(100);
+  lateLoad(); lateError();
+  assert(!pending(img) && img.classes.has('book-image-loading'));
+  tick(50);
+  assert(decodeURIComponent(img.style['--book-cover-preview']).includes('月の本'));
+  img.onerror(); img.onerror(); img.load();
+  assert(!pending(img) && img.classes.has('book-image-generated-cover'));
+  assert(img.classes.has('book-image-preview-kept'), 'permanent fallback should not flash again');
+  c.setupBookImageElement_(img, sample);
+  visible(img); tick(100); c.cancelBookImageLoad_(img); tick(200);
+  assert(!pending(img) && !observed.size, 'closing a reused modal invalidates its timer');
+}
+
+{
+  const { context: c, image, visible, tick, observed } = previewHarness();
+  const callbacks = [];
+  const source = { status: 'checking', checked: { then(fn) { callbacks.push(fn); } } };
+  c.savedSearchSources_ = new WeakMap([[sample, source]]);
+  const inside = image(), outside = image();
+  for (const img of [inside, outside]) {
+    c.setupBookImageElement_(img, sample);
+    img.load();
+    visible(img, img === inside);
+  }
+  tick(400);
+  assert(!pending(inside) && !pending(outside));
+  source.status = 'same';
+  c.savedSearchSources_.delete(sample);
+  callbacks.forEach(fn => fn());
+  assert.match(inside.src, /^https:\/\/hanmoto/);
+  assert(pending(inside), 'keep the already visible saved cover during verification handoff');
+  tick(200);
+  assert(!pending(outside), 'do not paint saved covers again offscreen');
+  visible(outside); tick(16);
+  assert(pending(outside));
+  inside.load(); outside.load();
+  assert.equal(observed.size, 0);
+}
 
 for (const outcome of ['same', 'unconfirmed']) {
   const { context: c, read, image } = harness();
@@ -121,7 +255,7 @@ for (const outcome of ['same', 'unconfirmed']) {
   let settled = 0;
   c.setupBookImageElement_(img, book, { track: true, trackKey: 'real', onSettled() { settled += 1; } });
   const primary = img.src;
-  assert.equal(img.assignments.length, 1, 'no generated preview while a real image is pending');
+  assert.equal(img.assignments.length, 1, 'the real candidate owns the image request');
   assert(!img.classes.has('book-image-generated-cover'));
   img.load(50, 71);
   assert.equal(img.src, book.fallbackImg, 'small server dummy continues to fallback');

@@ -1,6 +1,6 @@
-const CACHE_NAME = "shumi-library-pwa-ebc1a722ecc5";
+const CACHE_NAME = "shumi-library-pwa-4be83c27b214";
 const CACHE_PREFIX = 'shumi-library-pwa-';
-const SHELL_REVISION = "bf1589aadd";
+const SHELL_REVISION = "b926300deb";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -9,7 +9,7 @@ const APP_SHELL = [
   "./assets/css/style.legacy-core.169ac30bc3.css",
   "./assets/css/style.legacy-modal.fa9316721b.css",
   "./assets/css/style.shelf.6cc01d0ac3.css",
-  "./assets/css/style.modern-core.94c6fc3809.css",
+  "./assets/css/style.modern-core.095f289d93.css",
   "./assets/css/style.modern-modal.b31916a70e.css",
   "./assets/css/style.modern-shelf.ea7536e5b8.css",
   "./assets/css/style.responsive.2e04482fbc.css",
@@ -23,11 +23,11 @@ const APP_SHELL = [
   "./assets/js/pwa-client.js",
   "./assets/js/pwa-client.9f2387e859.js",
   "./assets/js/script.state.be1f377967.js",
-  "./assets/js/script.images.ea5477ac59.js",
+  "./assets/js/script.images.16347d1ff4.js",
   "./assets/js/script.search.fbbf608934.js",
   "./assets/js/script.render.0642c34961.js",
   "./assets/js/script.shelf.6a9f7e3ed4.js",
-  "./assets/js/script.modal.4be8dcd884.js",
+  "./assets/js/script.modal.b474f0f62c.js",
   "./assets/js/script.boot.032fd118ff.js",
   "./assets/icons/icon-lantern-192.png",
   "./assets/icons/icon-lantern-512.png",

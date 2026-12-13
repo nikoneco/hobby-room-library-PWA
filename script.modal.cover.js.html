@@ -23,6 +23,7 @@ function closeCoverFullscreen_() {
   overlay.style.removeProperty('--cover-drag-opacity');
   document.body.classList.remove('cover-fullscreen-open');
   if (img) {
+    cancelBookImageLoad_(img);
     img.removeAttribute('src');
     img.removeAttribute('role');
     img.removeAttribute('tabindex');

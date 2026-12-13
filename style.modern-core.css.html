@@ -1963,7 +1963,25 @@ button.quick-browse-chip:focus-visible {
 .shelf-book-cover.book-image-loading,
 #image-popup-img.book-image-loading,
 #cover-fullscreen-img.book-image-loading {
-  opacity: 0.18;
+  opacity: 0;
+}
+
+/* Reserve the cover slot before the network supplies intrinsic dimensions. */
+.book-cover.book-image-loading,
+#image-popup-img.book-image-loading,
+#cover-fullscreen-img.book-image-loading {
+  aspect-ratio: 300 / 430;
+}
+#image-popup-img.book-image-loading { height: 430px; }
+#cover-fullscreen-img.book-image-loading { height: 86vh; }
+
+/* Keep the original img and its accessible name, focus and native lazy load. */
+img.book-image-loading.book-image-preview {
+  background: transparent var(--book-cover-preview) center / contain no-repeat !important;
+  object-position: -10000px -10000px;
+  color: transparent;
+  font-size: 0;
+  opacity: 1 !important;
 }
 
 .book-cover.book-image-loaded,
@@ -1971,8 +1989,10 @@ button.quick-browse-chip:focus-visible {
 .shelf-book-cover.book-image-loaded,
 #image-popup-img.book-image-loaded,
 #cover-fullscreen-img.book-image-loaded {
-  animation: book-image-reveal 220ms ease-out both;
+  animation: book-image-reveal 200ms ease-out both;
 }
+
+img.book-image-preview-kept.book-image-loaded { animation: none !important; }
 
 @keyframes book-image-reveal {
   from {
