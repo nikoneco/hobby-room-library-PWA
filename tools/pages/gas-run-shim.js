@@ -324,6 +324,21 @@
   let localIndexPersistenceState = 'unknown';
   let localIndexLastAcquisitionId = 0;
   let localIndexCurrentDownloadAcquisitionId = 0;
+  let startupSync = { phase: 'loading', saved: false, done: false };
+
+  function hasSearchSnapshot_() {
+    return Boolean(localIndexPayload && String(localIndexPayload.revision || '').trim());
+  }
+
+  // Keep only the first refresh for the startup notice. The client can attach
+  // after storage has opened, or before the load event starts the refresh.
+  function reportStartupSync_(phase, done = false) {
+    if (startupSync.done) return;
+    startupSync = { phase, saved: hasSearchSnapshot_(), done };
+    if (typeof document.dispatchEvent === 'function' && typeof window.CustomEvent === 'function') {
+      document.dispatchEvent(new window.CustomEvent('shumi-library-startup-sync', { detail: startupSync }));
+    }
+  }
 
   function normalizeKanaLocal_(value) {
     return String(value || '').normalize('NFKC').toLowerCase()
@@ -628,7 +643,24 @@
         sourceCount: localIndexRecords.length,
         revision: localIndexPayload.revision
       });
-      if (typeof successHandler === 'function') successHandler(result, { source: 'local', perf: perf, token: perfToken });
+      const info = { source: 'local', perf: perf, token: perfToken };
+      // Decide at delivery, including the direct offline path. Losing the
+      // connection mid-download cannot turn known-old records into fresh ones.
+      if (opt.acceptsSavedSearch && hasSearchSnapshot_() && localIndexFreshnessState !== 'fresh' &&
+          (localIndexKnownOutdated || localIndexRefreshPromise)) {
+        const acquisition = localIndexLastAcquisitionId;
+        info.savedSearch = {
+          checked: localIndexRefreshPromise || Promise.resolve(),
+          state: function() {
+            if (localIndexFreshnessState !== 'fresh') return 'unconfirmed';
+            return acquisition === localIndexLastAcquisitionId ? 'same' : 'updated';
+          },
+          searchAgain: function() {
+            return methodName === 'searchBooksSimple' ? searchLocalSimple_(args[0]) : searchLocalAdvanced_(args);
+          }
+        };
+      }
+      if (typeof successHandler === 'function') successHandler(result, info);
     }, 0);
     return function() {
       window.clearTimeout(localTimer);
@@ -679,10 +711,12 @@
     // Only the results screen can display a labelled snapshot. Counts, series,
     // shelves and ordinary API callers still require a confirmed index online.
     function canShowSaved_() {
-      return options && options.acceptsSavedSearch && options.acceptsSavedSearch() && !remoteStarted &&
-        localIndexPayload && String(localIndexPayload.revision || '').trim() &&
-        !localIndexKnownOutdated && !localIndexForceDownloadRequested &&
-        localIndexRefreshPromise && localIndexRefreshPhase !== 'downloading' &&
+      if (!options || !options.acceptsSavedSearch || !options.acceptsSavedSearch() || remoteStarted ||
+          !hasSearchSnapshot_() || !localIndexRefreshPromise) return false;
+      // Even a known-old snapshot can serve an explicitly labelled, provisional
+      // search while its replacement is in flight. Never validate it on failure.
+      if (localIndexRefreshPhase === 'downloading') return true;
+      return !localIndexKnownOutdated && !localIndexForceDownloadRequested &&
         (localIndexFreshnessState === 'unchecked' || localIndexFreshnessState === 'checking');
     }
 
@@ -693,23 +727,10 @@
       invokeLocal_(methodName, args, function(result, info) {
         // The timer may have crossed a revision change, a manual download or
         // a failed check. Never report an unconfirmed result as current.
-        if (!canHandleLocally_(methodName, args)) {
-          if (!canShowSaved_()) {
-            localQueued = false;
-            if (!localIndexRefreshPromise) startRemoteSearch_();
-            return;
-          }
-          const acquisition = localIndexLastAcquisitionId;
-          info.savedSearch = {
-            checked: localIndexRefreshPromise,
-            state: function() {
-              if (localIndexFreshnessState !== 'fresh') return 'unconfirmed';
-              return acquisition === localIndexLastAcquisitionId ? 'same' : 'updated';
-            },
-            searchAgain: function() {
-              return methodName === 'searchBooksSimple' ? searchLocalSimple_(args[0]) : searchLocalAdvanced_(args);
-            }
-          };
+        if (!canHandleLocally_(methodName, args) && !canShowSaved_()) {
+          localQueued = false;
+          if (!localIndexRefreshPromise) startRemoteSearch_();
+          return;
         }
         finishSuccess_(result, false, info);
       }, failureHandler, function() {
@@ -1238,6 +1259,7 @@
     if (!localIndexPayload) initialIndexDownloadStartedAt = Date.now();
     localIndexForceDownloadRequested = false;
     localIndexRefreshPhase = 'downloading';
+    reportStartupSync_('downloading');
     localIndexCurrentDownloadAcquisitionId = 0;
     return downloadAndActivateLocalIndex_();
   }
@@ -1281,6 +1303,7 @@
           return startLocalIndexDownload_();
         }
 
+        reportStartupSync_('checking');
         let revision = String(knownRevision || '').trim();
         if (!revision) {
           const revisionPayload = await invokeRemotePromise_('getLibraryDatasetRevisionForPwa_', [], {
@@ -1317,6 +1340,9 @@
         localIndexRefreshPromise = null;
         localIndexRefreshPhase = 'idle';
         localIndexForceDownloadRequested = false;
+        reportStartupSync_(localIndexFreshnessState === 'fresh'
+          ? (localIndexLastAcquisitionId ? 'updated' : 'unchanged')
+          : localIndexFreshnessState, true);
       });
     return localIndexRefreshPromise;
   }
@@ -1340,6 +1366,7 @@
   }
 
   window.ShumiLibraryLocalIndex = {
+    getStartupSync: function() { return startupSync; },
     isSupported: function() { return Boolean(window.indexedDB); },
     isReady: function() { return Boolean(localIndexPayload); },
     isInitialDownloadPending: isInitialDownloadPending_,

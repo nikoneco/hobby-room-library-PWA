@@ -1199,6 +1199,59 @@
     state.render();
   }
 
+  function bindStartupIndexNotice_() {
+    const manager = window.ShumiLibraryLocalIndex;
+    const notice = document.getElementById('pwaIndexNotice');
+    if (!notice || !manager || !manager.getStartupSync) return;
+    const title = document.getElementById('pwaIndexTitle');
+    const hint = document.getElementById('pwaIndexHint');
+    const eventName = 'shumi-library-startup-sync';
+    let elapsed = false;
+    let showTimer;
+
+    function dismiss() {
+      notice.classList.add('is-leaving');
+      window.setTimeout(function() { notice.hidden = true; }, 180);
+    }
+
+    function render() {
+      const { phase, saved, done } = manager.getStartupSync();
+      const failed = phase === 'failed';
+      if (done) {
+        document.removeEventListener(eventName, render);
+        window.clearTimeout(showTimer);
+        if (phase === 'unchanged' || phase === 'offline' || (notice.hidden && !failed)) {
+          if (!notice.hidden) dismiss();
+          return;
+        }
+      } else if (!elapsed) {
+        return;
+      }
+
+      const labels = {
+        loading: '蔵書を準備中',
+        checking: '蔵書の更新を確認中',
+        downloading: saved ? '最新の蔵書を取得中' : '蔵書データを取得中',
+        updated: '蔵書を更新しました',
+        failed: saved ? '更新できませんでした' : '取得できませんでした'
+      };
+      title.textContent = labels[phase];
+      hint.textContent = failed
+        ? (saved ? '保存分は残っています' : '通信をご確認ください')
+        : (!done && saved ? '保存分で検索できます' : '');
+      notice.dataset.phase = phase;
+      notice.hidden = false;
+      if (done) window.setTimeout(dismiss, failed ? 3500 : 1500);
+    }
+
+    document.addEventListener(eventName, render);
+    showTimer = window.setTimeout(function() {
+      elapsed = true;
+      render();
+    }, Math.max(0, 500 - window.performance.now()));
+    if (manager.getStartupSync().done) render();
+  }
+
   function bindLocalIndexRefresh_() {
     const button = document.getElementById('pwaUpdateLocalIndex');
     const status = document.getElementById('pwaLocalIndexUpdateStatus');
@@ -1449,6 +1502,7 @@
     shellNeedsRecovery = !isShellHealthy_();
     notifyShellReady_();
     bindSettingsPanel_();
+    bindStartupIndexNotice_();
     syncOnlineState_();
     window.setTimeout(showIosInstallHint_, 3500);
 

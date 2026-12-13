@@ -131,6 +131,115 @@ body.sandbox-redesign.pwa-shell {
   --pwa-warm-2: var(--night-accent-strong);
 }
 
+/* Use the existing space above search, then the wordmark slot on results.
+   The message never changes the form's position or captures a tap. */
+#pwaIndexNotice {
+  position: absolute;
+  z-index: 1;
+  inset: 10px 72px auto 16px;
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr);
+  column-gap: 10px;
+  align-content: center;
+  width: auto;
+  max-width: 304px;
+  height: 48px;
+  box-sizing: border-box;
+  padding: 4px 12px 6px;
+  border: 1px solid var(--night-line);
+  border-radius: 10px;
+  background: var(--night-panel-strong);
+  color: var(--night-text);
+  text-align: left;
+  line-height: 1.35;
+  pointer-events: none;
+  overflow: hidden;
+  transition: opacity 180ms ease;
+}
+#pwaIndexNotice[hidden],
+#searchContainer.shelf-immersive-active #pwaIndexNotice { display: none; }
+#pwaIndexNotice.is-leaving { opacity: 0; }
+.index-notice-icon {
+  grid-row: 1 / 3;
+  align-self: center;
+  color: var(--night-accent);
+}
+#pwaIndexTitle { font-size: 14px; font-weight: 600; }
+#pwaIndexHint { color: var(--night-muted); font-size: 12px; }
+#pwaIndexHint:empty { display: none; }
+.index-notice-track {
+  position: absolute;
+  inset: auto 0 0;
+  height: 2px;
+  background: var(--night-line);
+  overflow: hidden;
+}
+.index-notice-track::after {
+  content: "";
+  display: block;
+  height: 100%;
+  background: var(--night-accent);
+}
+#pwaIndexNotice:is([data-phase="loading"], [data-phase="checking"], [data-phase="downloading"]) .index-notice-track::after {
+  width: 36%;
+  animation: index-notice-travel 1.45s ease-in-out infinite;
+}
+@keyframes index-notice-travel {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(280%); }
+}
+#pwaIndexNotice[data-phase="failed"] .index-notice-track { display: none; }
+#searchContainer.shrink:not(.shelf-immersive-active) #pwaIndexNotice:not([hidden]) + .preview-brand {
+  width: 40px;
+  grid-template-columns: 40px;
+  justify-content: start;
+}
+#searchContainer.shrink:not(.shelf-immersive-active) #pwaIndexNotice:not([hidden]) + .preview-brand .preview-brand-copy,
+#searchContainer.shrink .index-notice-icon { display: none; }
+#searchContainer.shrink #pwaIndexNotice {
+  inset: 12px 72px auto 68px;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 0 0 4px;
+  height: 44px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+#searchContainer.shrink #pwaIndexTitle { font-size: 13px; }
+@media (min-width: 761px) {
+  #searchContainer.centered #pwaIndexNotice { inset-inline: 0; margin-inline: auto; }
+  #searchContainer.shrink #pwaIndexNotice {
+    grid-area: brand;
+    inset: 0 0 auto 50px;
+  }
+  #searchContainer.shrink #pwaIndexTitle { font-size: 12px; }
+  #searchContainer.shrink #pwaIndexHint { font-size: 11px; }
+}
+@media (max-width: 760px) {
+  #searchContainer.shrink.compact #pwaIndexNotice { display: none; }
+}
+/* Keep a long saved-result count from squeezing the query down to one glyph. */
+@media (min-width: 761px) and (max-width: 1024px) {
+  #searchContainer.shrink #searchStatusArea.is-result {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #searchContainer.shrink .is-result #searchStatusChips { flex-basis: 100%; }
+  #searchContainer.shrink .is-result #searchStatusCount {
+    white-space: normal;
+    padding-right: 0;
+    border-right: 0;
+  }
+  #searchContainer.shrink .is-result #searchStatusLibrarianNote { grid-column: 1; }
+}
+body.pwa-quiet-motion #pwaIndexNotice { transition: none; }
+body.pwa-quiet-motion #pwaIndexNotice .index-notice-track::after { animation: none; }
+@media (prefers-reduced-motion: reduce) {
+  #pwaIndexNotice { transition: none; }
+  #pwaIndexNotice .index-notice-track::after { animation: none !important; }
+}
+
 .pwa-network-banner {
   position: fixed;
   left: max(12px, env(safe-area-inset-left));

@@ -692,7 +692,7 @@ async function checkSavedSearch() {
     if (mode !== 'manual') next.revision = 'new-revision';
     const h = createSearchRaceHarness({ payload, stored, readDelay: 25, routes: {
       libraryRevision: { delay: 800, data: { revision: mode === 'same' ? payload.revision : next.revision } },
-      localIndex: { delay: 500, data: next, error: mode === 'failed' }
+      localIndex: { delay: 1000, data: next, error: mode === 'failed' }
     } });
     const manager = h.window.ShumiLibraryLocalIndex;
     const results = [];
@@ -712,20 +712,128 @@ async function checkSavedSearch() {
     if (mode === 'manual') manager.forceRefresh();
     await h.clock.advance(810);
     assert(!h.requests.some(r => r.api.startsWith('search')), 'no redundant GAS search behind the saved results');
-    if (mode === 'failed') {
+    if (mode !== 'same') {
       run.withSuccessHandler(receive).searchBooksSimple('推しの子');
+      run.withSuccessHandler(receive).searchBooksAdvanced('推しの子');
       await h.clock.advance(1);
-      assert(results.length === 2, 'a known outdated index cannot start another snapshot');
+      assert(results.length === 4 && results.slice(2).every(r =>
+        r.books.length === 2 && r.saved && r.saved.checked === results[0].saved.checked),
+        'ongoing download serves both labelled searches without waiting or revalidating');
+      assert(manager.countMatches([]) === null && !manager.getCompleteSeriesBooks('推しの子'),
+        'an obsolete snapshot never authorizes counts or the complete series');
     }
-    await h.clock.advance(600);
+    await h.clock.advance(1100);
     await results[0].saved.checked;
     const expected = mode === 'same' ? 'same' : mode === 'failed' ? 'unconfirmed' : 'updated';
-    assert(results.slice(0, 2).every(r => r.saved.state() === expected), 'check result for ' + mode);
-    assert(results.length === (mode === 'failed' ? 3 : 2), 'only one delivery per foreground query');
+    assert(results.every(r => r.saved.state() === expected), 'check result for ' + mode);
+    assert(results.length === (mode === 'same' ? 2 : 4), 'only one delivery per foreground query');
+    assert(!h.requests.some(r => r.api.startsWith('search')), 'the snapshot did not launch an extra remote search');
     if (expected === 'updated') {
       assert(results.every(r => r.saved.searchAgain().length === 3), 'refresh reuses the submitted query against new records');
     }
-    if (mode === 'failed') assert(!results[2].saved, 'known mismatch uses server fallback after failure');
+    if (mode === 'failed') {
+      run.withSuccessHandler(receive).searchBooksSimple('推しの子');
+      await h.clock.advance(300);
+      assert(results.length === 5 && !results[4].saved, 'after failed replacement a known mismatch still uses server fallback');
+    }
+  }
+}
+
+async function checkSnapshotDisconnects() {
+  for (const cut of ['before', 'queued', 'after', 'recover', 'offline-start']) {
+    const payload = createPayload();
+    const next = appendFixtureBook(createPayload(), 'New arrival');
+    next.revision = 'new-revision';
+    const h = createSearchRaceHarness({ payload, stored: { key: 'active', schemaVersion: 7, payload }, routes: {
+      libraryRevision: { delay: 20, data: { revision: next.revision } },
+      localIndex: { delay: 400, data: next, error: cut !== 'recover' }
+    } });
+    const results = [];
+    const receive = (books, info) => results.push({ books, saved: info.savedSearch });
+    receive.acceptsSavedSearch = () => true;
+    const search = () => h.window.google.script.run.withSuccessHandler(receive).searchBooksSimple('推しの子');
+    if (cut === 'offline-start') h.setOnline(false);
+    h.fireLoad();
+    await flushMicrotasks();
+    await h.clock.advance(30);
+    if (cut === 'before' || cut === 'recover') h.setOnline(false);
+    search();
+    if (cut === 'queued') h.setOnline(false);
+    await h.clock.advance(1);
+    assert(results.length === 1 && results[0].books.length === 2, 'immediate offline results ' + cut);
+    if (cut === 'offline-start') {
+      assert(!results[0].saved && !h.requests.length, 'normal offline startup uses the available library');
+      continue;
+    }
+    const saved = results[0].saved;
+    assert(saved && saved.checked, 'a network drop cannot remove the provisional label: ' + cut);
+    h.setOnline(cut === 'recover');
+    await h.clock.advance(400);
+    await saved.checked;
+    if (cut === 'recover') {
+      assert(saved.state() === 'updated' && saved.searchAgain().length === 3, 'replacement still reaches the search');
+    } else {
+      assert(saved.state() === 'unconfirmed', 'failed downloads cannot confirm older records');
+      search();
+      await h.clock.advance(1);
+      assert(results[1].saved?.state() === 'unconfirmed', 'known-old offline records remain labelled');
+    }
+    assert(!h.requests.some(r => r.api.startsWith('search')), 'no redundant remote search after disconnection');
+  }
+}
+
+async function checkStartupNotice() {
+  const client = require('./page-sources').readPage('pwa-client.js');
+  const bind = client.slice(client.indexOf('function bindStartupIndexNotice_()'), client.indexOf('function bindLocalIndexRefresh_()'));
+  for (const mode of ['fast', 'same', 'new', 'changed', 'failed', 'first-failure', 'offline']) {
+    const first = mode === 'new' || mode === 'first-failure';
+    const payload = createPayload();
+    const h = createSearchRaceHarness({
+      stored: first ? null : { key: 'active', schemaVersion: 7, payload },
+      routes: {
+        libraryRevision: { delay: mode === 'fast' ? 100 : 700,
+          data: { revision: ['same', 'fast'].includes(mode) ? payload.revision : 'changed' } },
+        localIndex: { delay: 900, error: mode === 'failed' || mode === 'first-failure' }
+      }
+    });
+    const classes = new Set();
+    const banner = { hidden: true, dataset: {}, classList: { add: name => classes.add(name) } };
+    const elements = { pwaIndexNotice: banner, pwaIndexTitle: {}, pwaIndexHint: {} };
+    const phase = () => banner.dataset.phase;
+    h.window.performance = { now: h.clock.now };
+    h.document.getElementById = id => elements[id];
+    if (mode === 'offline') h.setOnline(false);
+    vm.runInNewContext(bind + '\nbindStartupIndexNotice_();', { window: h.window, document: h.document });
+    h.fireLoad();
+    await flushMicrotasks();
+    await h.clock.advance(499);
+    assert(banner.hidden, 'no startup flash ' + mode);
+    await h.clock.advance(1);
+    if (mode === 'fast' || mode === 'offline') {
+      assert(banner.hidden, 'do not announce a completed check or offline state twice');
+    } else {
+      assert(!banner.hidden && phase() === (first ? 'downloading' : 'checking'), 'correct startup state ' + mode);
+      assert(first === !elements.pwaIndexHint.textContent, 'only stored books qualify for the saved search hint');
+      await h.clock.advance(200);
+      if (mode === 'same') {
+        assert(classes.has('is-leaving') && phase() === 'checking', 'unchanged fades without a success tip');
+      } else {
+        assert(phase() === 'downloading', 'show the real download stage');
+        await h.clock.advance(first ? 200 : 900);
+        const error = mode === 'failed' || mode === 'first-failure';
+        assert(phase() === (error ? 'failed' : 'updated'), 'finish state ' + mode);
+        if (error) assert(first !== elements.pwaIndexHint.textContent.includes('保存分'), 'no nonexistent backup claimed');
+        await h.clock.advance((error ? 3500 : 1500) - 1);
+        assert(!classes.size, 'completion remains readable');
+        await h.clock.advance(1);
+        assert(classes.has('is-leaving'), 'fade after dwell');
+      }
+    }
+    await h.clock.advance(200);
+    assert(banner.hidden, 'notification dismissed');
+    h.window.ShumiLibraryLocalIndex.checkForUpdates();
+    await h.clock.advance(1000);
+    assert(banner.hidden, 'a later background refresh never reopens the startup notice');
   }
 }
 
@@ -908,6 +1016,8 @@ async function checkSeriesOrderSchemaUpgrade() {
   await checkOutOfOrderIndexPersistenceKeepsLatest();
   await checkFreshRevisionWinsBeforeRemoteSearch();
   await checkSavedSearch();
+  await checkSnapshotDisconnects();
+  await checkStartupNotice();
   await checkFirstDownloadSearchBackup();
   await checkDownloadedIndexWinsLateRemote(false);
   await checkDownloadedIndexWinsLateRemote(true);

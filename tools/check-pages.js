@@ -91,6 +91,11 @@ assert(index.includes('width="33" height="33" fill="none" stroke="currentColor"'
 assert(!index.includes('assets/logo.png'), 'hidden legacy logo is not loaded on startup');
 assert(index.includes('id="pwaSettingsButton"'), 'static index includes PWA settings button');
 assert(index.includes('id="pwaSettingsPanel"'), 'static index includes PWA settings panel');
+assert(index.includes('id="pwaIndexNotice" role="status" aria-live="polite" aria-atomic="true" hidden') &&
+  index.includes('id="pwaIndexTitle"') && index.includes('id="pwaIndexHint"') &&
+  pwaClientForMenu.includes('bindStartupIndexNotice_();'), 'accessible sync notice is wired into the PWA header');
+assert(pwaCssForMenu.includes('index-notice-travel') && pwaCssForMenu.includes('body.pwa-quiet-motion #pwaIndexNotice'),
+  'startup activity indicator honors the app motion preference');
 assert(index.includes('id="detailMedia"'), 'static index includes the series media filter');
 assert(index.includes('aria-label="メニューを開く"'), 'static index labels the top-right control as a menu');
 assert(index.includes('id="pwaSeriesStatusEntry"'), 'static menu includes the series status entry');

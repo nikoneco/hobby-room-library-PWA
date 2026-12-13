@@ -25,8 +25,8 @@
   <link rel="stylesheet" href="./assets/css/style.responsive.2e04482fbc.css">
   <link rel="stylesheet" href="./assets/css/style.night-library.2baa6422ad.css">
   <link rel="stylesheet" href="./assets/css/tokens.3be63e18df.css">
-  <link rel="stylesheet" href="./assets/css/pwa.a52e463f0f.css">
-  <meta name="pwa-shell-revision" content="b926300deb">
+  <link rel="stylesheet" href="./assets/css/pwa.f6dbf1ee5b.css">
+  <meta name="pwa-shell-revision" content="53464a8aa8">
 </head>
 <body class="sandbox-redesign pwa-theme-shikon">
   <div id="pwaNetworkBanner" class="pwa-network-banner" role="status" aria-live="polite" hidden></div>
@@ -118,6 +118,14 @@
     </div>
   </section>
   <div id="searchContainer" class="search-container centered">
+    <div id="pwaIndexNotice" role="status" aria-live="polite" aria-atomic="true" hidden>
+      <svg class="index-notice-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 6C9 4 6 4 2 4v14c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2Zm0 0v14"/>
+      </svg>
+      <span id="pwaIndexTitle"></span>
+      <span id="pwaIndexHint"></span>
+      <span class="index-notice-track" aria-hidden="true"></span>
+    </div>
     <button type="button" id="appBrandResetBtn" class="preview-brand" data-action="reset-search" aria-label="検索をリセットして最初に戻る">
       <span class="preview-brand-mark" aria-hidden="true">
         <span class="app-brand-default-mark">
@@ -436,8 +444,8 @@
     <img id="cover-fullscreen-img" src="" alt="表紙の拡大画像">
     <div id="cover-fullscreen-caption"></div>
   </div>
-  <script src="./assets/js/gas-run-shim.a22f7cf9d5.js"></script>
-  <script src="./assets/js/pwa-client.9f2387e859.js"></script>
+  <script src="./assets/js/gas-run-shim.3dfdabf312.js"></script>
+  <script src="./assets/js/pwa-client.bbee24893b.js"></script>
   <script src="./assets/js/script.state.be1f377967.js"></script>
   <script src="./assets/js/script.images.16347d1ff4.js"></script>
   <script src="./assets/js/script.search.fbbf608934.js"></script>

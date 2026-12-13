@@ -265,6 +265,18 @@ function buildStaticIndex() {
     /(<span class="app-brand-default-mark">\s*)<svg /,
     '$1<svg width="33" height="33" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" '
   );
+  source = source.replace(
+    '<div id="searchContainer" class="search-container centered">',
+    `$&
+    <div id="pwaIndexNotice" role="status" aria-live="polite" aria-atomic="true" hidden>
+      <svg class="index-notice-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 6C9 4 6 4 2 4v14c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2Zm0 0v14"/>
+      </svg>
+      <span id="pwaIndexTitle"></span>
+      <span id="pwaIndexHint"></span>
+      <span class="index-notice-track" aria-hidden="true"></span>
+    </div>`
+  );
   const revision = shortHash(source);
   return source.replace('</head>', `  <meta name="pwa-shell-revision" content="${revision}">\n</head>`);
 }
