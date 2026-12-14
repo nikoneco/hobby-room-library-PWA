@@ -5,7 +5,8 @@ const LIBRARY_MODE_FORMAT_FORMULA_ = '=AND($A$1="ISBN入力モード",N("shumiLi
 const LIBRARY_MODE_COMMANDS_ = ['ISBN入力モード', '入力モード終了', 'Filter初期化'];
 
 function onOpen() {
-  SpreadsheetApp.getUi().createMenu('図書館')
+  const ui = SpreadsheetApp.getUi();
+  ui.createMenu('図書館')
     .addItem('ISBN入力モード', 'startLibraryInputFromMenu_')
     .addItem('新刊登録後処理', 'enrichNewBooksAfterImport')
     .addItem('入力モード終了', 'finishLibraryInputFromMenu_')
@@ -13,6 +14,11 @@ function onOpen() {
     .addSeparator()
     .addItem('自動同期の状態を確認', 'inspectLibraryEditQueue_')
     .addItem('自動同期を復旧', 'recoverLibraryEditQueue_')
+    .addSeparator()
+    .addSubMenu(ui.createMenu('性能計測')
+      .addItem('並び順を比較（全範囲から）', 'profileSeriesOrderFullFirst_')
+      .addItem('並び順を比較（範囲確認から）', 'profileSeriesOrderCheckedFirst_')
+      .addItem('蔵書データの作成時間を測る', 'profileUncachedLibraryBuild_'))
     .addToUi();
 }
 

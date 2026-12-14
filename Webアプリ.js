@@ -1707,6 +1707,41 @@ function loadSeriesOrderValues_(perf) {
   return values;
 }
 
+// Preserve the original row and column offsets. A short prefix is sufficient
+// only when no remaining row can provide another UUID for an active block.
+function readCheckedSeriesOrders_(sheet, lastRow, width, perf) {
+  const prefix = 128;
+  const mark = perf && createLibraryStageTimer_(perf);
+  const read = height => {
+    const values = sheet.getRange(1, 1, height, width).getValues();
+    if (perf) perf.orderCellsRead = (perf.orderCellsRead || 0) + height * width;
+    return values;
+  };
+  if (lastRow <= prefix || lastRow * width < 10000) return read(lastRow);
+  const values = read(prefix);
+  if (mark) mark('orderPrefixMs');
+  const tailHeight = lastRow - prefix;
+  const empty = sheet.getRange(prefix + 1, 1, tailHeight, width).isBlank();
+  if (mark) mark('orderBlankMs');
+  if (empty) return values;
+
+  // Formula output in the display columns can extend to the bottom. Only
+  // columns C, F, I, ... contain the UUIDs used by applySeriesOrdersToIndex_.
+  let checks = 0;
+  for (let c = 2; c + 1 < width; c += 3) {
+    if (!String(values[1][c] || '').trim()) continue;
+    if (checks >= 12 || !sheet.getRange(prefix + 1, c + 1, tailHeight, 1).isBlank()) {
+      if (mark) mark('orderCheckIdsMs');
+      const full = read(lastRow);
+      if (mark) mark('orderFallbackMs');
+      return full;
+    }
+    checks++;
+  }
+  if (mark) mark('orderCheckIdsMs');
+  return values;
+}
+
 function normalizeSeriesOrderNumber_(value) {
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
   if (typeof value !== 'string') return null;

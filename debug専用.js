@@ -865,6 +865,95 @@ function dbgKoboCleanText_(value) {
 
 
 
+// Bound spreadsheet menu only. Never log cell contents, mutate a revision,
+// acquire a build lock or read/write the shared dataset cache.
+function profileSeriesOrderFullFirst_() {
+  return profileSeriesOrderReads_(false);
+}
+
+function profileSeriesOrderCheckedFirst_() {
+  return profileSeriesOrderReads_(true);
+}
+
+function profileSeriesOrderReads_(checkedFirst) {
+  const ui = SpreadsheetApp.getUi();
+  const before = getLibraryDatasetRevision_();
+  const start = Date.now();
+  const sheet = getLibrarySpreadsheet_().getSheetByName(CONFIG.SHEETS.SERIES_ORDER);
+  if (!sheet) return ui.alert('series_order シートが見つかりません。');
+  const rows = sheet.getLastRow();
+  const cols = sheet.getLastColumn();
+  const setupMs = Date.now() - start;
+  if (rows < 2 || cols < 4) return ui.alert('比較できる並び順の範囲がありません。');
+  const timings = {};
+  function run(checked) {
+    const t = Date.now();
+    const values = checked ? readCheckedSeriesOrders_(sheet, rows, cols, timings)
+      : sheet.getRange(1, 1, rows, cols).getValues();
+    timings[checked ? 'checkedMs' : 'fullMs'] = Date.now() - t;
+    return values;
+  }
+  const first = run(checkedFirst);
+  const second = run(!checkedFirst);
+  const full = checkedFirst ? second : first;
+  const checked = checkedFirst ? first : second;
+  const after = getLibraryDatasetRevision_();
+  const stable = before !== 'unavailable' && before === after;
+  const inputs = values => {
+    const entries = [];
+    for (let c = 2; c + 1 < cols; c += 3) {
+      const id = String(values[1][c] || '').trim();
+      if (!id) continue;
+      for (let r = 2; r < values.length; r++) {
+        const uuid = normalizeBookUuid_(values[r][c]);
+        const order = normalizeSeriesOrderNumber_(values[r][c + 1]);
+        if (uuid && order !== null) entries.push([c, r, id, uuid, order]);
+      }
+    }
+    return entries;
+  };
+  const expected = inputs(full);
+  const equal = JSON.stringify(expected) === JSON.stringify(inputs(checked));
+  const result = { checkedFirst, rows, cols, setupMs, timings, entries: expected.length, equal, stable };
+  console.log(JSON.stringify(result));
+  ui.alert('シリーズの並び順を比較', [
+    checkedFirst ? '範囲確認から実行' : '全範囲から実行',
+    rows + ' 行 × ' + cols + ' 列　範囲取得 ' + setupMs + ' ms',
+    '全範囲　' + timings.fullMs + ' ms（' + rows * cols + ' セル）',
+    '範囲確認あり　' + timings.checkedMs + ' ms（' + timings.orderCellsRead + ' セル取得）',
+    '先頭 ' + (timings.orderPrefixMs || 0) + '／空欄確認 ' + (timings.orderBlankMs || 0) +
+      '／ID確認 ' + (timings.orderCheckIdsMs || 0) + '／再取得 ' + (timings.orderFallbackMs || 0) + ' ms',
+    !stable ? '版の確認不可または変更あり。再計測してください。' :
+      (equal ? '一致' : '不一致') + '（全範囲の並び順 ' + expected.length + ' 件）',
+    '同一実行内の比較です。逆順でも計測できます。'
+  ].join('\n'), ui.ButtonSet.OK);
+  return result;
+}
+
+function profileUncachedLibraryBuild_() {
+  const ui = SpreadsheetApp.getUi();
+  const before = getLibraryDatasetRevision_();
+  const perf = {};
+  const t = Date.now();
+  const dataset = buildLibraryDataset_(perf);
+  const ms = Date.now() - t;
+  const stable = before !== 'unavailable' && before === getLibraryDatasetRevision_();
+  const valid = isLibraryDatasetValid_(dataset);
+  const ordered = dataset.index.filter(book => Number.isFinite(book.seriesOrder)).length;
+  const result = { ms, stable, valid, books: dataset.rows.length, ordered, perf };
+  console.log(JSON.stringify(result));
+  ui.alert('蔵書データの作成時間', [
+    '共有キャッシュの読み書きなし　' + ms + ' ms',
+    '蔵書 ' + result.books + ' 冊／並び順の適用 ' + ordered + ' 冊',
+    '目録 ' + perf.buildCatalogMs + '／シリーズ台帳 ' + perf.seriesRegistryLookupMs + ' ms',
+    '並び順の取得 ' + perf.seriesOrderReadMs + ' ms（準備 ' + perf.seriesOrderSetupMs +
+      '／読み取り ' + perf.seriesOrderValuesMs + ' ms）',
+    '並び順の照合 ' + perf.seriesOrderJoinMs + ' ms',
+    stable && valid ? 'データ検査済み・版一致' : 'データまたは版の確認に失敗。再計測してください。'
+  ].join('\n'), ui.ButtonSet.OK);
+  return result;
+}
+
 function debugLibraryDatasetSize_() {
   const t0 = Date.now();
   const dataset = buildLibraryDataset_();
