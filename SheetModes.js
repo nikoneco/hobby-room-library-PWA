@@ -18,6 +18,12 @@ function onOpen() {
     .addSubMenu(ui.createMenu('性能計測')
       .addItem('並び順を比較（全範囲から）', 'profileSeriesOrderFullFirst_')
       .addItem('並び順を比較（範囲確認から）', 'profileSeriesOrderCheckedFirst_')
+      .addSeparator()
+      .addItem('目録比較（現行から）', 'profileCatalogCurrentFirst_')
+      .addItem('目録比較（一括検証から）', 'profileCatalogBatchFirst_')
+      .addItem('目録比較（全行から）', 'profileCatalogFullFirst_')
+      .addItem('目録比較（データ先行から）', 'profileCatalogDataFirst_')
+      .addSeparator()
       .addItem('蔵書データの作成時間を測る', 'profileUncachedLibraryBuild_'))
     .addToUi();
 }

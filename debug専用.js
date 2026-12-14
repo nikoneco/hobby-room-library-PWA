@@ -931,6 +931,125 @@ function profileSeriesOrderReads_(checkedFirst) {
   return result;
 }
 
+// 各方式が各位置に1回ずつ、直前の方式との組み合わせも1回ずつになる順番。
+// 同一実行中の読み取り再利用を避けたい場合は、各回の先頭同士を比較する。
+function profileCatalogCurrentFirst_() {
+  return profileCatalogReads_(['current', 'batch', 'data', 'full']);
+}
+
+function profileCatalogBatchFirst_() {
+  return profileCatalogReads_(['batch', 'full', 'current', 'data']);
+}
+
+function profileCatalogFullFirst_() {
+  return profileCatalogReads_(['full', 'data', 'batch', 'current']);
+}
+
+function profileCatalogDataFirst_() {
+  return profileCatalogReads_(['data', 'current', 'full', 'batch']);
+}
+
+function profileCatalogReads_(order) {
+  const ui = SpreadsheetApp.getUi();
+  const labels = { current: '現行', batch: '一括検証', full: '全行', data: 'データ先行' };
+  const cols = (CONFIG.COL.WEBAPP_MAX || CONFIG.COL.SERIES_KEY_AUTO) - CONFIG.COL.TITLE + 1;
+  const before = getLibraryDatasetRevision_();
+  const samples = {};
+  const timings = order.map(mode => {
+    const perf = {};
+    const start = Date.now();
+    if (mode === 'data') {
+      // 最初のシート取得の待ち時間が移るだけかを調べる。先行分も合計に含める。
+      const data = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.SHEETS.DATA);
+      perf.dataFirstMs = Date.now() - start;
+      if (!data) throw new Error('先行取得するデータシートが見つかりません。');
+    }
+    samples[mode] = mode === 'current' || mode === 'data'
+      ? loadMainBookData_(perf)
+      : readCatalogForProfile_(mode === 'batch', cols, perf);
+    return { mode, ms: Date.now() - start, perf };
+  });
+  const after = getLibraryDatasetRevision_();
+  const stable = before !== 'unavailable' && before === after;
+  // 時間外に行の順番と全列の表示値を照合する。セルの中身は返却・記録しない。
+  const expected = samples.current;
+  const equal = order.every(mode => samples[mode].length === expected.length &&
+    samples[mode].every((row, i) => row.length === cols && row.every((v, j) => v === expected[i][j])));
+  const result = { timings, books: expected.length, cols, equal, stable };
+  console.log(JSON.stringify(result));
+  const lines = timings.map(({mode, ms, perf}, i) => {
+    const setup = (perf.catalogOpenMs || 0) + (perf.catalogSheetMs || 0);
+    const read = (perf.catalogRangeMs || 0) + (perf.catalogDisplayValuesMs || 0);
+    return (i + 1) + '. ' + labels[mode] + ' ' + ms + ' ms（' +
+      [perf.dataFirstMs || 0, setup, perf.catalogLastRowMs || 0, read].join('／') + '）' +
+      (perf.catalogFallbackScanMs != null ? ' 列走査あり' : '');
+  });
+  lines.unshift('合計（データ先行／目録準備／行確認／範囲読取）単位 ms');
+  lines.push((equal ? '全方式一致' : '不一致') + '（現行 ' + expected.length + ' 冊 × ' + cols + ' 列）',
+    stable ? '版一致' : '版の変更または確認不可。再計測してください。',
+    '別の実行と比べるときは先頭の結果を使ってください。');
+  ui.alert('目録の読み込み比較', lines.join('\n'), ui.ButtonSet.OK);
+  return result;
+}
+
+// 一括検証はヒントの次行まで、全行方式はシートの末尾までを一度に読む。
+function readCatalogForProfile_(batch, cols, perf) {
+  const mark = createLibraryStageTimer_(perf);
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  mark('catalogOpenMs');
+  const sheet = ss.getSheetByName(CONFIG.SHEETS.MAIN);
+  mark('catalogSheetMs');
+  if (!sheet) throw new Error('目録シートが見つかりません。');
+  const max = sheet.getMaxRows();
+  let hint = null;
+  if (batch) {
+    try {
+      const data = ss.getSheetByName(CONFIG.SHEETS.DATA);
+      const a1 = (CONFIG.WEBAPP && CONFIG.WEBAPP.MAIN_LAST_ROW_A1) || 'L2';
+      const raw = data && data.getRange(a1).getDisplayValue();
+      const n = Math.floor(Number(String(raw || '').replace(/,/g, '').trim()));
+      if (n >= 2 && n <= max) hint = n;
+      if (n === 1 && sheet.getLastRow() <= 1) hint = 1;
+    } catch (e) {
+      // ヒントだけが取得できない場合は現行と同じタイトル列走査に戻す。
+      hint = null;
+    }
+  }
+  mark('catalogLastRowMs');
+  const hasTitle = row => String(row[CONFIG.IDX.TITLE] || '')
+    .replace(/\u00A0/g, ' ').replace(/[\u200B\uFEFF]/g, '').trim() !== '';
+  function fetchRows(last) {
+    if (last <= 1) return [];
+    const range = sheet.getRange(2, CONFIG.COL.TITLE, last - 1, cols);
+    mark('catalogRangeMs');
+    const values = range.getDisplayValues();
+    mark('catalogDisplayValuesMs');
+    return values;
+  }
+  if (hint === 1 || max <= 1) return [];
+  let values;
+  if (!batch) {
+    values = fetchRows(max);
+  } else {
+    if (hint !== null) {
+      values = fetchRows(Math.min(hint + 1, max));
+      if (!hasTitle(values[hint - 2]) || (hint < max && hasTitle(values[hint - 1]))) {
+        hint = null;
+      }
+      mark('catalogLastRowMs');
+    }
+    if (hint === null) {
+      const last = getLastDataRow(sheet, CONFIG.COL.TITLE);
+      mark('catalogFallbackScanMs');
+      perf.catalogLastRowMs += perf.catalogFallbackScanMs;
+      values = fetchRows(last);
+    }
+  }
+  const rows = values.filter(hasTitle);
+  mark('catalogFilterMs');
+  return rows;
+}
+
 function profileUncachedLibraryBuild_() {
   const ui = SpreadsheetApp.getUi();
   const before = getLibraryDatasetRevision_();
