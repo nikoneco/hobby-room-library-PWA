@@ -92,18 +92,26 @@ function isSeriesRegistryExtraClassification_(genres, media, canonicalKey) {
  * A:Kは互換性のため完全一致を要求し、L/Mは2列揃った場合だけ有効化する。
  */
 function getSeriesRegistryMasterColumnCount_(masterSheet) {
-  const legacyHeaders = SERIES_REGISTRY_CONFIG_.LEGACY_MASTER_HEADERS;
-  const fullHeaders = SERIES_REGISTRY_CONFIG_.MASTER_HEADERS;
+  const width = seriesRegistryReadWidth_(masterSheet);
+  const header = masterSheet.getRange(1, 1, 1, width).getDisplayValues()[0];
+  return validateSeriesRegistryHeader_(header);
+}
+
+function seriesRegistryReadWidth_(masterSheet) {
   const maxColumns = Number(masterSheet.getMaxColumns());
-  if (maxColumns < legacyHeaders.length) {
+  if (maxColumns < SERIES_REGISTRY_CONFIG_.LEGACY_MASTER_HEADERS.length) {
     throw new Error('series_master_v2 does not have enough columns');
   }
-  const readColumns = Math.min(maxColumns, fullHeaders.length);
-  const actual = masterSheet.getRange(1, 1, 1, readColumns).getDisplayValues()[0];
+  return Math.min(maxColumns, SERIES_REGISTRY_CONFIG_.MASTER_HEADERS.length);
+}
+
+function validateSeriesRegistryHeader_(actual) {
+  const legacyHeaders = SERIES_REGISTRY_CONFIG_.LEGACY_MASTER_HEADERS;
+  const fullHeaders = SERIES_REGISTRY_CONFIG_.MASTER_HEADERS;
   if (actual.slice(0, legacyHeaders.length).join('\u0000') !== legacyHeaders.join('\u0000')) {
     throw new Error('series_master_v2 headers do not match');
   }
-  if (readColumns < fullHeaders.length) {
+  if (actual.length < fullHeaders.length) {
     if (actual.slice(legacyHeaders.length).some(Boolean)) {
       throw new Error('series_master_v2 media headers do not match');
     }
@@ -536,23 +544,38 @@ function loadSeriesRegistryLookup_(perf, includeCatalogUsage) {
 
   const masterLastRow = Math.max(1, Number(masterSheet.getLastRow()) || getLastDataRow(masterSheet, 1));
   if (setup) setup('registryMasterLastRowMs');
-  const aliasLastRow = Math.max(1, Number(aliasSheet.getLastRow()) || getLastDataRow(aliasSheet, 1));
-  if (setup) setup('registryAliasLastRowMs');
-  const masterColumnCount = getSeriesRegistryMasterColumnCount_(masterSheet);
-  if (setup) setup('registryHeadersMs');
-  if (mark) mark('registrySetupMs');
-  const masterRows = masterLastRow >= 2
-    ? masterSheet.getRange(
-        2,
-        1,
-        masterLastRow - 1,
-        masterColumnCount
-      ).getDisplayValues()
-    : [];
-  if (mark) mark('registryMasterReadMs');
-  const aliasSheetRows = aliasLastRow >= 2
-    ? aliasSheet.getRange(2, 1, aliasLastRow - 1, 6).getDisplayValues()
-    : [];
+  let masterColumnCount, masterRows, aliasSheetRows;
+  if (includeCatalogUsage === false) {
+    // Search only. The master read now includes header validation. Keep the
+    // skipped timers available to profilers, including across build retries.
+    if (perf) {
+      perf.registryAliasLastRowMs = perf.registryAliasLastRowMs || 0;
+      perf.registryHeadersMs = perf.registryHeadersMs || 0;
+    }
+    if (mark) mark('registrySetupMs');
+    const width = seriesRegistryReadWidth_(masterSheet);
+    const block = masterSheet.getRange(1, 1, masterLastRow, width).getDisplayValues();
+    masterColumnCount = validateSeriesRegistryHeader_(block[0]);
+    masterRows = block.slice(1);
+    if (masterColumnCount < width) masterRows = masterRows.map(row => row.slice(0, masterColumnCount));
+    if (mark) mark('registryMasterReadMs');
+    aliasSheetRows = readSearchColumns_(aliasSheet, 'A2:B');
+    if (perf) perf.registryAliasColumns = 2;
+  } else {
+    // Import, merge and maintenance use all six raw alias cells and row numbers.
+    const aliasLastRow = Math.max(1, Number(aliasSheet.getLastRow()) || getLastDataRow(aliasSheet, 1));
+    if (setup) setup('registryAliasLastRowMs');
+    masterColumnCount = getSeriesRegistryMasterColumnCount_(masterSheet);
+    if (setup) setup('registryHeadersMs');
+    if (mark) mark('registrySetupMs');
+    masterRows = masterLastRow >= 2
+      ? masterSheet.getRange(2, 1, masterLastRow - 1, masterColumnCount).getDisplayValues()
+      : [];
+    if (mark) mark('registryMasterReadMs');
+    aliasSheetRows = aliasLastRow >= 2
+      ? aliasSheet.getRange(2, 1, aliasLastRow - 1, 6).getDisplayValues()
+      : [];
+  }
   if (mark) mark('registryAliasReadMs');
 
   const masterById = new Map();

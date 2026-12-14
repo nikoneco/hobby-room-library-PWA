@@ -715,6 +715,17 @@ function getOrBuildCachedDataset_(cacheKey, isValid, buildDataset, perf, onMiss)
   }
 }
 
+// Read through gaps and formula results without a separate getLastRow().
+// A grid reduced to just its header may not accept a range starting at row 2.
+function readSearchColumns_(sheet, a1) {
+  try {
+    return sheet.getRange(a1).getDisplayValues();
+  } catch (error) {
+    if (sheet.getMaxRows() === 1) return [];
+    throw error;
+  }
+}
+
 /**
  * genre_master からジャンル分類マスタを構築
  * A列: 小ジャンル
@@ -745,16 +756,9 @@ function getGenreMasterData_(perf) {
     };
   }
 
-  const lastRow = sheet.getLastRow();
-  if (lastRow <= 1) {
-    return {
-      genreToCategory: {},
-      options: { story: [], theme: [], mood: [], status: [], media: [] }
-    };
-  }
-
-  const values = sheet.getRange(2, 1, lastRow - 1, 3).getDisplayValues();
+  const values = readSearchColumns_(sheet, 'A2:C');
   if (mark) mark('genreReadMs');
+  if (perf) perf.genreRowsRead = values.length;
 
   const genreToCategory = {};
   const options = {
@@ -811,11 +815,9 @@ function getPublisherOptions_(perf) {
     return [];
   }
 
-  const lastRow = sheet.getLastRow();
-  if (lastRow < 2) return [];
-
-  const values = sheet.getRange(2, 2, lastRow - 1, 1).getDisplayValues();
+  const values = readSearchColumns_(sheet, 'B2:B');
   if (mark) mark('publisherReadMs');
+  if (perf) perf.publisherRowsRead = values.length;
   return values
     .map(r => String(r[0] || '').trim())
     .filter(v => v !== '');

@@ -13,11 +13,24 @@ function registryFixture(after){
  const row=(id,name,key,status='ACTIVE')=>[id,name,'冒険','','','','','',''+status,'',key,'漫画',''];
  const masters=[row('series-1','Fixture Series','fixture'),row('series-2','Other Series','other'),row('merged','Merged','merged','MERGED'),row('dup','Duplicate','duplicate'),row('dup','Duplicate Again','duplicate-again')];
  const aliases=[['fixture','series-1'],['ambiguous','series-1'],['ambiguous','series-2'],['other','series-2'],['merged','merged'],['dangling','absent']];
- const sheet=(rows,isMaster)=>({getLastRow:()=>rows.length+1,getLastColumn:()=>isMaster?13:6,getMaxColumns:()=>isMaster?13:6,getRange:(r,c,n,w)=>({getDisplayValues:()=>{if(isMaster)masterReads++;else aliasReads++;return r===1?[vm.runInContext('SERIES_REGISTRY_CONFIG_.MASTER_HEADERS',x)]:rows.map(v=>Array.from({length:w},(_,i)=>v[c-1+i]||''));}})});
+ const headers=Array.from(vm.runInContext('SERIES_REGISTRY_CONFIG_.MASTER_HEADERS',x));
+ const calls=[];
+ const sheet=(rows,isMaster)=>({
+  getLastRow:()=>{calls.push(isMaster?'masterLast':'aliasLast');return rows.length+1;},
+  getLastColumn:()=>isMaster?headers.length:6,getMaxColumns:()=>isMaster?headers.length:6,
+  getRange:(r,c,n,w)=>({getDisplayValues:()=>{
+   calls.push([isMaster?'master':'alias',r,c,n,w].filter(v=>v!==undefined));
+   if(isMaster)masterReads++;else aliasReads++;
+   if(typeof r==='string'){
+    assert(!isMaster);assert.equal(r,'A2:B');r=2;c=1;n=rows.length;w=2;
+   }
+   return [headers,...rows].slice(r-1,r-1+n).map(v=>Array.from({length:w},(_,i)=>v[c-1+i]||''));
+  }})
+ });
  const master=sheet(masters,true),alias=sheet(aliases,false);
  x.isSeriesRegistryV2Active_=()=>true;x.getLibrarySpreadsheet_=()=>({getSheetByName:name=>name==='series_master_v2'?master:alias});
  x.readSeriesRegistryCatalogUsage_=()=>{usageCalls++;return {complete:true,refsBySeriesId:new Map([['series-1',2]])};};
- return {x,blobCalls,get usageCalls(){return usageCalls;},get reads(){return{masterReads,aliasReads};}};
+ return {x,blobCalls,calls,headers,masters,aliases,get usageCalls(){return usageCalls;},get reads(){return{masterReads,aliasReads};}};
 }
 function datasetFixture(after,perf){
  const r=registryFixture(after),x=r.x;
@@ -51,7 +64,58 @@ test('6MB cache-like JSON retains exact chunks metadata and uses no Blob convers
 test('default and explicit true registry lookup retain catalog write-validation usage',()=>{
  for(const flag of [undefined,true]){const a=registryFixture(true);const lookup=a.x.loadSeriesRegistryLookup_(undefined,flag);assert.equal(a.usageCalls,1);assert(lookup.catalogUsage.complete);assert.equal(lookup.catalogUsage.refsBySeriesId.get('series-1'),2);}
 });
-test('web registry opt-out removes only catalog scan and retains resolution ambiguity safety',()=>{
+test('search reads the master once and only two alias columns, preserving gaps and late keys',()=>{
+ const a=registryFixture(true),p={};
+ a.masters.splice(1,0,[]);
+ a.aliases.push([],['late','series-2','manual','stored signature','7','2026']);
+ const fast=a.x.loadSeriesRegistryLookup_(p,false);
+ assert.deepEqual(a.calls,['masterLast',['master',1,1,7,13],['alias','A2:B']]);
+ assert.equal(p.registryAliasColumns,2);
+ assert.equal(fast.masterById.get('series-2').row,4);
+ assert.equal(fast.aliasByKey.get('late').row,9);
+ assert.equal(fast.allAliasRows.at(-1).rawRow.length,2);
+ a.calls.length=0;
+ const full=a.x.loadSeriesRegistryLookup_();
+ assert.deepEqual(a.calls,['masterLast','aliasLast',['master',1,1,1,13],['master',2,1,6,13],['alias',2,1,8,6]]);
+ assert.deepEqual(Array.from(full.allAliasRows.at(-1).rawRow),a.aliases.at(-1));
+ for(const key of ['fixture','late','other','merged','ambiguous','dangling','absent']){
+  assert.deepEqual(a.x.resolveSeriesRegistryKey_(key,fast),a.x.resolveSeriesRegistryKey_(key,full));
+ }
+});
+test('search and edit paths agree on valid legacy widths and reject broken headers',()=>{
+ for(const flag of [false,true])for(const width of [11,12,13]){
+  const a=registryFixture(true),load=()=>a.x.loadSeriesRegistryLookup_(null,flag);
+  a.headers.length=width;
+  if(width>11){a.headers[11]='';if(width===13)a.headers[12]='';}
+  const legacy=load();
+  assert.equal(legacy.masterColumnCount,11);
+  assert.equal(legacy.masterById.get('series-1').rawRow.length,11);
+  assert.deepEqual(Array.from(legacy.masterById.get('series-1').media),['','']);
+  if(width>11){a.headers[11]='J-媒体1';assert.throws(load,/media headers/);}
+  a.headers[10]='wrong';assert.throws(load,/headers do not match/);
+  a.headers.length=10;assert.throws(load,/not have enough/);
+ }
+});
+test('search options read open ranges and keep late, enabled and duplicate display values',()=>{
+ const {x}=context(true),perf={},calls=[];
+ const data={genre_master:[['first','題材','YES'],[],['disabled','題材','FALSE'],['last','媒体','有効']],
+  'データ':[['first'],[' '],['first '],[],[' last ']]};
+ x.SpreadsheetApp={getActiveSpreadsheet:()=>({getSheetByName:name=>({
+  getRange:a1=>({getDisplayValues:()=>{calls.push([name,a1]);return data[name];}})
+ })})};
+ const g=x.getGenreMasterData_(perf);
+ assert.deepEqual(Array.from(g.options.theme),['first']);
+ assert.deepEqual(Array.from(g.options.media),['last']);
+ assert(!g.genreToCategory.disabled);
+ assert.deepEqual(Array.from(x.getPublisherOptions_(perf)),['first','first','last']);
+ assert.deepEqual(calls,[['genre_master','A2:C'],['データ','B2:B']]);
+ assert.equal(perf.genreRowsRead,4);assert.equal(perf.publisherRowsRead,5);
+ const broken={getRange(){throw Error('read failed');},getMaxRows:()=>1};
+ assert.deepEqual(Array.from(x.readSearchColumns_(broken,'A2:B')),[]);
+ broken.getMaxRows=()=>20;
+ assert.throws(()=>x.readSearchColumns_(broken,'A2:B'),/read failed/);
+});
+test('web registry opt-out retains resolution ambiguity safety',()=>{
  const a=registryFixture(true),perf={};const lookup=a.x.loadSeriesRegistryLookup_(perf,false);assert.equal(a.usageCalls,0);assert(!('catalogUsage'in lookup));assert.equal(a.x.resolveSeriesRegistryKey_('fixture',lookup).seriesId,'series-1');assert.equal(a.x.resolveSeriesRegistryKey_('ambiguous',lookup),null);assert.equal(a.x.resolveSeriesRegistryKey_('dangling',lookup),null);assert.equal(a.x.resolveSeriesRegistryKey_('unregistered',lookup),null);assert.equal(perf.seriesCatalogUsageMs,0);assert.equal(perf.seriesCatalogLastRowMs,0);assert.equal(perf.seriesCatalogColumnsMs,0);assert(a.reads.masterReads>0&&a.reads.aliasReads>0);
 });
 test('web dataset retains registry metadata unregistered aliases media and immutable order',()=>{
