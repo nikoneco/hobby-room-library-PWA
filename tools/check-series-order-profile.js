@@ -43,9 +43,15 @@ const sheet = {
         return Array.from({length:h}, (_,i) => Array.from({length:w},
           (_,j) => cells.get((r+i-1)*width+c+j-1) ?? ''));
       },
-      isBlank() {
-        return ![...cells.keys()].some(k => Math.floor(k/width) >= r-1 && Math.floor(k/width) < r+h-1 &&
-          k%width >= c-1 && k%width < c+w-1);
+      createTextFinder(pattern) {
+        return {
+          useRegularExpression(flag) { assert(flag); return this; },
+          matchFormulaText() { return this; },
+          findNext() {
+            return [...cells].some(([k,v]) => Math.floor(k/width) >= r-1 && Math.floor(k/width) < r+h-1 &&
+              k%width >= c-1 && k%width < c+w-1 && new RegExp(pattern).test(String(v))) ? {} : null;
+          }
+        };
       }
     };
   }
@@ -54,7 +60,30 @@ server.getLibrarySpreadsheet_ = () => ({ getSheetByName: n => n === 'series_orde
 server.getLibraryDatasetRevision_ = () => 'r';
 const read = () => server.readCheckedSeriesOrders_(sheet, height, width, {});
 assert.equal(read().length, 128);
-put(9095, 2, 'display-only');
+const perf = {};
+assert.equal(server.loadSeriesOrderValues_(perf).length, 128);
+assert.equal(perf.orderCellsRead, 4736);
+assert.equal(perf.orderCellsAvailable, 336515);
+assert(Number.isFinite(perf.orderTailMs) && Number.isFinite(perf.orderFetchMs));
+function withProbe(findNext) {
+  return {getRange(r, c, h, w) {
+    if (r === 1) return sheet.getRange(r, c, h, w);
+    assert.deepEqual([r, c, h, w], [129, 1, height-128, width]);
+    return {createTextFinder: () => ({useRegularExpression() {return this;},
+      matchFormulaText: formula => ({findNext: () => findNext(formula)})})};
+  }};
+}
+for (const probe of [flag => flag ? {} : null, flag => flag ? null : {}, () => undefined]) {
+  assert.equal(server.readCheckedSeriesOrders_(withProbe(probe), height, width).length, height);
+}
+const failed = {};
+assert.equal(server.readCheckedSeriesOrders_(withProbe(() => {throw Error('service');}),
+  height, width, failed).length, height);
+assert.equal(failed.orderProbeFailures, 1);
+assert.throws(() => server.readCheckedSeriesOrders_({getRange: () => {throw Error('values');}},
+  height, width, {}), /values/);
+assert.equal(server.readCheckedSeriesOrders_(withProbe(() => null), 128, width).length, 128);
+put(9095, 2, '');
 assert.equal(read().length, 128);
 for (const reverse of [false, true]) {
   reads.length = 0;

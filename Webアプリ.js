@@ -1702,43 +1702,38 @@ function loadSeriesOrderValues_(perf) {
   const lastColumn = sheet.getLastColumn();
   if (mark) mark('seriesOrderSetupMs');
   if (lastRow < 2 || lastColumn < 4) return [];
-  const values = sheet.getRange(1, 1, lastRow, lastColumn).getValues();
+  const values = readCheckedSeriesOrders_(sheet, lastRow, lastColumn, perf);
   if (mark) mark('seriesOrderValuesMs');
   return values;
 }
 
-// Preserve the original row and column offsets. A short prefix is sufficient
-// only when no remaining row can provide another UUID for an active block.
+// MAP outputs extend the used range far below the actual orders. Inspect the
+// entire tail (including gaps and later blocks) before transferring any rows.
+// A match, an inconclusive result or a failed probe always keeps the full read.
 function readCheckedSeriesOrders_(sheet, lastRow, width, perf) {
   const prefix = 128;
   const mark = perf && createLibraryStageTimer_(perf);
-  const read = height => {
-    const values = sheet.getRange(1, 1, height, width).getValues();
-    if (perf) perf.orderCellsRead = (perf.orderCellsRead || 0) + height * width;
-    return values;
-  };
-  if (lastRow <= prefix || lastRow * width < 10000) return read(lastRow);
-  const values = read(prefix);
-  if (mark) mark('orderPrefixMs');
-  const tailHeight = lastRow - prefix;
-  const empty = sheet.getRange(prefix + 1, 1, tailHeight, width).isBlank();
-  if (mark) mark('orderBlankMs');
-  if (empty) return values;
-
-  // Formula output in the display columns can extend to the bottom. Only
-  // columns C, F, I, ... contain the UUIDs used by applySeriesOrdersToIndex_.
-  let checks = 0;
-  for (let c = 2; c + 1 < width; c += 3) {
-    if (!String(values[1][c] || '').trim()) continue;
-    if (checks >= 12 || !sheet.getRange(prefix + 1, c + 1, tailHeight, 1).isBlank()) {
-      if (mark) mark('orderCheckIdsMs');
-      const full = read(lastRow);
-      if (mark) mark('orderFallbackMs');
-      return full;
+  let height = lastRow;
+  // Avoid an extra service call when the whole table is already small.
+  if ((lastRow - prefix) * width >= 10000) {
+    try {
+      const tail = sheet.getRange(prefix + 1, 1, lastRow - prefix, width);
+      const find = formulas => tail.createTextFinder('.').useRegularExpression(true)
+        .matchFormulaText(formulas).findNext();
+      // Include literal formulas as well as values spilled from above the boundary.
+      if (find(true) === null && find(false) === null) height = prefix;
+    } catch (error) {
+      if (perf) perf.orderProbeFailures = (perf.orderProbeFailures || 0) + 1;
     }
-    checks++;
+    if (mark) mark('orderTailMs');
   }
-  if (mark) mark('orderCheckIdsMs');
+  // Never suppress an actual read error or cache truncated orders.
+  const values = sheet.getRange(1, 1, height, width).getValues();
+  if (mark) {
+    mark('orderFetchMs');
+    perf.orderCellsRead = (perf.orderCellsRead || 0) + height * width;
+    perf.orderCellsAvailable = (perf.orderCellsAvailable || 0) + lastRow * width;
+  }
   return values;
 }
 

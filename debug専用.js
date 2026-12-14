@@ -921,8 +921,9 @@ function profileSeriesOrderReads_(checkedFirst) {
     rows + ' 行 × ' + cols + ' 列　範囲取得 ' + setupMs + ' ms',
     '全範囲　' + timings.fullMs + ' ms（' + rows * cols + ' セル）',
     '範囲確認あり　' + timings.checkedMs + ' ms（' + timings.orderCellsRead + ' セル取得）',
-    '先頭 ' + (timings.orderPrefixMs || 0) + '／空欄確認 ' + (timings.orderBlankMs || 0) +
-      '／ID確認 ' + (timings.orderCheckIdsMs || 0) + '／再取得 ' + (timings.orderFallbackMs || 0) + ' ms',
+    '後続確認 ' + (timings.orderTailMs || 0) + '／値の取得 ' + timings.orderFetchMs + ' ms',
+    timings.orderProbeFailures ? '後続確認が失敗したため全範囲を取得' :
+      (checked.length < rows ? '後続は空欄。先頭 ' + checked.length + ' 行を取得' : '全範囲を取得'),
     !stable ? '版の確認不可または変更あり。再計測してください。' :
       (equal ? '一致' : '不一致') + '（全範囲の並び順 ' + expected.length + ' 件）',
     '同一実行内の比較です。逆順でも計測できます。'
@@ -946,8 +947,9 @@ function profileUncachedLibraryBuild_() {
     '共有キャッシュの読み書きなし　' + ms + ' ms',
     '蔵書 ' + result.books + ' 冊／並び順の適用 ' + ordered + ' 冊',
     '目録 ' + perf.buildCatalogMs + '／シリーズ台帳 ' + perf.seriesRegistryLookupMs + ' ms',
-    '並び順の取得 ' + perf.seriesOrderReadMs + ' ms（準備 ' + perf.seriesOrderSetupMs +
-      '／読み取り ' + perf.seriesOrderValuesMs + ' ms）',
+    '並び順の取得 ' + perf.seriesOrderReadMs + ' ms（準備 ' + (perf.seriesOrderSetupMs || 0) +
+      '／読み取り ' + (perf.seriesOrderValuesMs || 0) + ' ms）',
+    '後続確認 ' + (perf.orderTailMs || 0) + ' ms／取得 ' + (perf.orderCellsRead || 0) + ' セル',
     '並び順の照合 ' + perf.seriesOrderJoinMs + ' ms',
     stable && valid ? 'データ検査済み・版一致' : 'データまたは版の確認に失敗。再計測してください。'
   ].join('\n'), ui.ButtonSet.OK);
