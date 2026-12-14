@@ -195,7 +195,23 @@ function getLibraryCache_() {
  * @returns {string}
  */
 function getCacheMetaKey_(key) {
+  // Only the physical cache changes. The persistent search sheet uses the
+  // logical dataset key too, and remains compatible across this rollout.
+  if (key === CACHE_CONFIG.LIBRARY_DATASET_KEY) return key + ':g1:meta';
   return `${key}:meta`;
+}
+
+function libraryChunkKeys_(key, meta) {
+  const count = meta.chunkCount;
+  if (!Number.isInteger(count) || count < 1 || count >= 1000) return null;
+  let prefix = key;
+  if (key === CACHE_CONFIG.LIBRARY_DATASET_KEY) {
+    if (typeof meta.generation !== 'string' || !/^[a-zA-Z0-9-]{1,64}$/.test(meta.generation) ||
+        typeof meta.revision !== 'string' || !meta.revision || meta.revision === 'unavailable' ||
+        !Number.isSafeInteger(meta.charLength) || meta.charLength < 1) return null;
+    prefix += ':g1:' + meta.generation;
+  }
+  return Array.from({length: count}, (_, i) => prefix + ':chunk:' + i);
 }
 
 function getUtf8ByteLength_(value) {
@@ -217,9 +233,10 @@ function getUtf8ByteLength_(value) {
   return bytes;
 }
 
-function splitUtf8ByByteLimit_(value, byteLimit) {
+function splitUtf8ByByteLimit_(value, byteLimit, stats) {
   const text = String(value == null ? '' : value);
   const limit = Math.max(1, Number(byteLimit || CACHE_CONFIG.CHUNK_BYTE_LIMIT));
+  if (stats) stats.byteLength = 0;
   if (!text) return [''];
   if (Number.isNaN(limit)) throw new Error('Invalid cache chunk byte limit');
 
@@ -254,6 +271,7 @@ function splitUtf8ByByteLimit_(value, byteLimit) {
     }
     if (chunkBytes + bytes > limit) {
       chunks.push(text.slice(start, offset));
+      if (stats) stats.byteLength += chunkBytes;
       start = offset;
       chunkBytes = 0;
     }
@@ -261,6 +279,7 @@ function splitUtf8ByByteLimit_(value, byteLimit) {
     offset += width;
   }
   chunks.push(text.slice(start));
+  if (stats) stats.byteLength += chunkBytes;
   return chunks;
 }
 
@@ -296,9 +315,11 @@ function bumpLibraryDatasetRevision_() {
 /**
  * JSONデータを分割キャッシュから取得
  * @param {string} key
+ * @param {Object=} perf
+ * @param {Object=} previous ロック取得後に確認した旧世代の断片キー
  * @returns {*|null}
  */
-function getCachedJson_(key, perf) {
+function getCachedJson_(key, perf, previous) {
   try {
     let stepStartedAt = Date.now();
     const cache = getLibraryCache_();
@@ -309,11 +330,12 @@ function getCachedJson_(key, perf) {
     stepStartedAt = Date.now();
     const meta = JSON.parse(metaText);
     addWebAppPerfDuration_(perf, 'cacheMetaParseMs', stepStartedAt);
-    const chunkCount = Number(meta.chunkCount || 0);
-    if (!chunkCount) return null;
+    const keys = libraryChunkKeys_(key, meta);
+    if (!keys) return null;
+    const chunkCount = keys.length;
+    if (previous) previous.keys = keys;
     if (perf) perf.cacheChunkCount = chunkCount;
 
-    const keys = Array.from({ length: chunkCount }, (_, i) => `${key}:chunk:${i}`);
     stepStartedAt = Date.now();
     const chunkMap = cache.getAll(keys);
     addWebAppPerfDuration_(perf, 'cacheChunksMs', stepStartedAt);
@@ -322,7 +344,7 @@ function getCachedJson_(key, perf) {
     stepStartedAt = Date.now();
     let json = '';
     for (let i = 0; i < chunkCount; i++) {
-      const chunk = chunkMap[`${key}:chunk:${i}`];
+      const chunk = chunkMap[keys[i]];
       if (typeof chunk !== 'string') return null;
       json += chunk;
     }
@@ -338,10 +360,90 @@ function getCachedJson_(key, perf) {
     stepStartedAt = Date.now();
     const parsed = JSON.parse(json);
     addWebAppPerfDuration_(perf, 'cacheParseMs', stepStartedAt);
+    if (key === CACHE_CONFIG.LIBRARY_DATASET_KEY) {
+      stepStartedAt = Date.now();
+      if (!restoreLibraryCacheFields_(parsed, meta.revision)) return null;
+      addWebAppPerfDuration_(perf, 'cacheRestoreMs', stepStartedAt);
+    }
     return parsed;
   } catch (e) {
     console.error('getCachedJson_ error:', e);
     return null;
+  }
+}
+
+// Recreate only the deterministic fields left out of the cache. API callers
+// and the persistent search snapshot still receive the complete dataset.
+function restoreLibraryCacheFields_(data, revision) {
+  if (!data || data.datasetRevision !== revision || !Array.isArray(data.rows) ||
+      !Array.isArray(data.index) || data.index.length !== data.rows.length) return false;
+  return data.index.every((item, i) => {
+    const row = data.rows[i];
+    if (!Array.isArray(row) || !item || typeof item.title !== 'string' ||
+        typeof item.yomi !== 'string' || typeof item.author !== 'string') return false;
+    item.searchKey = [item.title, item.yomi, item.author].join(' ');
+    item.links = buildBookSearchLinks_(row[CONFIG.IDX.TITLE] || '',
+      item.seriesSearchTitle, item.seriesCount, item.isExtraSeries);
+    return true;
+  });
+}
+
+function removeLibraryChunks_(cache, keys) {
+  if (!keys || !keys.length) return;
+  try { cache.removeAll(keys); }
+  catch (_) { console.warn('Library cache cleanup deferred to expiration'); }
+}
+
+// The script lock serializes writers. Readers follow just one generation,
+// even if a rebuild or an edit occurs between their two cache calls.
+function putLibraryGeneration_(cache, key, value, ttl, perf, mark, previous) {
+  const revision = value.datasetRevision;
+  if (!revision || revision === 'unavailable') return false;
+  const compact = { ...value, index: value.index.map(({ links, searchKey, ...fields }) => fields) };
+  const json = JSON.stringify(compact);
+  if (mark) mark('writeStringifyMs');
+  const meta = { generation: Utilities.getUuid(), revision, charLength: json.length };
+  const chunks = splitUtf8ByByteLimit_(json, CACHE_CONFIG.CHUNK_BYTE_LIMIT, meta);
+  if (mark) mark('writeSplitMs');
+  meta.chunkCount = chunks.length;
+  const keys = libraryChunkKeys_(key, meta);
+  if (!keys) return false;
+  const metaKey = getCacheMetaKey_(key);
+  const metaText = JSON.stringify(meta);
+  const payload = {};
+  keys.forEach((k, i) => { payload[k] = chunks[i]; });
+  if (mark) mark('writePrepareChunksMs');
+
+  let committed = false;
+  let publishing = false;
+  try {
+    cache.putAll(payload, ttl);
+    if (mark) mark('writePutAllMs');
+    const readBack = cache.getAll(keys);
+    if (mark) mark('writeReadBackMs');
+    const matches = keys.every((k, i) => readBack[k] === chunks[i]);
+    if (mark) mark('writeCompareMs');
+    if (!matches || getLibraryDatasetRevision_() !== revision) return false;
+
+    publishing = true;
+    cache.put(metaKey, metaText, ttl);
+    const startedAt = perf ? Date.now() : 0;
+    committed = cache.get(metaKey) === metaText;
+    if (perf) {
+      addWebAppPerfDuration_(perf, 'verifyMetaMs', startedAt);
+      perf.verifyChunksMs = perf.writeReadBackMs;
+      perf.writeChunkCount = keys.length;
+      perf.writeBytes = meta.byteLength;
+    }
+    if (mark) mark('writePublishMs');
+    if (committed) removeLibraryChunks_(cache, previous && previous.keys);
+    if (mark) mark('writeClearMs');
+    return committed;
+  } finally {
+    if (!committed) {
+      removeLibraryChunks_(cache, keys);
+      if (publishing && cache.get(metaKey) === metaText) cache.remove(metaKey);
+    }
   }
 }
 
@@ -351,14 +453,18 @@ function getCachedJson_(key, perf) {
  * @param {*} value
  * @param {number=} ttlSeconds
  * @param {Object=} perf
+ * @param {Object=} previous
  * @returns {boolean}
  */
-function putCachedJson_(key, value, ttlSeconds, perf) {
+function putCachedJson_(key, value, ttlSeconds, perf, previous) {
   try {
     const mark = perf && createLibraryStageTimer_(perf);
     const cache = getLibraryCache_();
     const ttl = ttlSeconds || CACHE_CONFIG.TTL_SECONDS;
     if (mark) mark('writeSetupMs');
+    if (key === CACHE_CONFIG.LIBRARY_DATASET_KEY) {
+      return putLibraryGeneration_(cache, key, value, ttl, perf, mark, previous);
+    }
     const json = JSON.stringify(value);
     if (mark) mark('writeStringifyMs');
     const chunks = splitUtf8ByByteLimit_(json, CACHE_CONFIG.CHUNK_BYTE_LIMIT);
@@ -426,14 +532,8 @@ function clearCachedJson_(key) {
       return;
     }
 
-    const meta = JSON.parse(metaText);
-    const chunkCount = Number(meta.chunkCount || 0);
-
-    const keys = [metaKey];
-    for (let i = 0; i < chunkCount; i++) {
-      keys.push(`${key}:chunk:${i}`);
-    }
-    cache.removeAll(keys);
+    const keys = libraryChunkKeys_(key, JSON.parse(metaText));
+    cache.removeAll([metaKey].concat(keys || []));
   } catch (e) {
     console.error('clearCachedJson_ error:', e);
   }
@@ -557,7 +657,8 @@ function getOrBuildCachedDataset_(cacheKey, isValid, buildDataset, perf, onMiss)
       expectedRevision = getLibraryDatasetRevision_();
       addWebAppPerfDuration_(perf, 'revisionAfterLockMs', stepStartedAt);
       stepStartedAt = Date.now();
-      const cachedAfterLock = getCachedJson_(cacheKey, perf);
+      const previous = {};
+      const cachedAfterLock = getCachedJson_(cacheKey, perf, previous);
       addWebAppPerfDuration_(perf, 'cacheReadMs', stepStartedAt);
       if (isDatasetSnapshotValidForRevision_(cachedAfterLock, expectedRevision, isValid)) {
         if (perf) perf.cacheStatus = 'hit-after-lock';
@@ -582,7 +683,7 @@ function getOrBuildCachedDataset_(cacheKey, isValid, buildDataset, perf, onMiss)
         }
 
         stepStartedAt = Date.now();
-        const stored = putCachedJson_(cacheKey, dataset, CACHE_CONFIG.TTL_SECONDS, perf);
+        const stored = putCachedJson_(cacheKey, dataset, CACHE_CONFIG.TTL_SECONDS, perf, previous);
         addWebAppPerfDuration_(perf, 'cacheWriteMs', stepStartedAt);
 
         if (perf) stepStartedAt = Date.now();

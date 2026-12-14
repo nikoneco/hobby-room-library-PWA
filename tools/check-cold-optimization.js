@@ -96,7 +96,9 @@ function measuredFixture(){
   const original=x[fn];x[fn]=(...args)=>timed(ms,original(...args));
  }
  const entries=new Map();
+ x.Utilities.getUuid=()=>'measured-uuid';
  const cache={
+  put:(key,value)=>{entries.set(key,value);tick+=8;},
   get:key=>timed(4,entries.get(key)||null),remove:key=>entries.delete(key),removeAll:keys=>keys.forEach(k=>entries.delete(k)),
   putAll:obj=>{for(const [k,v] of Object.entries(obj))entries.set(k,v);tick+=30;},
   getAll:keys=>timed(21,Object.fromEntries(keys.map(k=>[k,entries.get(k)])))
@@ -114,7 +116,7 @@ test('cold profile partitions real build paths, isolates verification and leaves
   buildAttempts:1,catalogDisplayValuesMs:100,catalogHintCellMs:3,catalogHintTitleMs:5,catalogHintNextMs:5,
   catalogLastRowMs:13,buildCatalogMs:116,genreReadMs:9,publisherReadMs:10,
   rowNormalizeMs:9,seriesOrderSetupMs:3,seriesOrderValuesMs:20,seriesLinksMs:11,
-  cacheMetaMs:8,writePutAllMs:30,writeReadBackMs:25,verifyMetaMs:4,verifyChunksMs:21,
+  cacheMetaMs:8,writePutAllMs:30,writeReadBackMs:21,writePublishMs:14,verifyMetaMs:4,verifyChunksMs:21,
   cacheInitialRevisionMs:2,lockOpenMs:5,lockWaitMs:6,revisionAfterLockMs:2,revisionAfterWriteMs:2,lockReleaseMs:9
  };
  for(const [key,n] of Object.entries(expected))assert.equal(perf[key],n,key);
@@ -129,9 +131,10 @@ test('cold profile partitions real build paths, isolates verification and leaves
  partition('registrySetupMs','registryActiveMs registrySheetsMs registryMasterLastRowMs registryAliasLastRowMs registryHeadersMs');
  partition('buildIndexMs','rowContributorsMs rowSeriesResolveMs rowVolumeMs rowGenresMs rowNormalizeMs rowReleaseAndContributorsMs rowSearchKeyMs rowRecordMs');
  partition('buildSeriesDetailsMs','seriesAttachMs seriesLinksMs');
- partition('cacheWriteMs','writeSetupMs writeStringifyMs writeSplitMs writePrepareChunksMs writeClearMs writePutAllMs writeReadBackMs writeCompareMs');
+ partition('cacheWriteMs','writeSetupMs writeStringifyMs writeSplitMs writePrepareChunksMs writeClearMs writePutAllMs writeReadBackMs writeCompareMs writePublishMs');
  const warm={},hit=x.getLocalLibraryIndexForPwa_(warm);
  assert.equal(warm.cacheStatus,'hit');assert.equal(warm.cacheChunksMs,21);
+ assert.equal(warm.cacheRestoreMs,11);
  assert.equal(warm.buildAttempts,undefined);assert.equal(warm.verifyChunksMs,undefined);
  assert.equal(JSON.stringify(cold),JSON.stringify(hit));
  assert.equal(JSON.stringify(cold),JSON.stringify(measuredFixture().x.getLocalLibraryIndexForPwa_()));
@@ -152,5 +155,84 @@ test('ordinary build does not start stage clocks, invalid hint times the fallbac
  assert.equal(x.buildRevisionStampedDataset_(build,attempts).stable,false);
  assert.equal(x.buildRevisionStampedDataset_(build,attempts).stable,true);
  assert.deepEqual(attempts,{buildAttempts:2,buildRevisionBeforeMs:6,buildDataMs:40,buildRevisionAfterMs:6});
+});
+function generationFixture() {
+ const {x,dataset}=datasetFixture(true);
+ const cfg=vm.runInContext('CACHE_CONFIG',x), key=cfg.LIBRARY_DATASET_KEY;
+ const meta=x.getCacheMetaKey_(key), data=new Map(), ttl=cfg.TTL_SECONDS;
+ let seq=0, rev='v1';
+ x.Utilities.getUuid=()=>'generation-'+(++seq);
+ x.getLibraryDatasetRevision_=()=>rev;
+ x.LockService={getScriptLock:()=>({tryLock:()=>true,releaseLock(){}})};
+ const cache={
+  get:k=>data.get(k)??null,
+  getAll:keys=>Object.fromEntries(keys.filter(k=>data.has(k)).map(k=>[k,data.get(k)])),
+  putAll(entries,t){assert.equal(t,ttl);for(const [k,v] of Object.entries(entries))data.set(k,v);},
+  put(k,v,t){assert.equal(t,ttl);data.set(k,v);},
+  remove:k=>data.delete(k),removeAll:keys=>keys.forEach(k=>data.delete(k))
+ };
+ x.getLibraryCache_=()=>cache;
+ dataset.datasetRevision=rev;
+ dataset.rows[0][16]='仮のあらすじ📚'.repeat(12000);
+ const read=()=>x.getCachedJson_(key);
+ const save=(d=dataset)=>x.putCachedJson_(key,d);
+ const keys=()=>Array.from(x.libraryChunkKeys_(key,JSON.parse(data.get(meta))));
+ const build=()=>x.getOrBuildCachedDataset_(key,x.isLibraryDatasetValid_,()=>JSON.parse(JSON.stringify(dataset)));
+ return {x,cfg,key,meta,data,cache,dataset,read,save,keys,build,edit(){rev='v2';}};
+}
+test('generation cache omits derived fields, preserves byte limits, and isolates shelf and legacy entries',()=>{
+ const {x,cfg,key,meta,data,dataset,save,read,keys}=generationFixture();
+ const shelf={books:[],total:0};
+ assert(x.putCachedJson_(cfg.SHELF_DATASET_KEY,shelf));
+ data.set(key+':meta','{"chunkCount":1}');
+ data.set(key+':chunk:0',JSON.stringify(dataset));
+ assert.equal(read(),null);
+ assert(save());const info=JSON.parse(data.get(meta)),parts=keys().map(k=>data.get(k));
+ assert(parts.length>=3&&parts.every(s=>Buffer.byteLength(s,'utf8')<=cfg.CHUNK_BYTE_LIMIT));
+ assert.equal(info.byteLength,Buffer.byteLength(parts.join(''),'utf8'));
+ const saved=JSON.parse(parts.join(''));
+ assert(saved.index.every(i=>!('links' in i)&&!('searchKey' in i)));
+ const restored=read();
+ assert.deepEqual(JSON.parse(JSON.stringify(restored)),dataset);
+ assert.equal(JSON.stringify(x.buildLocalLibraryIndexPayload_(restored)),JSON.stringify(x.buildLocalLibraryIndexPayload_(dataset)));
+ x.clearCachedJson_(key);
+ assert.equal(read(),null);assert.equal(data.size,4);
+ assert.equal(JSON.stringify(x.getCachedJson_(cfg.SHELF_DATASET_KEY)),JSON.stringify(shelf));
+});
+test('an incomplete or damaged next generation stays invisible and is cleaned up',()=>{
+ for(const failure of ['absent','same-size','throw','revision','metadata']){
+  const {cache,data,meta,save,read,edit,dataset}=generationFixture();
+  assert(save());const original=[...data],write=cache.putAll;
+  let observed=false;
+  cache.putAll=(entries,ttl)=>{
+   write(entries,ttl);
+   const first=Object.keys(entries)[0];
+   if(failure==='absent')data.delete(first);
+   if(failure==='same-size')data.set(first,data.get(first).replace('Fixture','Foxture'));
+   observed=read().rows[0][16]===dataset.rows[0][16];
+   if(failure==='throw')throw Error('interrupted');
+   if(failure==='revision')edit();
+  };
+  if(failure==='metadata')cache.put=()=>{};
+  const next=JSON.parse(JSON.stringify(dataset));next.rows[0][16]='新しい内容';
+  assert.equal(save(next),false,failure);assert(observed);
+  assert.deepEqual([...data],original,failure);assert(data.has(meta));
+ }
+});
+test('eviction, a revision change during publication and a failed write cannot serve a mixed snapshot',()=>{
+ const {cache,data,meta,x,save,read,keys,build,edit,dataset}=generationFixture();
+ assert(save());const stale=keys();data.delete(stale[1]);assert.equal(read(),null);
+ assert.equal(build().datasetRevision,'v1');assert(stale.every(k=>!data.has(k)));
+ const before=keys();data.delete(before[0]);
+ const publish=cache.put;let count=0;
+ cache.put=(k,v,t)=>{publish(k,v,t);if(++count===1)edit();};
+ assert.equal(build().datasetRevision,'v2');assert.equal(count,2);
+ assert.equal(read().datasetRevision,'v2');assert.equal(data.size,keys().length+1);
+ data.set(meta,'{"chunkCount":999999,"generation":"bad"}');
+ assert.equal(read(),null);
+ cache.putAll=()=>{throw Error('busy')};
+ assert.equal(build().rows[0][0],dataset.rows[0][0]);
+ assert.equal(read(),null);
+ x.getLibraryDatasetRevision_=()=>'unavailable';assert.equal(save(),false);
 });
 console.log(JSON.stringify({passed:tests.length,testCount:tests.length,scope:'cold optimization regression checks'}));

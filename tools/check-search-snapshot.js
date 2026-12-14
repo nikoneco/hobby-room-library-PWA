@@ -218,7 +218,8 @@ function fixture() {
     };
     Object.entries(fields).forEach(([name, value]) => { row[config.IDX[name]] = value; });
     const index = {
-      title: state.title, author: fields.AUTHOR, publisher: fields.PUBLISHER, searchKey: 'けんさく',
+      title: state.title, yomi: '', author: fields.AUTHOR, publisher: fields.PUBLISHER,
+      searchKey: [state.title, '', fields.AUTHOR].join(' '),
       seriesDisplayTitle: '', seriesSearchTitle: '', seriesCount: 1, seriesOrder: null,
       genres: { story: ['冒険'] }, links: { retail: externalLink }
     };
