@@ -60,6 +60,7 @@ function fixture() {
     batchFetchSynopsisRawByLimit_: stage('synopsis', { processed: 0 }),
     retryNotFoundSynopsisFromRakutenKobo_: stage('kobo', { processed: 0, error: 0 }),
     batchFillFallbackImageUrlsByLimit_: stage('image', { processed: 0 }),
+    bumpLibraryDatasetRevision_: stage('revision', 'import-start'),
     clearLibrarySearchCache_: stage('cache')
   });
   const retry = () => {
@@ -220,6 +221,19 @@ test('the queued import runs before the edit backlog without consuming edit iden
   assert.equal(f.context.hasPendingNewBookImport_(), false);
 });
 
+test('direct imports retire old data before the first possible write, even if finally cannot run', () => {
+  const f = fixture();
+  f.state.busy = false;
+  f.context.ensureSynopsisColumns_ = () => assert.deepEqual(f.state.stages, ['begin', 'revision']);
+  f.context.enrichNewBooksAfterImport_();
+  assert.deepEqual(f.state.stages.slice(-3), ['flush', 'cache', 'end']);
+  f.state.stages.length = 0;
+  f.context.bumpLibraryDatasetRevision_ = () => { f.state.stages.push('revision'); return 'unavailable'; };
+  assert.equal(f.context.enrichNewBooksAfterImport_().limit, 20);
+  assert.deepEqual(f.state.stages.slice(-3), ['flush', 'cache', 'end']);
+  assert.equal(f.state.busy, false);
+});
+
 test('three real failures stop automatically and a confirmed manual retry can recover', () => {
   const f = fixture();
   f.context.enrichNewBooksAfterImport_();
@@ -231,6 +245,7 @@ test('three real failures stop automatically and a confirmed manual retry can re
   };
   for (let attempt = 1; attempt <= 3; attempt++) {
     assert.match(f.retry().error, /simulated Sheets failure/);
+    assert.deepEqual(f.state.stages.slice(-3), ['flush', 'cache', 'end'], 'a partially failed import must invalidate saved search data');
     assert.equal(JSON.parse(f.properties.get(pendingKey)).attempts, attempt);
     assert.equal(f.state.busy, false);
   }

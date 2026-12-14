@@ -3,7 +3,9 @@ const repo=path.resolve(__dirname,'..'),tests=[];
 const source=()=>({registry:fs.readFileSync(path.join(repo,'SeriesRegistry.js'),'utf8'),web:fs.readFileSync(path.join(repo,'Webアプリ.js'),'utf8')});
 function context(after,encoder=text=>Buffer.byteLength(text,'utf8')){
  const blobCalls=[]; const x=vm.createContext({console:{log(){},error(){},warn(){}},Utilities:{newBlob:text=>{blobCalls.push(String(text));return{getBytes:()=>Array(encoder(String(text))).fill(0)};}},Date});
- vm.runInContext(fs.readFileSync(path.join(repo,'config.js'),'utf8'),x);const s=source(after);vm.runInContext(s.registry,x);vm.runInContext(s.web,x);if(!after)x.getUtf8ByteLength_=value=>x.Utilities.newBlob(String(value==null?'':value)).getBytes().length;return{x,blobCalls};
+ vm.runInContext(fs.readFileSync(path.join(repo,'config.js'),'utf8'),x);
+ vm.runInContext(fs.readFileSync(path.join(repo,'SearchSnapshot.js'),'utf8'),x);
+ const s=source(after);vm.runInContext(s.registry,x);vm.runInContext(s.web,x);if(!after)x.getUtf8ByteLength_=value=>x.Utilities.newBlob(String(value==null?'':value)).getBytes().length;return{x,blobCalls};
 }
 function test(name,fn){fn();tests.push({name,passed:true});}
 function registryFixture(after){

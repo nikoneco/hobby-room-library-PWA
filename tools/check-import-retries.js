@@ -80,6 +80,7 @@ function fixture(books, options = {}) {
     getSheet: () => sheet,
     getLastDataRow: () => rows.length + 1,
     ensureSynopsisColumns_() {}, setSynopsisSourceValidation_() {}, clearLibrarySearchCache_() {},
+    bumpLibraryDatasetRevision_: () => 'import-start',
     ensureFallbackImageColumns_() {}, setFallbackImageSourceValidation_() {},
     buildRakutenKoboKeywordCandidates_: () => ['fixture query']
   });

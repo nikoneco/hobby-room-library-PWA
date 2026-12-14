@@ -266,6 +266,8 @@ function splitUtf8ByByteLimit_(value, byteLimit) {
 
 function getLibraryDatasetRevision_() {
   try {
+    // A failed edit checkpoint must not acknowledge an old client snapshot.
+    if (getLibraryCache_().get(SEARCH_SNAPSHOT_.RETRY_REVISION)) return 'unavailable';
     const props = PropertiesService.getScriptProperties();
     const revision = String(props.getProperty(CACHE_CONFIG.DATASET_REVISION_PROPERTY) || '').trim();
     return revision || '0';
@@ -276,15 +278,19 @@ function getLibraryDatasetRevision_() {
 }
 
 function bumpLibraryDatasetRevision_() {
-  try {
-    const nextRevision = `${Date.now()}-${Utilities.getUuid()}`;
-    PropertiesService.getScriptProperties()
-      .setProperty(CACHE_CONFIG.DATASET_REVISION_PROPERTY, nextRevision);
-    return nextRevision;
-  } catch (e) {
-    console.error('bumpLibraryDatasetRevision_ error:', e);
-    return getLibraryDatasetRevision_();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const nextRevision = `${Date.now()}-${Utilities.getUuid()}`;
+      PropertiesService.getScriptProperties()
+        .setProperty(CACHE_CONFIG.DATASET_REVISION_PROPERTY, nextRevision);
+      return nextRevision;
+    } catch (e) {
+      console.error('bumpLibraryDatasetRevision_ error:', e);
+    }
   }
+  // Never keep serving a permanent snapshot under the pre-edit revision.
+  invalidateSearchRevision_();
+  return 'unavailable';
 }
 
 /**
@@ -478,6 +484,7 @@ function getDatasetSnapshotRevision_(dataset) {
 
 function isDatasetSnapshotValidForRevision_(dataset, revision, isValid) {
   return Boolean(
+    revision !== 'unavailable' &&
     typeof isValid === 'function' &&
     isValid(dataset) &&
     String(dataset && dataset.datasetRevision || '') === String(revision || '')
@@ -502,7 +509,7 @@ function buildRevisionStampedDataset_(buildDataset, perf) {
   };
 }
 
-function getOrBuildCachedDataset_(cacheKey, isValid, buildDataset, perf) {
+function getOrBuildCachedDataset_(cacheKey, isValid, buildDataset, perf, onMiss) {
   const datasetStartedAt = Date.now();
 
   try {
@@ -517,6 +524,12 @@ function getOrBuildCachedDataset_(cacheKey, isValid, buildDataset, perf) {
     }
 
     if (perf) perf.cacheStatus = 'miss';
+    // Only the localIndex caller can use a saved search payload. Try it before
+    // competing with imports for the full-dataset rebuild lock.
+    if (onMiss) {
+      const saved = onMiss(expectedRevision);
+      if (saved) return saved;
+    }
     if (perf) stepStartedAt = Date.now();
     const lock = LockService.getScriptLock();
     addWebAppPerfDuration_(perf, 'lockOpenMs', stepStartedAt);
@@ -563,7 +576,7 @@ function getOrBuildCachedDataset_(cacheKey, isValid, buildDataset, perf) {
           continue;
         }
 
-        if (!isValid(dataset)) {
+        if (lastSnapshot.revisionBefore === 'unavailable' || !isValid(dataset)) {
           if (perf) perf.cacheStatus = 'miss-built-invalid';
           return dataset;
         }
@@ -916,9 +929,12 @@ function getLocalLibraryIndexForPwa_(perf, params) {
       return { unchanged: true, version: current.version, revision: current.revision };
     }
   }
-  const dataset = getLibraryDataset_(perf);
+  const dataset = getLibraryDataset_(perf, revision => {
+    const saved = readSearchSnapshot_(revision, perf);
+    return saved && { searchSnapshot: saved };
+  });
   const startedAt = Date.now();
-  const payload = buildLocalLibraryIndexPayload_(dataset);
+  const payload = dataset.searchSnapshot || buildLocalLibraryIndexPayload_(dataset);
   payload.metadata.userPreferences = getWebAppUserPreferences_();
   addWebAppPerfDuration_(perf, 'indexPayloadMs', startedAt);
   if (perf) perf.sourceCount = payload.records.length;
@@ -2416,13 +2432,14 @@ function buildSeriesSearchLinks_(title) {
  *   advancedOptions: Object
  * }}
  */
-function getLibraryDataset_(perf) {
+function getLibraryDataset_(perf, onMiss) {
   const cacheKey = CACHE_CONFIG.LIBRARY_DATASET_KEY;
   return getOrBuildCachedDataset_(
     cacheKey,
     isLibraryDatasetValid_,
     perf ? () => buildLibraryDataset_(perf) : buildLibraryDataset_,
-    perf
+    perf,
+    onMiss
   );
 }
 

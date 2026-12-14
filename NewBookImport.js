@@ -153,6 +153,7 @@ function enrichNewBooksAfterImportByLimit_(limit, beforeRun, onComplete) {
   }
 
   let retryBudgetStarted = false;
+  let mayHaveWrites = false;
   try {
     if (beforeRun && beforeRun() === false) return { stale: true };
     beginRakutenBooks429RetryBudget_();
@@ -160,6 +161,12 @@ function enrichNewBooksAfterImportByLimit_(limit, beforeRun, onComplete) {
     const batchLimit = Math.max(1, Number(limit || NEW_BOOK_IMPORT_CONFIG.DEFAULT_LIMIT));
     const sheet = getSheet(CONFIG.SHEETS.MAIN);
 
+    // A hard runtime timeout bypasses finally. Retire the previous revision
+    // before any sheet writes, then advance it again once writes have settled.
+    // On a properties outage this also invalidates the commit and requests
+    // repair. A cache failure must not cancel the user's confirmed import.
+    bumpLibraryDatasetRevision_();
+    mayHaveWrites = true;
     ensureSynopsisColumns_(sheet);
     ensureFallbackImageColumns_(sheet);
 
@@ -174,6 +181,7 @@ function enrichNewBooksAfterImportByLimit_(limit, beforeRun, onComplete) {
 
     SpreadsheetApp.flush();
     clearLibrarySearchCache_();
+    mayHaveWrites = false;
 
     const result = {
       limit: batchLimit,
@@ -204,6 +212,12 @@ function enrichNewBooksAfterImportByLimit_(limit, beforeRun, onComplete) {
     return result;
   } finally {
     try {
+      // A later stage may fail after earlier columns were already written.
+      // Do not leave a persistent pre-import revision valid in that case.
+      if (mayHaveWrites) {
+        try { SpreadsheetApp.flush(); } catch (error) { console.error('Import flush failed:', error); }
+        try { clearLibrarySearchCache_(); } catch (error) { console.error('Import cache invalidation failed:', error); }
+      }
       if (retryBudgetStarted) endRakutenBooks429RetryBudget_();
     } finally {
       lock.releaseLock();

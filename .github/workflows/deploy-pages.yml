@@ -139,6 +139,9 @@ jobs:
       - name: Check cold library rebuild compatibility
         run: node tools/check-cold-optimization.js
 
+      - name: Check persistent search data and import priority
+        run: node tools/check-search-snapshot.js
+
       - name: Check spreadsheet mode transitions
         run: node tools/check-sheet-modes.js
 

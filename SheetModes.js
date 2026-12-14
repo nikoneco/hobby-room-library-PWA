@@ -14,6 +14,7 @@ function onOpen() {
     .addSeparator()
     .addItem('自動同期の状態を確認', 'inspectLibraryEditQueue_')
     .addItem('自動同期を復旧', 'recoverLibraryEditQueue_')
+    .addItem('検索データの自動保存を設定', 'setupSearchSnapshot_')
     .addSeparator()
     .addSubMenu(ui.createMenu('性能計測')
       .addItem('並び順を比較（全範囲から）', 'profileSeriesOrderFullFirst_')
