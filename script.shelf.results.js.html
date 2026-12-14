@@ -341,6 +341,18 @@ function showResult(data, searchPerf, restoration) {
       bindShelfScrollSpy_(shelfView);
     });
     if (isShelfImmersiveMode) {
+      // The regular search status is hidden in the full bookshelf. Reuse
+      // the existing label so confirmation never inserts or removes a row.
+      const source = savedSearchSources_.get(data);
+      if (source) {
+        const label = shelfView.querySelector('.shelf-jump-nav-label, .shelf-view-overview summary span');
+        if (label) {
+          const original = label.textContent;
+          label.setAttribute('role', 'status');
+          label.textContent = savedSearchCount_(data);
+          source.checked.then(() => { label.textContent = savedSearchCount_(data) || original; });
+        }
+      }
       mountShelfRoomMapPortal_(currentShelfRoomMapGroups);
     } else {
       unmountShelfRoomMapPortal_();

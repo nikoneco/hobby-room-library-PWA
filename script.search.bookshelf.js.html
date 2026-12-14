@@ -178,7 +178,7 @@ function showAllBookshelf() {
     updateViewToggleButtons_();
 
     const localRevision = getUsableLocalBookshelfRevision_();
-    let cachedBookshelf = localRevision ? null : readBookshelfCache_();
+    let cachedBookshelf = null;
     let renderedFromCache = false;
     let canRetry = true;
 
@@ -232,17 +232,22 @@ function showAllBookshelf() {
       return true;
     }
 
-    if (renderLocalBookshelfSnapshot_(localRevision)) return;
+    function renderSavedIndex_() {
+      const books = readBrowseSnapshot_('shelf');
+      if (!books) return false;
+      finishBookshelfLoad_(books, { restoreScroll: true });
+      return true;
+    }
 
-    if (cachedBookshelf) {
+    if (renderSavedIndex_() || renderLocalBookshelfSnapshot_(localRevision)) return;
+    if (!localRevision) cachedBookshelf = readBookshelfCache_();
+
+    function showFallbackCache_() {
       renderedFromCache = true;
       finishBookshelfLoad_(cachedBookshelf.books, {
-        fromCache: true,
         restoreScroll: true,
         statusParams: { source: 'cache', refreshing: true }
       });
-    } else {
-      showSpinner('本棚を広げています', { kind: 'shelf' });
     }
 
     function retryBookshelf_(revision) {
@@ -311,24 +316,32 @@ function showAllBookshelf() {
     }
 
     const manager = window.ShumiLibraryLocalIndex;
-    if (!localRevision && !cachedBookshelf && manager && !manager.isReady() &&
+    if (!localRevision && (!cachedBookshelf || manager?.getBrowseSnapshot) && manager && !manager.isReady() &&
         typeof manager.whenLoaded === 'function') {
+      // A pending index usually wins within a frame. Avoid drawing two
+      // different shelves and starting cover requests for the old one.
+      showSpinner('本棚を広げています', { kind: 'shelf' });
       let waitingForIndex = true;
-      const timer = window.setTimeout(continueAfterLocalLoad_, BOOKSHELF_INDEX_WAIT_MS_);
+      const timer = window.setTimeout(continueAfterLocalLoad_, cachedBookshelf ? 250 : BOOKSHELF_INDEX_WAIT_MS_);
 
       function continueAfterLocalLoad_() {
         if (!waitingForIndex) return;
         waitingForIndex = false;
         window.clearTimeout(timer);
         if (!isCurrentResultRequest_(requestGeneration)) return;
+        if (renderSavedIndex_()) return;
         const usableRevision = getUsableLocalBookshelfRevision_();
-        if (!renderLocalBookshelfSnapshot_(usableRevision)) requestBookshelf_(usableRevision);
+        if (renderLocalBookshelfSnapshot_(usableRevision)) return;
+        if (!usableRevision && cachedBookshelf) showFallbackCache_();
+        requestBookshelf_(usableRevision);
       }
 
       Promise.resolve().then(() => manager.whenLoaded()).then(continueAfterLocalLoad_, continueAfterLocalLoad_);
       return;
     }
 
+    if (cachedBookshelf) showFallbackCache_();
+    else showSpinner('本棚を広げています', { kind: 'shelf' });
     requestBookshelf_(localRevision);
   } catch (e) {
     console.error('showAllBookshelf client error:', e);

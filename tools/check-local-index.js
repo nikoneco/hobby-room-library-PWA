@@ -689,6 +689,74 @@ async function checkFreshRevisionWinsBeforeRemoteSearch() {
   assert(search.callbackCount() === 1, 'matching-revision local search calls its handler once');
 }
 
+async function checkSavedBrowsing() {
+  const catalog = () => {
+    const p = createPayload();
+    p.records[1][16] = 3;
+    const duplicate = p.records[1].slice();
+    duplicate[0] = p.records.length;
+    duplicate[1] = '55555555-5555-4555-8555-555555555555';
+    p.records.push(duplicate);
+    for (const r of p.records) if (r[12] === '推しの子') r[13] = 3;
+    return p;
+  };
+  for (const mode of ['same', 'changed', 'failed', 'offline', 'manual']) {
+    const payload = catalog();
+    const next = catalog();
+    next.revision = 'new-revision';
+    next.records[0][2] = 'Updated book';
+    const h = createSearchRaceHarness({ payload, stored: { schemaVersion: 7, payload }, routes: {
+      conditionalIndex: mode === 'same' ? { delay: 1000 } : { delay: 1000, data: next, error: mode === 'failed' },
+      libraryRevision: { error: true },
+      localIndex: { delay: 1000, data: next }
+    }});
+    const index = h.window.ShumiLibraryLocalIndex;
+    await index.whenLoaded();
+    if (mode === 'offline') h.setOnline(false);
+    if (mode === 'manual') index.forceRefresh();
+    const shelf = index.getBrowseSnapshot('shelf');
+    const random = index.getBrowseSnapshot('random', { count: 3 });
+    const series = index.getBrowseSnapshot('series', { key: '推しの子', revision: payload.revision, expectedCount: 3 });
+    const inventory = index.getBrowseSnapshot('inventory');
+    assert([shelf, random, series, inventory].every(view => view.checked && view.revision === payload.revision),
+      'all four saved views carry a freshness check');
+    assert(!index.getCompleteSeriesBooks('推しの子') && !index.getBrowseSnapshot('series',
+      { key: '推しの子', revision: 'wrong' }) && !index.getBrowseSnapshot('series',
+      { key: '推しの子', expectedCount: 4 }), 'partial or other-revision series never bypass the guards');
+    assert(shelf.data.length === 5 && shelf.data[3].isSensitive && series.data.length === 3 &&
+      new Set(random.data.map(b => b.bookId)).size === 3, 'saved shelf, complete series and distinct random books');
+    assert(inventory.data.checkedSeriesCount === 1 && inventory.data.duplicateVolumeCount === 1 &&
+      inventory.data.missingVolumeCount === 1 && inventory.data.issues[0].missingVolumes[0] === 2 &&
+      inventory.data.issues[0].sourceBook.bookId === shelf.data[0].bookId,
+      'inventory includes missing and duplicated volumes with a stable source ID');
+    shelf.data[0].title = 'Changed in UI';
+    assert(series.data[0].title === payload.records[0][2], 'saved views have independent objects');
+    await flushMicrotasks();
+    await h.clock.advance(1100);
+    assert(await Promise.race([shelf.checked.then(() => true), flushMicrotasks().then(() => false)]),
+      'browse check settles within the simulated interval ' + mode);
+    const expected = mode === 'same' ? 'same' : mode === 'changed' || mode === 'manual' ? 'updated' : 'unconfirmed';
+    assert([shelf, random, series, inventory].every(view => view.state() === expected), 'saved view result ' + mode);
+    assert(h.requests.every(r => ['localIndex', 'libraryRevision'].includes(r.api)) &&
+      h.requests.length === (mode === 'offline' ? 0 : mode === 'failed' ? 2 : 1), 'only one shared refresh and its optional backup');
+    if (expected !== 'unconfirmed') {
+      const fresh = index.getBrowseSnapshot('inventory');
+      assert(!fresh.checked && fresh.data.issues[0].sourceBook.title === (mode === 'same' ? payload : next).records[0][2],
+        'opening inventory again uses the current revision');
+    }
+  }
+  for (const corrupt of [p => p.records.pop(), p => { p.records[1][0] = 0; },
+    p => { p.records[1][1] = p.records[0][1]; }, p => { p.records[1][20] = null; },
+    p => { p.records[0][16] = 'bad'; }]) {
+    const payload = catalog();
+    corrupt(payload);
+    const h = createSearchRaceHarness({ payload, stored: { schemaVersion: 7, payload } });
+    const index = h.window.ShumiLibraryLocalIndex;
+    await index.whenLoaded();
+    assert(!index.getBrowseSnapshot('inventory'), 'malformed inventory defers to the server');
+  }
+}
+
 async function checkSavedSearch() {
   for (const mode of ['same', 'changed', 'manual', 'failed']) {
     const payload = createPayload();
@@ -1052,6 +1120,7 @@ async function checkSeriesOrderSchemaUpgrade() {
   await checkOutOfOrderIndexPersistenceKeepsLatest();
   await checkFreshRevisionWinsBeforeRemoteSearch();
   await checkSavedSearch();
+  await checkSavedBrowsing();
   await checkSnapshotDisconnects();
   await checkSlowConditionalUpdate();
   await checkStartupNotice();

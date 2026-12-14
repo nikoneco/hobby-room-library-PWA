@@ -1609,6 +1609,18 @@ function showResult(data, searchPerf, restoration) {
       bindShelfScrollSpy_(shelfView);
     });
     if (isShelfImmersiveMode) {
+      // The regular search status is hidden in the full bookshelf. Reuse
+      // the existing label so confirmation never inserts or removes a row.
+      const source = savedSearchSources_.get(data);
+      if (source) {
+        const label = shelfView.querySelector('.shelf-jump-nav-label, .shelf-view-overview summary span');
+        if (label) {
+          const original = label.textContent;
+          label.setAttribute('role', 'status');
+          label.textContent = savedSearchCount_(data);
+          source.checked.then(() => { label.textContent = savedSearchCount_(data) || original; });
+        }
+      }
       mountShelfRoomMapPortal_(currentShelfRoomMapGroups);
     } else {
       unmountShelfRoomMapPortal_();
@@ -1957,6 +1969,7 @@ function renderSeriesInventoryStatus_(payload) {
       1巻から所蔵最大巻までの途中だけを確認しています。未購入の続刊や未発売巻は判定しません。
     </p>
   `;
+  showSavedBrowseNote_(section.querySelector('.series-status-header > div'), payload);
   const backButton = section.querySelector('.series-status-back-btn');
   if (backButton) {
     backButton.onclick = function() {
@@ -2029,16 +2042,20 @@ function showSeriesInventoryStatus() {
   if (typeof syncMobileAppDockState_ === 'function') syncMobileAppDockState_();
 
   showSpinner('シリーズの巻数を確かめています', { kind: 'refine' });
-  google.script.run
-    .withSuccessHandler(function(payload) {
-      if (!isCurrentResultRequest_(requestGeneration)) return;
-      renderSeriesInventoryStatus_(payload);
-    })
-    .withFailureHandler(function(err) {
-      if (!isCurrentResultRequest_(requestGeneration)) return;
-      console.error('getSeriesInventoryStatus failed:', err);
-      hideSpinner();
-      alert('シリーズ所蔵状況を確認できませんでした。時間をおいて再度お試しください。');
-    })
-    .getSeriesInventoryStatus();
+  afterBrowseIndexLoad_(requestGeneration, function() {
+    const local = readBrowseSnapshot_('inventory');
+    if (local) return renderSeriesInventoryStatus_(local);
+    google.script.run
+      .withSuccessHandler(function(payload) {
+        if (!isCurrentResultRequest_(requestGeneration)) return;
+        renderSeriesInventoryStatus_(payload);
+      })
+      .withFailureHandler(function(err) {
+        if (!isCurrentResultRequest_(requestGeneration)) return;
+        console.error('getSeriesInventoryStatus failed:', err);
+        hideSpinner();
+        alert('シリーズ所蔵状況を確認できませんでした。時間をおいて再度お試しください。');
+      })
+      .getSeriesInventoryStatus();
+  });
 }

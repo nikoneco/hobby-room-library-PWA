@@ -167,6 +167,7 @@ const element = tagName => ({ tagName, style: {}, children: [], attributes: {}, 
   querySelector() { return seriesList; }, querySelectorAll() { return []; } });
 const seriesList = element();
 Object.assign(client, { currentDatasetRevision: 'render-revision', popupSeriesRequestGeneration_: 0, popupReturnScrollY: 0,
+  savedSearchSources_: new WeakMap(), showSavedBrowseNote_() {},
   document: { body: element(), getElementById: id => { if (!nodes.has(id)) nodes.set(id, element()); return nodes.get(id); },
     createElement: element, createDocumentFragment: () => ({ fragment: true, children: [], appendChild(child) { this.children.push(child); } }) },
   window: { scrollY: 0 }, setPopupModalOpen_() {}, resetPopupCardFlip_() {},

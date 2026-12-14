@@ -2047,11 +2047,19 @@ function requestSeriesBooksTransport_(key, revision, success, failure, expectedC
   return () => { settled = true; window.clearTimeout(timer); };
 }
 
-function fetchSeriesBooks_(seriesKey, expectedCount, success, failure) {
+function fetchSeriesBooks_(seriesKey, expectedCount, success, failure, allowSaved) {
   const key = String(seriesKey || '').trim();
   const revision = String(currentDatasetRevision || '');
   const cacheKey = JSON.stringify([revision, key]);
   const expected = Math.max(1, Number(expectedCount) || 0);
+  if (allowSaved) {
+    const books = readBrowseSnapshot_('series', { key, revision, expectedCount: expected });
+    if (books && isCompleteSeriesBooks_(key, books, expected)) {
+      pwaPerfRecord_('series:load', 0, { source: 'saved', revision, count: books.length });
+      success(books);
+      return;
+    }
+  }
   const cached = seriesBooksCache_.get(cacheKey);
   const manager = window.ShumiLibraryLocalIndex;
   const localCacheReady = !cached || cached.source !== 'local' || Boolean(manager &&
@@ -2127,7 +2135,7 @@ function openSeriesPanel(sourceBook) {
     popupContent.classList.remove('search-result-series-mode');
     popupContent.setAttribute('aria-label', `${sourceBook.seriesSearchTitle || sourceBook.title || 'シリーズ'}のシリーズ一覧`);
   }
-  prioritizeBookDetailPrefetch_([sourceBook], { priority: true, allowModal: true });
+  if (!savedSearchSources_.has(sourceBook)) prioritizeBookDetailPrefetch_([sourceBook], { priority: true, allowModal: true });
   img.style.display = 'none';
   prevBtn.style.display = 'none';
   nextBtn.style.display = 'none';
@@ -2143,7 +2151,7 @@ function openSeriesPanel(sourceBook) {
   fetchSeriesBooks_(sourceBook.seriesKeyAuto, getExpectedSeriesBooksCount_(sourceBook), function(seriesBooks) {
       if (requestGeneration !== popupSeriesRequestGeneration_) return;
       if (requestRevision !== currentDatasetRevision) { openSeriesPanel(sourceBook); return; }
-      notifySeriesPanelRequestResult_();
+      if (!savedSearchSources_.has(seriesBooks)) notifySeriesPanelRequestResult_();
       showSeriesPanel(sourceBook, Array.isArray(seriesBooks) ? seriesBooks : [], returnContext);
     }, function(error) {
       if (requestGeneration !== popupSeriesRequestGeneration_) return;
@@ -2164,7 +2172,7 @@ function openSeriesPanel(sourceBook) {
         showPopup(sourceBook, returnContext.index, returnContext.data, returnContext.seriesContext || null);
       };
       focusPopupIfNeeded_();
-    });
+    }, true);
 }
 
 function isCompleteSearchResultSeries_(group, books) {
@@ -2226,9 +2234,9 @@ function showSearchResultSeriesPanel_(group, returnBook) {
     if (requestGeneration !== popupSeriesRequestGeneration_) return;
     if (requestRevision !== currentDatasetRevision) { showSearchResultSeriesPanel_(group, returnBook); return; }
     if (!isCompleteSearchResultSeries_(group, books)) { showFailure(); return; }
-    notifySeriesPanelRequestResult_();
+    if (!savedSearchSources_.has(books)) notifySeriesPanelRequestResult_();
     renderSearchResultSeriesPanel_(group, books, returnBook);
-  }, showFailure);
+  }, showFailure, true);
 }
 
 function renderSearchResultSeriesPanel_(group, seriesBooks, returnBook) {
@@ -2259,7 +2267,7 @@ function renderSearchResultSeriesPanel_(group, seriesBooks, returnBook) {
     popupContent.classList.add('series-mode', 'search-result-series-mode');
     popupContent.setAttribute('aria-label', `${sourceTitle}のシリーズ一覧`);
   }
-  prioritizeBookDetailPrefetch_(items, { priority: true, allowModal: true });
+  if (!savedSearchSources_.has(items[0])) prioritizeBookDetailPrefetch_(items, { priority: true, allowModal: true });
   img.style.display = 'none';
   prevBtn.style.display = 'none';
   nextBtn.style.display = 'none';
@@ -2273,6 +2281,7 @@ function renderSearchResultSeriesPanel_(group, seriesBooks, returnBook) {
     </div>
   `;
 
+  showSavedBrowseNote_(info.querySelector('.series-panel-subtitle'), items[0]);
   const list = info.querySelector('.search-result-series-list');
   if (list) {
     const fragment = document.createDocumentFragment();
@@ -2358,7 +2367,7 @@ function showSeriesPanel(sourceBook, seriesBooks, returnContext, returnBook) {
     popupContent.classList.remove('search-result-series-mode');
     popupContent.setAttribute('aria-label', `${sourceTitle}のシリーズ一覧`);
   }
-  prioritizeBookDetailPrefetch_(items, { priority: true, allowModal: true });
+  if (!savedSearchSources_.has(items[0])) prioritizeBookDetailPrefetch_(items, { priority: true, allowModal: true });
   prevBtn.style.display = 'none';
   nextBtn.style.display = 'none';
   clearPopupTouchHandlers_();
@@ -2386,6 +2395,7 @@ function showSeriesPanel(sourceBook, seriesBooks, returnContext, returnBook) {
     </div>
   `;
 
+  showSavedBrowseNote_(info.querySelector('.series-panel-title'), items[0]);
   const backBtn = document.getElementById('series-panel-back-detail');
   if (backBtn) {
     backBtn.onclick = function(e) {

@@ -560,9 +560,14 @@
   }
 
   function getCompleteLocalSeries_(seriesKey, expectedRevision) {
+    if (localIndexFreshnessState !== 'fresh') return null;
+    return readSeriesMembers_(seriesKey, expectedRevision);
+  }
+
+  function readSeriesMembers_(seriesKey, expectedRevision) {
     const key = String(seriesKey || '').trim();
     if (!key || !localIndexPayload || Number(localIndexPayload.version) !== LOCAL_INDEX_SCHEMA_VERSION ||
-        localIndexFreshnessState !== 'fresh' || !String(localIndexPayload.revision || '').trim() ||
+        !String(localIndexPayload.revision || '').trim() ||
         (expectedRevision && String(localIndexPayload.revision) !== String(expectedRevision))) return null;
     // Work from the complete index, never the title/author-filtered result group.
     const records = localIndexRecords.filter(function(record) { return record.book.seriesKeyAuto === key; });
@@ -580,6 +585,71 @@
       return true;
     })) return null;
     return records.map(cloneLocalBook_);
+  }
+
+  function localSeriesInventory_() {
+    // Bind the shared GAS calculation to the schema-7 columns. ISBN and
+    // fallback URLs are already normalized when the server builds the index.
+    const CONFIG = { IDX: { TITLE: 2, ISBN: 9, FALLBACK_IMAGE_URL: 18 } };
+    const normalizeIsbn_ = value => value;
+    const normalizeBookFallbackImageUrl_ = value => value;
+    const isSensitiveIndexItem_ = book => book.isSensitive;
+    const calculate = __BUILD_INVENTORY__;
+    const rows = localIndexPayload.records;
+    const index = localIndexRecords.map(record => record.book);
+    const counts = new Map();
+    for (const book of index) {
+      const key = book.seriesKeyAuto;
+      if (key) counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    // A partial group must never look like a missing volume.
+    if (!rows.every((row, i) => typeof row[12] === 'string' &&
+        typeof row[15] === 'boolean' && Number.isSafeInteger(row[16]) && row[16] >= 0 &&
+        row[16] <= 10000 &&
+        (!row[12] || (row[13] === counts.get(row[12]) && index[i].seriesSearchTitle.trim())))) return null;
+    const result = calculate({ rows, index });
+    // Preserve stable identity if a later edit reorders the catalog.
+    for (const issue of result.issues) {
+      const book = index[issue.sourceBook.rowIndex];
+      issue.sourceBook.bookId = book.bookId;
+      issue.sourceBook.seriesCountRevision = localIndexPayload.revision;
+    }
+    return result;
+  }
+
+  // Only views that explicitly label saved results may use this path. The
+  // regular RPCs, count previews and complete-series API stay freshness-gated.
+  function getBrowseSnapshot_(kind, options) {
+    if (!hasSearchSnapshot_() || !localIndexRecords.length) return null;
+    const offline = navigator.onLine === false;
+    const confirmed = !offline && localIndexFreshnessState === 'fresh';
+    if (confirmed && kind !== 'inventory') return null;
+    if (!offline && !localIndexRefreshPromise && localIndexFreshnessState === 'failed') return null;
+    if (!localIndexRecords.every((record, i) => {
+      const row = localIndexPayload.records[i];
+      const id = record.book.bookId;
+      return row[0] === i && record.book.title.trim() && typeof row[20] === 'boolean' &&
+        (!id || localIndexByBookId.get(id) === record);
+    })) return null;
+    const opt = options || {};
+    const revision = localIndexPayload.revision;
+    let data;
+    if (kind === 'series') {
+      data = readSeriesMembers_(opt.key, opt.revision);
+      if (!data || data.length < opt.expectedCount) return null;
+    } else {
+      if (kind === 'inventory') data = localSeriesInventory_();
+      else if (kind === 'shelf') data = localIndexRecords.map(cloneLocalBook_);
+      else if (kind === 'random') data = pickLocalRandom_(opt.count);
+      else return null;
+    }
+    if (!data) return null;
+    if (confirmed) return { data, revision };
+    const checked = offline ? Promise.resolve() : refreshLocalIndex_(false, '');
+    return { data, revision, checked, offline, state() {
+      if (localIndexPayload.revision !== revision) return 'updated';
+      return localIndexFreshnessState === 'fresh' && navigator.onLine !== false ? 'same' : 'unconfirmed';
+    }};
   }
 
   function activeClientRevision_() {
@@ -1409,6 +1479,7 @@
     getRevision: function() { return localIndexPayload ? String(localIndexPayload.revision || '') : ''; },
     getRecordCount: function() { return localIndexRecords.length; },
     getCompleteSeriesBooks: getCompleteLocalSeries_,
+    getBrowseSnapshot: getBrowseSnapshot_,
     getSuggestionTitles: function() {
       return Array.from(new Set(localIndexRecords.filter(function(record) {
         return record.book.seriesCount > 1 && record.book.seriesSearchTitle;

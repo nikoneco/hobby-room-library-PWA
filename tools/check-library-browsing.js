@@ -559,6 +559,32 @@ async function checkDelayedBookshelfLoad_() {
   const recovered = [{ title: '間に合った端末索引' }];
   requests[2].success(recovered, { source: 'local' });
   assert.equal(run('lastResult'), recovered);
+
+  // With both forms of saved data, display the complete index just once.
+  const saved = [{ title: '起動中の保存分' }];
+  const renders = [];
+  context.showResult = books => renders.push(books);
+  context.readBookshelfCache_ = () => ({ books: [{ title: '旧本棚' }] });
+  context.window.ShumiLibraryLocalIndex.getBrowseSnapshot = kind =>
+    kind === 'shelf' && ready ? { data: saved, offline: true, checked: Promise.resolve() } : null;
+  prepareIndexLoad_();
+  context.showAllBookshelf();
+  await flush();
+  assert.equal(renders.length, 0);
+  activateIndex();
+  await flush();
+  assert.deepEqual(renders, [saved]);
+  assert.match(run('savedSearchCount_(lastResult)'), /オフライン/);
+  assert.equal(requests.length, 3);
+
+  prepareIndexLoad_();
+  context.showAllBookshelf();
+  await flush();
+  assert.equal(runTimedWait(), 250, 'bound the wait when a fallback is available');
+  assert.equal(run('lastResult')[0].title, '旧本棚');
+  activateIndex();
+  await flush();
+  assert.equal(renders.length, 2, 'a late index cannot replace a visible fallback');
 }
 
 checkDelayedBookshelfLoad_().then(() => {

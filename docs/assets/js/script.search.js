@@ -2069,8 +2069,8 @@ function getSearchStatusCountText_(status = searchPreviewState_ || searchStatusS
     return status.message;
   }
 
-  if (status.mode === 'random') return status.resultCount + '冊を選びました';
-  if (status.mode === 'shelf') return '全' + status.resultCount + '冊を表示中';
+  if (status.mode === 'random') return savedSearchCount_(lastResult) || status.resultCount + '冊を選びました';
+  if (status.mode === 'shelf') return savedSearchCount_(lastResult) || '全' + status.resultCount + '冊を表示中';
   if (status.mode === 'result') {
     const savedCount = savedSearchCount_(lastResult);
     if (savedCount) return savedCount;
@@ -2454,9 +2454,82 @@ function isCurrentResultRequest_(generation) {
 // Keep the label with that array, never with the last network request.
 const savedSearchSources_ = new WeakMap();
 
+// Only wait for a pending IndexedDB read. Never wait on the network to
+// display a saved view, and never let a late read replace another request.
+function afterBrowseIndexLoad_(generation, action) {
+  const manager = window.ShumiLibraryLocalIndex;
+  if (!manager?.getBrowseSnapshot || manager.isReady() || !manager.isSupported()) {
+    action();
+    return;
+  }
+  let pending = true;
+  function finish() {
+    if (!pending) return;
+    pending = false;
+    window.clearTimeout(timer);
+    if (isCurrentResultRequest_(generation)) action();
+  }
+  const timer = window.setTimeout(finish, 250);
+  Promise.resolve().then(() => manager.whenLoaded()).then(finish, finish);
+}
+
+function readBrowseSnapshot_(kind, options) {
+  let snapshot;
+  try {
+    snapshot = window.ShumiLibraryLocalIndex?.getBrowseSnapshot?.(kind, options);
+  } catch (error) {
+    console.warn('Saved view unavailable; using the usual API', error);
+  }
+  if (!snapshot) return null;
+  const data = snapshot.data;
+  if (!snapshot.checked) return data;
+  const source = { kind, status: snapshot.offline ? 'offline' : 'checking', checked: snapshot.checked };
+  const books = kind === 'inventory' ? data.issues.map(issue => issue.sourceBook) : data;
+  savedSearchSources_.set(data, source);
+  books.forEach(book => savedSearchSources_.set(book, source));
+  snapshot.checked.then(function() {
+    if (!snapshot.offline) source.status = snapshot.state();
+    if (source.status === 'same') {
+      savedSearchSources_.delete(data);
+      books.forEach(book => savedSearchSources_.delete(book));
+    }
+    // Preserve the user's selection, filter, scroll and open dialogs. Only
+    // the label and confirmed cover policy change in an already open view.
+    if (lastResult !== data || !['shelf', 'random'].includes(kind) || lastResultKind !== kind) return;
+    if (!searchPreviewState_ && searchStatusState.mode === kind) {
+      const count = document.getElementById('searchStatusCount');
+      if (count) count.textContent = getSearchStatusCountText_();
+    }
+    if (kind === 'random' && source.status === 'same') syncSearchResultBookDetailPrefetch_(books, kind);
+  });
+  return data;
+}
+
+function savedBrowseNote_(source) {
+  if (source.status === 'checking') return '更新確認中';
+  if (source.status === 'offline') return 'オフライン';
+  if (source.status === 'updated') return '更新あり・開き直すと反映';
+  return '更新を確認できません';
+}
+
+function showSavedBrowseNote_(element, data) {
+  const source = savedSearchSources_.get(data);
+  if (!element || !source) return;
+  const note = document.createElement('div');
+  note.className = 'saved-browse-note';
+  note.setAttribute('role', 'status');
+  note.textContent = '端末の保存分・' + savedBrowseNote_(source);
+  element.appendChild(note);
+  source.checked.then(function() {
+    if (source.status === 'same') note.remove();
+    else note.textContent = '端末の保存分・' + savedBrowseNote_(source);
+  });
+}
+
 function savedSearchCount_(books) {
   const saved = savedSearchSources_.get(books);
   if (!saved) return '';
+  if (saved.kind) return '保存分 ' + books.length + '冊・' + savedBrowseNote_(saved);
   const suffix = saved.status === 'checking' ? '更新確認中'
     : saved.status === 'updated' ? '再検索で最新に' : '更新を確認できません';
   return '保存分 ' + books.length + '冊・' + suffix;
@@ -2799,25 +2872,30 @@ function showRandomBooks() {
   resetNewResultViewport_();
 
   showSpinner('棚から10冊抜き出しています', { kind: 'random' });
-  google.script.run
-    .withSuccessHandler(function(data) {
-      if (!isCurrentResultRequest_(requestGeneration)) return;
-      isRandomBooksLoading = false;
-      lastResultKind = 'random';
-      lastResult = data;
-      showResult(data);
-      showSearchStatusResult_('random', data.length, {});
-      document.getElementById('viewToggle').style.display = 'flex';
-    })
-    .withFailureHandler(function(err) {
-      if (!isCurrentResultRequest_(requestGeneration)) return;
-      isRandomBooksLoading = false;
-      setRandomRerollLoading_(false);
-      console.error('showRandomBooks failed:', err);
-      hideSpinner();
-      showSearchFailure_(showRandomBooks);
-    })
-    .getRandomBooks(10);
+  function showBooks(data) {
+    if (!isCurrentResultRequest_(requestGeneration)) return;
+    isRandomBooksLoading = false;
+    lastResultKind = 'random';
+    lastResult = data;
+    showResult(data);
+    showSearchStatusResult_('random', data.length, {});
+    document.getElementById('viewToggle').style.display = 'flex';
+  }
+  afterBrowseIndexLoad_(requestGeneration, function() {
+    const saved = readBrowseSnapshot_('random', { count: 10 });
+    if (saved) return showBooks(saved);
+    google.script.run
+      .withSuccessHandler(showBooks)
+      .withFailureHandler(function(err) {
+        if (!isCurrentResultRequest_(requestGeneration)) return;
+        isRandomBooksLoading = false;
+        setRandomRerollLoading_(false);
+        console.error('showRandomBooks failed:', err);
+        hideSpinner();
+        showSearchFailure_(showRandomBooks);
+      })
+      .getRandomBooks(10);
+  });
 }
 
 function sanitizeBookshelfCacheBook_(book) {
@@ -2999,7 +3077,7 @@ function showAllBookshelf() {
     updateViewToggleButtons_();
 
     const localRevision = getUsableLocalBookshelfRevision_();
-    let cachedBookshelf = localRevision ? null : readBookshelfCache_();
+    let cachedBookshelf = null;
     let renderedFromCache = false;
     let canRetry = true;
 
@@ -3053,17 +3131,22 @@ function showAllBookshelf() {
       return true;
     }
 
-    if (renderLocalBookshelfSnapshot_(localRevision)) return;
+    function renderSavedIndex_() {
+      const books = readBrowseSnapshot_('shelf');
+      if (!books) return false;
+      finishBookshelfLoad_(books, { restoreScroll: true });
+      return true;
+    }
 
-    if (cachedBookshelf) {
+    if (renderSavedIndex_() || renderLocalBookshelfSnapshot_(localRevision)) return;
+    if (!localRevision) cachedBookshelf = readBookshelfCache_();
+
+    function showFallbackCache_() {
       renderedFromCache = true;
       finishBookshelfLoad_(cachedBookshelf.books, {
-        fromCache: true,
         restoreScroll: true,
         statusParams: { source: 'cache', refreshing: true }
       });
-    } else {
-      showSpinner('本棚を広げています', { kind: 'shelf' });
     }
 
     function retryBookshelf_(revision) {
@@ -3132,24 +3215,32 @@ function showAllBookshelf() {
     }
 
     const manager = window.ShumiLibraryLocalIndex;
-    if (!localRevision && !cachedBookshelf && manager && !manager.isReady() &&
+    if (!localRevision && (!cachedBookshelf || manager?.getBrowseSnapshot) && manager && !manager.isReady() &&
         typeof manager.whenLoaded === 'function') {
+      // A pending index usually wins within a frame. Avoid drawing two
+      // different shelves and starting cover requests for the old one.
+      showSpinner('本棚を広げています', { kind: 'shelf' });
       let waitingForIndex = true;
-      const timer = window.setTimeout(continueAfterLocalLoad_, BOOKSHELF_INDEX_WAIT_MS_);
+      const timer = window.setTimeout(continueAfterLocalLoad_, cachedBookshelf ? 250 : BOOKSHELF_INDEX_WAIT_MS_);
 
       function continueAfterLocalLoad_() {
         if (!waitingForIndex) return;
         waitingForIndex = false;
         window.clearTimeout(timer);
         if (!isCurrentResultRequest_(requestGeneration)) return;
+        if (renderSavedIndex_()) return;
         const usableRevision = getUsableLocalBookshelfRevision_();
-        if (!renderLocalBookshelfSnapshot_(usableRevision)) requestBookshelf_(usableRevision);
+        if (renderLocalBookshelfSnapshot_(usableRevision)) return;
+        if (!usableRevision && cachedBookshelf) showFallbackCache_();
+        requestBookshelf_(usableRevision);
       }
 
       Promise.resolve().then(() => manager.whenLoaded()).then(continueAfterLocalLoad_, continueAfterLocalLoad_);
       return;
     }
 
+    if (cachedBookshelf) showFallbackCache_();
+    else showSpinner('本棚を広げています', { kind: 'shelf' });
     requestBookshelf_(localRevision);
   } catch (e) {
     console.error('showAllBookshelf client error:', e);

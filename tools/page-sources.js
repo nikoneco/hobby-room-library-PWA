@@ -7,7 +7,7 @@ function readPage(name) {
 }
 
 function gasRunShimSource(gasEndpoint) {
-  // Both functions are self-contained and shared with the GAS-rendered page.
+  // Keep the matching and inventory rules identical to the server.
   const readFunction = (file, name) => {
     const source = fs.readFileSync(path.join(root, file), 'utf8').replace(/\r\n/g, '\n');
     const start = source.indexOf('function ' + name + '(');
@@ -18,6 +18,7 @@ function gasRunShimSource(gasEndpoint) {
   const createMatcher = readFunction('Webアプリ.js', 'createLibrarySearchMatcher_');
   const normalizeKana = readFunction('config.js', 'normalizeKana');
   return readPage('gas-run-shim.js')
+    .replace('__BUILD_INVENTORY__', () => readFunction('Webアプリ.js', 'buildSeriesInventoryStatus_'))
     .replace('__CREATE_MATCHER__', () => createMatcher)
     .replace('__NORMALIZE_KANA__', () => normalizeKana)
     .replace('__GAS_ENDPOINT__', () => JSON.stringify(gasEndpoint));

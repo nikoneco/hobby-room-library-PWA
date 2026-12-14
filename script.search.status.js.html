@@ -375,8 +375,8 @@ function getSearchStatusCountText_(status = searchPreviewState_ || searchStatusS
     return status.message;
   }
 
-  if (status.mode === 'random') return status.resultCount + '冊を選びました';
-  if (status.mode === 'shelf') return '全' + status.resultCount + '冊を表示中';
+  if (status.mode === 'random') return savedSearchCount_(lastResult) || status.resultCount + '冊を選びました';
+  if (status.mode === 'shelf') return savedSearchCount_(lastResult) || '全' + status.resultCount + '冊を表示中';
   if (status.mode === 'result') {
     const savedCount = savedSearchCount_(lastResult);
     if (savedCount) return savedCount;
