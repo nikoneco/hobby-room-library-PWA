@@ -225,6 +225,9 @@ function mountPopupCardFlip_(book) {
     back.querySelector('[data-popup-card-prev]').onclick = () => popupMove(-1);
     back.querySelector('[data-popup-card-next]').onclick = () => popupMove(1);
   }
+  if (book.seriesCountRevision === currentDatasetRevision) {
+    popupCardFlip_.revision = currentDatasetRevision;
+  }
   const flip = document.createElement('button');
   flip.type = 'button';
   flip.className = 'popup-card-action';

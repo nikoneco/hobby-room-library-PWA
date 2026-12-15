@@ -489,6 +489,91 @@
   let localIndexRecords = [];
   let localIndexByBookId = new Map();
   let localIndexByRowIndex = new Map();
+  const tagBookDetail = (function createBookDetailTagger_() {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  const k = [
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+  ];
+  const words = new Int32Array(64);
+  let bytes = new Uint8Array(2048);
+  const rotate = (x, n) => (x >>> n) | (x << (32 - n));
+  return function tag(id, price, memo, summary) {
+    const text = JSON.stringify([1, id, price, memo, summary]);
+    // UTF-8, then one padding bit and the 64-bit big-endian bit length.
+    // Inputs are limited to four spreadsheet cells, well under 2^32 bits.
+    if (bytes.length < text.length * 3 + 72) bytes = new Uint8Array(text.length * 3 + 72);
+    let n = 0;
+    for (let i = 0; i < text.length; i++) {
+      const c = text.codePointAt(i);
+      if (c < 128) { bytes[n++] = c; continue; }
+      if (c < 2048) bytes[n++] = 192 | (c >> 6);
+      else {
+        if (c < 65536) bytes[n++] = 224 | (c >> 12);
+        else {
+          i++;
+          bytes[n++] = 240 | (c >> 18);
+          bytes[n++] = 128 | ((c >> 12) & 63);
+        }
+        bytes[n++] = 128 | ((c >> 6) & 63);
+      }
+      bytes[n++] = 128 | (c & 63);
+    }
+    const length = (n + 72) & ~63;
+    bytes[n] = 128;
+    bytes.fill(0, n + 1, length - 4);
+    for (let i = 0; i < 4; i++) bytes[length - 1 - i] = (n * 8) >>> (8 * i);
+    const state = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    for (let block = 0; block < length; block += 64) {
+      let [a,b,c,d,e,f,g,h] = state;
+      for (let i = 0; i < 64; i++) {
+        if (i < 16) {
+          const p = block + 4 * i;
+          words[i] = (bytes[p] << 24) | (bytes[p+1] << 16) | (bytes[p+2] << 8) | bytes[p+3];
+        } else {
+          const x = words[i-15], y = words[i-2];
+          words[i] = words[i-16] + (rotate(x,7) ^ rotate(x,18) ^ (x >>> 3)) +
+            words[i-7] + (rotate(y,17) ^ rotate(y,19) ^ (y >>> 10));
+        }
+        const t1 = h + (rotate(e,6) ^ rotate(e,11) ^ rotate(e,25)) +
+          ((e & f) ^ (~e & g)) + k[i] + words[i];
+        const t2 = (rotate(a,2) ^ rotate(a,13) ^ rotate(a,22)) + ((a & b) ^ (a & c) ^ (b & c));
+        h = g; g = f; f = e; e = (d + t1) | 0;
+        d = c; c = b; b = a; a = (t1 + t2) | 0;
+      }
+      const next = [a,b,c,d,e,f,g,h];
+      for (let i = 0; i < 8; i++) state[i] = (state[i] + next[i]) | 0;
+    }
+    let result = '';
+    for (let i = 0; i < 16; i++) {
+      const word = (i * 6) >>> 5;
+      const shift = 26 - ((i * 6) & 31);
+      const part = shift >= 0 ? state[word] >>> shift :
+        (state[word] << -shift) | (state[word + 1] >>> (32 + shift));
+      result += alphabet[part & 63];
+    }
+    return result;
+  };
+})();
+
+  // The content itself must agree with the active index. A server reply can
+  // already belong to the next revision while a saved index is being checked.
+  // null means use the old revision-only policy, never cross a revision.
+  function matchBookDetail_(revision, detail) {
+    if (!localIndexPayload || revision !== localIndexPayload.revision || !detail) return null;
+    const record = localIndexByBookId.get(detail.bookId);
+    if (record === null) return false; // The UUID appears in multiple rows.
+    if (!record || !record.detailTag) return null;
+    const { bookId, price, memo, summary } = detail;
+    return typeof price === 'string' && typeof memo === 'string' && typeof summary === 'string' &&
+      tagBookDetail(bookId, price, memo, summary) === record.detailTag;
+  }
   let localIndexLoadPromise = null;
   let localIndexRefreshPromise = null;
   let localIndexRevisionRead = null;
@@ -1325,8 +1410,19 @@
     });
     localIndexByBookId = new Map();
     localIndexByRowIndex = new Map();
-    converted.forEach(function(record) {
-      if (record.book.bookId) localIndexByBookId.set(String(record.book.bookId), record);
+    const tags = payload.detailTagsV1;
+    const tagged = typeof tags === 'string' && tags.length === converted.length * 16 &&
+      !/[^A-Za-z0-9_-]/.test(tags);
+    converted.forEach(function(record, i) {
+      const id = record.book.bookId;
+      // An ambiguous UUID cannot identify the book in an old results list.
+      // Keep the row lookup, but never substitute the first or last match.
+      const duplicate = localIndexByBookId.has(id);
+      if (tagged && !duplicate &&
+          /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)) {
+        record.detailTag = tags.slice(16 * i, 16 * (i + 1));
+      }
+      if (id) localIndexByBookId.set(id, duplicate ? null : record);
       localIndexByRowIndex.set(Number(record.book.rowIndex), record);
     });
     if (updated) {
@@ -1805,6 +1901,7 @@
       }).map(function(record) { return record.book.seriesSearchTitle; })));
     },
     getPreviewIndex: function() { return localIndexRecords.map(function(record) { return record.index; }); },
+    matchBookDetail: matchBookDetail_,
     getBookById: function(bookId) {
       const record = localIndexByBookId.get(String(bookId || ''));
       return record ? cloneLocalBook_(record) : null;

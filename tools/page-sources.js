@@ -18,6 +18,7 @@ function gasRunShimSource(gasEndpoint) {
   const createMatcher = readFunction('Webアプリ.js', 'createLibrarySearchMatcher_');
   const normalizeKana = readFunction('config.js', 'normalizeKana');
   return readPage('gas-run-shim.js')
+    .replace('__CREATE_DETAIL_TAGGER__', () => readFunction('Webアプリ.js', 'createBookDetailTagger_'))
     .replace('__BUILD_INVENTORY__', () => readFunction('Webアプリ.js', 'buildSeriesInventoryStatus_'))
     .replace('__CREATE_MATCHER__', () => createMatcher)
     .replace('__NORMALIZE_KANA__', () => normalizeKana)

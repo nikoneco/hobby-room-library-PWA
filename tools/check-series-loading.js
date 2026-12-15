@@ -108,6 +108,217 @@ function harness() {
 }
 const booksFor = (h, key = seriesFixtures[0][0]) => plain(h.window.ShumiLibraryLocalIndex.getCompleteSeriesBooks(key, 'revision-one'));
 
+// Exercise the real local-index shim and the per-book cache with the same
+// synthetic series. The first revision predates tags (existing installations).
+function checkBookDetailReuse() {
+  const { createHash } = require('node:crypto');
+  const h = harness();
+  const { c } = h;
+  const v1 = payload();
+  const id = v1.records[0][1];
+  const book = { bookId: id, rowIndex: 0 };
+  const detail = {
+    ...book, title: '旧題', seriesCount: 4, shelf: 'old', location: 'old',
+    price: '¥100', memo: '確認済み', summary: 'あらすじ 📚\n前編 ',
+    links: { googleUrl: 'obsolete' }, detailLoaded: true
+  };
+  const tags = (data, patch = {}) => data.records.map(row => {
+    const d = { ...detail, ...patch };
+    return createHash('sha256').update(JSON.stringify([1, row[1], d.price, d.memo, d.summary]))
+      .digest('base64url').slice(0, 16);
+  }).join('');
+  const activate = (client, next) => {
+    client.activate(next);
+    client.c.syncBookDetailCacheRevision_(next.revision);
+  };
+  const next = payload();
+  next.revision = 'revision-two';
+  next.records.reverse();
+  next.records.forEach((r, i) => { r[0] = i; });
+  const target = next.records.at(-1);
+  target[2] = '改題'; target[5] = 'new'; target[6] = ''; target[13] = 5;
+  target[14] = '改題シリーズ'; target[17] = 5; target[20] = true;
+  next.detailTagsV1 = tags(next);
+  h.activate(v1);
+  c.rememberBookDetail_(book, detail);
+  const oldEntry = Object.values(c.readPersistentBookDetailCache_().items)[0];
+  const savedAt = oldEntry.savedAt;
+  h.eval_('Date.now = () => ' + (savedAt + 86400000));
+  activate(h, next); // a queued disk write must not roll this back
+  h.advance(300);
+  const hit = c.getCachedBookDetail_(book);
+  assert.equal(hit.summary, detail.summary);
+  assert.equal(hit.price, detail.price);
+  assert.equal(hit.memo, detail.memo);
+  assert.equal(hit.title, target[2]);
+  assert.equal(hit.location, '');
+  assert.equal(hit.shelf, target[5]);
+  assert.equal(hit.rowIndex, target[0]);
+  assert.equal(hit.seriesCount, 5);
+  assert.equal(hit.ownedMaxVolume, 5);
+  assert.equal(hit.isSensitive, true);
+  assert.equal(hit.links, null);
+  assert.match(c.getBookSearchLinks_(hit).googleUrl, new RegExp(encodeURIComponent(target[14])));
+  const oldResult = { ...detail, seriesCountRevision: v1.revision, img: 'stale' };
+  c.hydratePopupBookFromLocalIndex_(oldResult);
+  assert.equal(oldResult.detailLoaded, false);
+  assert.equal(oldResult.summary, '');
+  assert.equal(oldResult.img, '');
+  c.fetchPopupContextBookDetails_(oldResult, 0, [oldResult], null, { mode: 'currentOnly' });
+  assert.equal(oldResult.summary, detail.summary);
+  assert.equal(oldResult.title, target[2]);
+  assert.equal(oldResult.detailSavedAt, savedAt);
+  assert.equal(h.requests.length, 0);
+  c.rememberBookDetail_(book, { ...detail, summary: '異なる応答' });
+  assert.equal(c.getCachedBookDetail_(book).summary, detail.summary, 'mismatched reply cannot poison the cache');
+  activate(h, { ...next, revision: 'revision-three' });
+  assert.equal(Object.values(c.readPersistentBookDetailCache_().items)[0].savedAt, savedAt);
+  assert.ok(c.getCachedBookDetail_(book));
+  c.hydratePopupBookFromLocalIndex_(oldResult);
+  c.fetchPopupContextBookDetails_(oldResult, 0, [oldResult], null, { mode: 'currentOnly' });
+  assert.equal(oldResult.seriesCountRevision, 'revision-three');
+  assert.equal(oldResult.detailSavedAt, savedAt);
+  assert.equal(oldResult.detailLoaded, true);
+  assert.equal(oldResult.summary, detail.summary);
+  h.eval_('Date.now = () => ' + (savedAt + 7 * 86400000 + 1));
+  assert.equal(c.getCachedBookDetail_(book), null, 'no TTL extension from reads, promotion, or memory');
+  c.hydratePopupBookFromLocalIndex_(oldResult);
+  assert.equal(oldResult.summary, '');
+  assert.equal(oldResult.detailLoaded, false, 'a long-lived list must not bypass expiry on reopen');
+  c.fetchPopupContextBookDetails_(oldResult, 0, [oldResult], null, { mode: 'currentOnly' });
+  assert.equal(h.requests.length, 1);
+  const removed = { ...next, records: next.records.slice(0, -1), revision: 'removed' };
+  removed.detailTagsV1 = tags(removed);
+  activate(h, removed);
+  c.hydratePopupBookFromLocalIndex_(oldResult);
+  assert.equal(oldResult.summary, '');
+  assert.notEqual(oldResult.seriesCountRevision, removed.revision);
+
+  for (const test of ['price', 'memo', 'summary', 'missing', 'length', 'malformed', 'duplicate', 'deleted',
+    'legacy-row', 'future', 'bad-revision', 'wrong-key', 'invalid-id']) {
+    const client = harness();
+    client.activate(v1);
+    const source = test === 'invalid-id' ? { ...detail, bookId: 'invalid' } : detail;
+    const key = test === 'legacy-row' ? { rowIndex: 0 } : source;
+    client.c.rememberBookDetail_(key, source);
+    const old = client.c.readPersistentBookDetailCache_();
+    if (test === 'future') Object.values(old.items)[0].savedAt += 86400000;
+    if (test === 'bad-revision') old.datasetRevision = '\ud800';
+    if (test === 'wrong-key') old.items = { unrelated: Object.values(old.items)[0] };
+    const edited = structuredClone(test === 'deleted' ? removed : next);
+    if (['price', 'memo', 'summary'].includes(test)) edited.detailTagsV1 = tags(edited, { [test]: '' });
+    if (test === 'missing') delete edited.detailTagsV1;
+    if (test === 'length') edited.detailTagsV1 = edited.detailTagsV1.slice(1);
+    if (test === 'malformed') edited.detailTagsV1 = edited.detailTagsV1.slice(0, -1) + '+';
+    if (test === 'duplicate') { edited.records[0][1] = id; edited.detailTagsV1 = tags(edited); }
+    if (test === 'invalid-id') { edited.records.at(-1)[1] = source.bookId; edited.detailTagsV1 = tags(edited); }
+    activate(client, edited);
+    assert.equal(client.c.getCachedBookDetail_(book), null, test);
+    assert.equal(Object.keys(client.c.readPersistentBookDetailCache_().items).length, 0, test);
+    assert.equal(client.window.ShumiLibraryLocalIndex.getRecordCount(), edited.records.length);
+    if (test === 'duplicate') {
+      const selected = { ...detail, seriesCountRevision: v1.revision };
+      assert.equal(client.window.ShumiLibraryLocalIndex.getBookById(id), null);
+      client.c.hydratePopupBookFromLocalIndex_(selected);
+      assert.equal(selected.title, detail.title);
+      assert.equal(selected.summary, '');
+      assert.equal(selected.seriesCountRevision, v1.revision);
+      assert.equal(client.window.ShumiLibraryLocalIndex.matchBookDetail(edited.revision, detail), false);
+    }
+  }
+
+  const early = harness();
+  early.c.rememberBookDetail_(book, detail);
+  early.c.flushPersistentBookDetailSave_();
+  early.eval_('currentDatasetRevision = ""');
+  const other = { bookId: next.records[0][1] };
+  early.c.rememberBookDetail_(other, { ...detail, ...other });
+  early.advance(300);
+  assert.equal(early.c.readPersistentBookDetailCache_().datasetRevision, v1.revision);
+  assert.equal(Object.keys(early.c.readPersistentBookDetailCache_().items).length, 1);
+  activate(early, next);
+  assert.equal(early.c.getCachedBookDetail_(book).summary, detail.summary);
+  assert.equal(early.c.getCachedBookDetail_(other), null);
+  const openedBeforeIndex = { ...detail, seriesCountRevision: '', isSensitive: false };
+  early.c.hydratePopupBookFromLocalIndex_(openedBeforeIndex);
+  assert.equal(openedBeforeIndex.isSensitive, true);
+  assert.equal(openedBeforeIndex.detailLoaded, false);
+  assert.equal(openedBeforeIndex.summary, '');
+
+  // A slow cold start can deliver the lightweight initial response before
+  // the index. Its revision must neither expose nor erase the old disk copy.
+  const late = harness();
+  const { c: client } = late;
+  ['populateAdvancedOptions', 'renderQuickBrowseRail_', 'syncSearchStatusPreviewFromForm_']
+    .forEach(name => { client[name] = () => {}; });
+  client.rememberBookDetail_(book, detail);
+  client.flushPersistentBookDetailSave_();
+  late.eval_('currentDatasetRevision = ""');
+  client.applyInitialSearchData_({ datasetRevision: next.revision, suggest: {} });
+  assert.equal(late.eval_('currentDatasetRevision'), next.revision);
+  assert.equal(client.getCachedBookDetail_(book), null);
+  assert.equal(client.readPersistentBookDetailCache_().datasetRevision, v1.revision);
+  const pendingGeneration = late.eval_('bookDetailRequestGeneration');
+  client.rememberBookDetail_(other, { ...detail, ...other });
+  const mismatch = { bookId: next.records[1][1] };
+  client.rememberBookDetail_(mismatch, { ...detail, ...mismatch, price: '未確認' });
+  late.advance(300);
+  assert.equal(client.readPersistentBookDetailCache_().datasetRevision, v1.revision);
+  assert.equal(Object.keys(client.readPersistentBookDetailCache_().items).length, 1);
+  late.activate(next);
+  assert.equal(client.syncSearchDataFromLocalIndex_(), true);
+  assert.equal(late.eval_('bookDetailRequestGeneration'), pendingGeneration);
+  assert.equal(client.readPersistentBookDetailCache_().datasetRevision, next.revision);
+  assert.equal(Object.keys(client.readPersistentBookDetailCache_().items).length, 2);
+  late.eval_('bookDetailCache.clear()');
+  assert.equal(client.getCachedBookDetail_(book).summary, detail.summary);
+  assert.equal(client.getCachedBookDetail_(other).summary, detail.summary);
+  assert.equal(client.getCachedBookDetail_(mismatch), null);
+
+  const race = harness();
+  activate(race, next);
+  const visible = race.window.ShumiLibraryLocalIndex.getBookById(id);
+  let checks = 0;
+  race.window.ShumiLibraryLocalIndex.checkForUpdates = () => { checks++; return Promise.resolve(false); };
+  const wrong = { ...detail, memo: '未確認', isSensitive: false };
+  for (const prefetch of [true, false]) {
+    race.c.rememberBookDetail_(visible, wrong);
+    race.c.handleDeferredBookDetailResult_(visible, 0, [visible], null, { prefetch }, wrong);
+    assert.equal(race.c.getCachedBookDetail_(visible), null);
+    assert.equal(visible.detailLoaded, false);
+    assert.equal(visible.isSensitive, true);
+    assert.equal(visible.shelf, 'new');
+    assert.ok(!visible.memo);
+  }
+  assert.equal(checks, 1, 'only a foreground mismatch needs an index check');
+  race.c.rememberBookDetail_(visible, detail);
+  race.c.handleDeferredBookDetailResult_(visible, 0, [visible], null, {}, detail);
+  assert.equal(visible.summary, detail.summary);
+  assert.equal(visible.isSensitive, true);
+  assert.equal(visible.shelf, 'new');
+  assert.equal(visible.title, '改題');
+
+  const limited = harness();
+  limited.activate(v1);
+  const many = { ...next, records: [] };
+  for (let i = 0; i < 241; i++) {
+    const uuid = '10000000-0000-4000-8000-' + String(i).padStart(12, '0');
+    many.records.push([i, uuid, ...target.slice(2)]);
+    limited.eval_('Date.now = () => ' + (savedAt + i));
+    limited.c.rememberBookDetail_({ bookId: uuid }, { ...detail, bookId: uuid });
+  }
+  assert.equal(limited.eval_('bookDetailCache.size'), 96);
+  many.detailTagsV1 = tags(many);
+  activate(limited, many); // limit pending entries before a scheduled flush, too
+  assert.equal(Object.keys(limited.c.readPersistentBookDetailCache_().items).length, 240);
+  assert.equal(limited.c.getCachedBookDetail_({ bookId: many.records[0][1] }), null);
+  assert.equal(limited.c.getCachedBookDetail_({ bookId: many.records[1][1] }).summary, detail.summary);
+  const sameRevision = { ...many, detailTagsV1: tags(many, { price: '訂正' }) };
+  activate(limited, sameRevision);
+  assert.equal(limited.c.getCachedBookDetail_({ bookId: many.records[1][1] }), null);
+}
+checkBookDetailReuse();
+
 // Local title/contributor-filtered matches still open all owned books in catalog order.
 for (const [key, , titles] of seriesFixtures) {
   const h = harness(); h.activate();

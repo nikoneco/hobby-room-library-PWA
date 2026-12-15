@@ -624,8 +624,33 @@ function shouldFetchDeferredBookDetails_(book, options) {
 function hydratePopupBookFromLocalIndex_(book) {
   if (!book || typeof book !== 'object') return book;
 
+  // An open results list can outlive the cache entry it was rendered from.
+  if (book.detailLoaded && book.detailSavedAt !== undefined &&
+      (!isBookDetailEntryFresh_({ savedAt: book.detailSavedAt }, Date.now()) ||
+       detailContentMatchesIndex_(book) === false)) {
+    Object.assign(book, { price: '', memo: '', summary: '', links: null, detailLoaded: false });
+    delete book.detailSavedAt;
+  }
   const manager = window.ShumiLibraryLocalIndex;
   if (!manager) return book;
+
+  // A saved results list may stay on screen while its replacement downloads.
+  // Reopening a book must not bypass the new cache just because it was once
+  // marked loaded. Refresh in place to preserve saved-cover protection.
+  const previous = book.seriesCountRevision;
+  if (previous !== undefined && previous !== currentDatasetRevision && currentDatasetRevision &&
+      manager.getRevision?.() === currentDatasetRevision && typeof manager.getBookById === 'function') {
+    const current = book.bookId && manager.getBookById(book.bookId);
+    Object.assign(book, { price: '', memo: '', summary: '', links: null, img: '', img400: '' });
+    delete book.detailSavedAt;
+    // A removed UUID or an obsolete row number cannot identify a different book.
+    // Keep the original revision so the card asks the reader to search again.
+    if (!current) {
+      book.detailLoaded = true;
+      return book;
+    }
+    return Object.assign(book, current, { detailError: '' });
+  }
 
   let localBook = null;
   if (hasDisplayValue_(book.bookId) && typeof manager.getBookById === 'function') {
@@ -721,9 +746,9 @@ function schedulePopupCurrentDetailRender_(book, index, dataArr, seriesContext, 
   }, Math.max(0, Number(delayMs || POPUP_CURRENT_DETAIL_RENDER_DELAY_MS)));
 }
 
-function getBookDetailCacheKey_(book) {
+function getBookDetailCacheKey_(book, datasetRevision = currentDatasetRevision) {
   if (!book) return '';
-  const revision = String(currentDatasetRevision || '').trim();
+  const revision = String(datasetRevision || '').trim();
   const bookId = String(book.bookId || '').trim();
   if (bookId) {
     return [
@@ -742,28 +767,25 @@ function getBookDetailCacheKey_(book) {
   ].join('|');
 }
 
-function rememberBookDetail_(book, detail) {
-  const key = getBookDetailCacheKey_(book);
-  if (
-    !key ||
-    !detail ||
-    typeof detail !== 'object' ||
-    !isPersistentBookDetailMatch_(book, detail)
-  ) return;
-
-  bookDetailCache.set(key, detail);
-  while (bookDetailCache.size > BOOK_DETAIL_CACHE_LIMIT) {
-    const oldestKey = bookDetailCache.keys().next().value;
-    bookDetailCache.delete(oldestKey);
-  }
-
-  rememberPersistentBookDetail_(key, detail);
+function detailContentMatchesIndex_(detail) {
+  const manager = window.ShumiLibraryLocalIndex;
+  return manager && typeof manager.matchBookDetail === 'function'
+    ? manager.matchBookDetail(currentDatasetRevision, detail) : null;
 }
 
-function touchMemoryBookDetail_(key, detail) {
-  if (!key || !detail) return;
+function rememberBookDetail_(book, detail) {
+  const key = getBookDetailCacheKey_(book);
+  if (!key || !detail || typeof detail !== 'object' || !isPersistentBookDetailMatch_(book, detail) ||
+      detailContentMatchesIndex_(detail) === false) return;
+
+  const entry = { savedAt: Date.now(), detail };
+  touchMemoryBookDetail_(key, entry);
+  rememberPersistentBookDetail_(key, entry);
+}
+
+function touchMemoryBookDetail_(key, entry) {
   bookDetailCache.delete(key);
-  bookDetailCache.set(key, detail);
+  bookDetailCache.set(key, entry);
   while (bookDetailCache.size > BOOK_DETAIL_CACHE_LIMIT) {
     const oldestKey = bookDetailCache.keys().next().value;
     bookDetailCache.delete(oldestKey);
@@ -774,19 +796,18 @@ function getCachedBookDetail_(book) {
   const key = getBookDetailCacheKey_(book);
   if (!key) return null;
 
-  const memoryDetail = bookDetailCache.get(key);
-  if (memoryDetail) {
-    touchMemoryBookDetail_(key, memoryDetail);
-    return memoryDetail;
+  const memoryEntry = bookDetailCache.get(key);
+  if (memoryEntry && isBookDetailEntryFresh_(memoryEntry, Date.now()) &&
+      detailContentMatchesIndex_(memoryEntry.detail) !== false) {
+    touchMemoryBookDetail_(key, memoryEntry);
+    return memoryEntry.detail;
   }
+  if (memoryEntry) bookDetailCache.delete(key);
 
-  const persistentDetail = getPersistentBookDetail_(book, key);
-  if (persistentDetail) {
-    touchMemoryBookDetail_(key, persistentDetail);
-    return persistentDetail;
-  }
-
-  return null;
+  const entry = getPersistentBookDetail_(book, key);
+  if (!entry) return null;
+  touchMemoryBookDetail_(key, entry);
+  return entry.detail;
 }
 
 function addBookDetailInFlightCallback_(key, callback) {
@@ -844,7 +865,8 @@ function readPersistentBookDetailCache_() {
       return bookDetailPersistentCachePayload;
     }
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || !parsed.items || typeof parsed.items !== 'object') {
+    if (!parsed || typeof parsed !== 'object' || !parsed.items ||
+        typeof parsed.items !== 'object' || Array.isArray(parsed.items)) {
       bookDetailPersistentCachePayload = { version: 2, datasetRevision: '', items: {} };
       return bookDetailPersistentCachePayload;
     }
@@ -870,9 +892,78 @@ function writePersistentBookDetailCache_(payload) {
   }
 }
 
+function isBookDetailEntryFresh_(entry, now) {
+  return entry && Number.isFinite(entry.savedAt) && entry.savedAt > 0 &&
+    entry.savedAt <= now && now - entry.savedAt <= BOOK_DETAIL_PERSISTENT_CACHE_TTL_MS;
+}
+
+function recentBookDetailEntries_(payload) {
+  const now = Date.now();
+  return Object.entries(payload.items)
+    .filter(([, entry]) => isBookDetailEntryFresh_(entry, now))
+    .sort((a, b) => b[1].savedAt - a[1].savedAt)
+    .slice(0, BOOK_DETAIL_PERSISTENT_CACHE_LIMIT);
+}
+
+function rebuildVerifiedBookDetail_(detail) {
+  const current = window.ShumiLibraryLocalIndex.getBookById(detail.bookId);
+  if (!current || current.bookId !== detail.bookId) return null;
+  // Only three fields are absent from the index. The rest, including privacy
+  // flags, must come from the same revision as the currently displayed book.
+  return Object.assign(current, {
+    price: detail.price, memo: detail.memo, summary: detail.summary,
+    detailLoaded: true, links: null
+  });
+}
+
+function carryBookDetailEntries_(payload) {
+  const items = {};
+  const manager = window.ShumiLibraryLocalIndex;
+  if (!payload || payload.version !== 2 || typeof payload.datasetRevision !== 'string' ||
+      !/^[A-Za-z0-9_-]+$/.test(payload.datasetRevision) || payload.datasetRevision === 'unavailable' ||
+      !manager || typeof manager.matchBookDetail !== 'function' ||
+      typeof manager.getBookById !== 'function') return items;
+
+  for (const [key, entry] of recentBookDetailEntries_(payload)) {
+    const detail = entry.detail;
+    if (!detail || !detail.bookId || detailContentMatchesIndex_(detail) !== true ||
+        key !== getBookDetailCacheKey_(detail, payload.datasetRevision)) continue;
+    const current = rebuildVerifiedBookDetail_(detail);
+    if (current) items[getBookDetailCacheKey_(current)] = { savedAt: entry.savedAt, detail: current };
+  }
+  return items;
+}
+
+function syncPersistentBookDetailRevision_(revision) {
+  const payload = readPersistentBookDetailCache_();
+  if (payload && payload.version === 2 && payload.datasetRevision === revision) return;
+
+  // The startup fallback can announce a revision before its index arrives.
+  // Old keys stay inaccessible. Leave them on disk until we can check them.
+  const manager = window.ShumiLibraryLocalIndex;
+  if (payload && payload.version === 2 && payload.datasetRevision &&
+      manager && typeof manager.matchBookDetail === 'function' &&
+      manager.getRevision() !== revision) return;
+
+  const items = carryBookDetailEntries_(payload);
+  // Only a second notification for the same revision can leave entries here.
+  // Include foreground replies received while the index was still downloading.
+  for (const [key, entry] of bookDetailCache) {
+    if (detailContentMatchesIndex_(entry.detail) !== false) items[key] = entry;
+  }
+  writePersistentBookDetailCache_({
+    version: 2, datasetRevision: revision,
+    items: Object.fromEntries(recentBookDetailEntries_({ items }))
+  });
+}
+
 function syncBookDetailCacheRevision_(datasetRevision) {
   const revision = String(datasetRevision || '').trim();
-  if (!revision || revision === currentDatasetRevision) return;
+  if (!revision) return;
+  if (revision === currentDatasetRevision) {
+    syncPersistentBookDetailRevision_(revision);
+    return;
+  }
 
   currentDatasetRevision = revision;
   bookDetailRequestGeneration += 1;
@@ -880,14 +971,7 @@ function syncBookDetailCacheRevision_(datasetRevision) {
   const cancelledCallbacks = Array.from(bookDetailInFlightCallbacks.values()).flat();
   bookDetailInFlightCallbacks.clear();
 
-  const payload = readPersistentBookDetailCache_();
-  if (!payload || payload.version !== 2 || payload.datasetRevision !== revision) {
-    writePersistentBookDetailCache_({
-      version: 2,
-      datasetRevision: revision,
-      items: {}
-    });
-  }
+  syncPersistentBookDetailRevision_(revision);
   // Release waiters before a response from the previous dataset can arrive.
   cancelledCallbacks.forEach(callback => callback(null, createStaleBookDetailError_()));
   invalidateSeriesBooksRequests_();
@@ -905,17 +989,14 @@ if (pendingBookDetailCacheRevision) {
   syncBookDetailCacheRevision_(queuedRevision);
 }
 
-function rememberPersistentBookDetail_(key, detail) {
+function rememberPersistentBookDetail_(key, entry) {
+  // A shelf can be opened before IndexedDB has supplied the saved revision.
+  // Keep that reply in memory without relabelling the previous disk cache.
+  if (!currentDatasetRevision || currentDatasetRevision === 'unavailable') return;
   const payload = readPersistentBookDetailCache_();
-  if (!payload || !key || !detail || typeof detail !== 'object') return;
+  if (!payload || payload.datasetRevision !== currentDatasetRevision) return;
 
-  const now = Date.now();
-  payload.version = 2;
-  payload.datasetRevision = currentDatasetRevision;
-  payload.items[key] = {
-    savedAt: now,
-    detail: detail
-  };
+  payload.items[key] = entry;
 
   schedulePersistentBookDetailSave_();
 }
@@ -933,18 +1014,7 @@ function flushPersistentBookDetailSave_() {
     bookDetailPersistentSaveTimer = 0;
     return;
   }
-  const now = Date.now();
-
-  const entries = Object.keys(payload.items)
-    .map(cacheKey => ({ key: cacheKey, entry: payload.items[cacheKey] }))
-    .filter(item => item.entry && now - Number(item.entry.savedAt || 0) <= BOOK_DETAIL_PERSISTENT_CACHE_TTL_MS)
-    .sort((a, b) => Number(b.entry.savedAt || 0) - Number(a.entry.savedAt || 0))
-    .slice(0, BOOK_DETAIL_PERSISTENT_CACHE_LIMIT);
-
-  payload.items = {};
-  entries.forEach(item => {
-    payload.items[item.key] = item.entry;
-  });
+  payload.items = Object.fromEntries(recentBookDetailEntries_(payload));
   writePersistentBookDetailCache_(payload);
 }
 
@@ -981,23 +1051,34 @@ function getPersistentBookDetail_(book, key) {
   const entry = payload.items[key];
   if (!entry || !entry.detail || typeof entry.detail !== 'object') return null;
 
-  if (Date.now() - Number(entry.savedAt || 0) > BOOK_DETAIL_PERSISTENT_CACHE_TTL_MS) {
+  if (!isBookDetailEntryFresh_(entry, Date.now()) || detailContentMatchesIndex_(entry.detail) === false) {
     delete payload.items[key];
     schedulePersistentBookDetailSave_();
     return null;
   }
 
   if (!isPersistentBookDetailMatch_(book, entry.detail)) return null;
-  return entry.detail;
+  return entry;
 }
 
 function mergeDeferredBookDetails_(book, detail) {
   if (!book || !detail || typeof detail !== 'object') return book;
 
+  const entry = bookDetailCache.get(getBookDetailCacheKey_(book));
+  const savedAt = entry && entry.detail === detail ? entry.savedAt : Date.now();
+  if (detailContentMatchesIndex_(detail) === true) {
+    detail = rebuildVerifiedBookDetail_(detail);
+    if (!detail) return book;
+  }
+  if (book.isbn !== detail.isbn && detail.isbn !== undefined) {
+    book.img = '';
+    book.img400 = '';
+  }
   Object.keys(detail).forEach(key => {
     book[key] = detail[key];
   });
   book.detailLoaded = true;
+  book.detailSavedAt = savedAt;
   book.seriesCountRevision = String(currentDatasetRevision || '');
   book.detailLoading = false;
   book.detailError = '';
@@ -1039,12 +1120,20 @@ function handleDeferredBookDetailResult_(book, index, dataArr, seriesContext, op
     return;
   }
 
-  if (detail && !isPersistentBookDetailMatch_(book, detail)) {
+  if (detail && (!isPersistentBookDetailMatch_(book, detail) || detailContentMatchesIndex_(detail) === false)) {
     detail = null;
-    error = new Error('Book detail identity mismatch');
+    error = new Error('Book detail identity or content mismatch');
+    const revision = currentDatasetRevision;
     const localIndexManager = window.ShumiLibraryLocalIndex;
-    if (localIndexManager && typeof localIndexManager.checkForUpdates === 'function') {
-      Promise.resolve(localIndexManager.checkForUpdates()).catch(function() {});
+    if (!opt.prefetch && localIndexManager && typeof localIndexManager.checkForUpdates === 'function') {
+      // A newer GAS reply can beat the index download. Retry only for the
+      // visible book, and only if the index actually moved to another revision.
+      Promise.resolve(localIndexManager.checkForUpdates()).then(function() {
+        if (revision !== currentDatasetRevision && !book.detailLoading && !book.detailLoaded &&
+            isBookPopupOpen_() && !isSeriesPopupOpen_() && popupData?.[popupIndex] === book) {
+          schedulePopupCurrentDetailRender_(book, popupIndex, popupData, popupSeriesContext, 1);
+        }
+      }).catch(function() {});
     }
   }
 
@@ -2752,6 +2841,9 @@ function mountPopupCardFlip_(book) {
     back.querySelector('[data-popup-card-front]').onclick = () => turnPopupCard_(false);
     back.querySelector('[data-popup-card-prev]').onclick = () => popupMove(-1);
     back.querySelector('[data-popup-card-next]').onclick = () => popupMove(1);
+  }
+  if (book.seriesCountRevision === currentDatasetRevision) {
+    popupCardFlip_.revision = currentDatasetRevision;
   }
   const flip = document.createElement('button');
   flip.type = 'button';

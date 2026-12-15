@@ -337,7 +337,13 @@ test('saved data is search-only and serves the same JSONP response with fresh us
   const writes = f.state.writes.length;
   const attempts = f.state.lockAttempts.length;
   const initial = f.query();
-  assert.deepEqual(Object.keys(initial).sort(), ['columns', 'metadata', 'records', 'revision', 'version']);
+  assert.deepEqual(Object.keys(initial).sort(), ['columns', 'detailTagsV1', 'metadata', 'records', 'revision', 'version']);
+  assert.equal(initial.detailTagsV1.length, initial.records.length * 16);
+  assert.match(initial.detailTagsV1, /^[A-Za-z0-9_-]+$/);
+  const tag = crypto.createHash('sha256')
+    .update(JSON.stringify([1, initial.records[0][1], '', memo, summary]))
+    .digest('base64url').slice(0, 16);
+  assert.equal(initial.detailTagsV1, tag);
   assert.deepEqual(initial.metadata.userPreferences, { resultViewMode: 'card' });
   assert.equal(currentTitle(initial), '検索対象の本');
   assert.deepEqual(initial.metadata.quickBrowseCounts.story, { '冒険': 1 });
@@ -361,6 +367,16 @@ test('saved data is search-only and serves the same JSONP response with fresh us
   assert.deepEqual(fresh.query(), expected);
   assert.equal(fresh.state.writes.length, 0);
   assert.equal(fresh.state.triggers.length, 0);
+});
+
+test('detail tags match SHA-256 for UTF-8, block boundaries and reused scratch buffers', () => {
+  const f = saved();
+  const tag = f.api.createBookDetailTagger_();
+  for (const n of [46000, 0, ...Array.from({ length: 144 }, (_, i) => i)]) {
+    const input = ['00000000-0000-4000-8000-000000000001', '¥1,234', '備考\r\n𠮷📚', 'あ'.repeat(n) + ' '];
+    const expected = crypto.createHash('sha256').update(JSON.stringify([1, ...input])).digest('base64url');
+    assert.equal(tag(...input), expected.slice(0, 16), 'length ' + n);
+  }
 });
 
 test('conditional and warm requests bypass the persisted snapshot', () => {

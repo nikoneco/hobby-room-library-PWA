@@ -168,6 +168,27 @@ assert.equal(label.textContent, '12巻');
 assert.equal(label.attributes['aria-hidden'], 'true');
 assert.match(first.attributes['aria-label'], /12巻/);
 assert.equal(renderedBooks()[1].querySelector('.shelf-book-volume'), null);
+// On touch screens a cached book can open over the tap coordinate before
+// the browser dispatches a second (compatibility) click on the author.
+const timers = [];
+window.setTimeout = callback => timers.push(callback);
+const finger = { pointerType: 'touch', clientX: 85, clientY: 422 };
+first.fire('pointerdown', finger);
+assert(first.fire('pointerup', finger).defaultPrevented);
+assert.equal(opened.index, 0);
+assert(first.fire('touchend', { cancelable: true }).defaultPrevented);
+opened = null;
+first.fire('pointerdown', finger);
+first.fire('pointerup', { ...finger, clientX: 110 });
+assert(!first.fire('touchend', { cancelable: true }).defaultPrevented);
+first.fire('pointerdown', finger);
+first.fire('pointercancel');
+first.fire('pointerup', finger);
+assert(!first.fire('touchend', { cancelable: true }).defaultPrevented);
+assert.equal(opened, null, 'a drag or cancellation must not open a book');
+timers.forEach(callback => callback());
+first.onkeydown({ key: 'Enter', preventDefault() {}, stopPropagation() {} });
+assert.equal(opened.book, books[0]);
 first.focus();
 assert(shelf.fire('keydown', { key: 'End', target: first }).defaultPrevented);
 flushFrames();

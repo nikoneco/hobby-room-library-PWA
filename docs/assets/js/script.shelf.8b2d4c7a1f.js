@@ -944,6 +944,7 @@ function createShelfBookElement_(book, originalIndex, data, revealIndex) {
   }
 
   function startShelfTap_(x, y) {
+    suppressNextClick = false;
     tapStart = { x, y };
   }
 
@@ -1014,7 +1015,14 @@ function createShelfBookElement_(book, originalIndex, data, revealIndex) {
     clearShelfTap_();
   });
 
-  if (!window.PointerEvent) {
+  if (window.PointerEvent) {
+    // A cache hit can put an author link under the finger before Chrome
+    // dispatches its compatibility click. Cancel only the touch that opened
+    // the popup, on the original target, so the next tap is still usable.
+    button.addEventListener('touchend', function(e) {
+      if (suppressNextClick && e.cancelable) e.preventDefault();
+    }, { passive: false });
+  } else {
     button.addEventListener('touchstart', function(e) {
       const touch = e.changedTouches && e.changedTouches[0];
       if (!touch) return;

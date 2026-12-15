@@ -311,6 +311,20 @@
   let localIndexRecords = [];
   let localIndexByBookId = new Map();
   let localIndexByRowIndex = new Map();
+  const tagBookDetail = (__CREATE_DETAIL_TAGGER__)();
+
+  // The content itself must agree with the active index. A server reply can
+  // already belong to the next revision while a saved index is being checked.
+  // null means use the old revision-only policy, never cross a revision.
+  function matchBookDetail_(revision, detail) {
+    if (!localIndexPayload || revision !== localIndexPayload.revision || !detail) return null;
+    const record = localIndexByBookId.get(detail.bookId);
+    if (record === null) return false; // The UUID appears in multiple rows.
+    if (!record || !record.detailTag) return null;
+    const { bookId, price, memo, summary } = detail;
+    return typeof price === 'string' && typeof memo === 'string' && typeof summary === 'string' &&
+      tagBookDetail(bookId, price, memo, summary) === record.detailTag;
+  }
   let localIndexLoadPromise = null;
   let localIndexRefreshPromise = null;
   let localIndexRevisionRead = null;
@@ -1006,8 +1020,19 @@
     });
     localIndexByBookId = new Map();
     localIndexByRowIndex = new Map();
-    converted.forEach(function(record) {
-      if (record.book.bookId) localIndexByBookId.set(String(record.book.bookId), record);
+    const tags = payload.detailTagsV1;
+    const tagged = typeof tags === 'string' && tags.length === converted.length * 16 &&
+      !/[^A-Za-z0-9_-]/.test(tags);
+    converted.forEach(function(record, i) {
+      const id = record.book.bookId;
+      // An ambiguous UUID cannot identify the book in an old results list.
+      // Keep the row lookup, but never substitute the first or last match.
+      const duplicate = localIndexByBookId.has(id);
+      if (tagged && !duplicate &&
+          /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)) {
+        record.detailTag = tags.slice(16 * i, 16 * (i + 1));
+      }
+      if (id) localIndexByBookId.set(id, duplicate ? null : record);
       localIndexByRowIndex.set(Number(record.book.rowIndex), record);
     });
     if (updated) {
@@ -1486,6 +1511,7 @@
       }).map(function(record) { return record.book.seriesSearchTitle; })));
     },
     getPreviewIndex: function() { return localIndexRecords.map(function(record) { return record.index; }); },
+    matchBookDetail: matchBookDetail_,
     getBookById: function(bookId) {
       const record = localIndexByBookId.get(String(bookId || ''));
       return record ? cloneLocalBook_(record) : null;
