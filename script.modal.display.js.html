@@ -50,6 +50,9 @@ function showPopup(book, index, dataArr, seriesContext, options) {
   if (!wasPopupOpen) {
     cancelBookLift_();
     lift = beginBookLift_(popupOptions.liftSource, sourceBook, dataArr);
+  } else if (popupOptions.liftSource && isSeriesPopupOpen_()) {
+    cancelBookLift_();
+    lift = captureSeriesBookLift_(popupOptions.liftSource, sourceBook);
   } else {
     syncBookLiftRender_(sourceBook);
   }
@@ -178,7 +181,8 @@ function showPopup(book, index, dataArr, seriesContext, options) {
   }
 
   clearPopupMotionState_(popupContent);
-  openBookLift_(lift, overlay, popupContent, img);
+  // Inside the dialog, fade only the details so the search results never show through the card.
+  openBookLift_(lift, wasPopupOpen ? info : overlay, popupContent, img);
 
   overlay.onclick = function(e) {
     if (e.target === overlay) closeBookPopup_();

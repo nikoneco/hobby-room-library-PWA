@@ -346,7 +346,7 @@ function renderSearchResultSeriesPanel_(group, seriesBooks, returnBook) {
           sourceBook,
           items,
           group
-        });
+        }, { liftSource: button });
       };
       fragment.appendChild(button);
     });
@@ -446,7 +446,7 @@ function showSeriesPanel(sourceBook, seriesBooks, returnContext, returnBook) {
       const idx = Number(btn.getAttribute('data-series-index'));
       const book = items[idx];
       if (!book) return;
-      showPopup(book, idx, items, { sourceBook, items, returnContext });
+      showPopup(book, idx, items, { sourceBook, items, returnContext }, { liftSource: btn });
     };
   });
 

@@ -115,7 +115,14 @@ function beginBookLift_(element, book, data) {
   return cover && { ...cover, source, view };
 }
 
-function openBookLift_(cover, overlay, panel, destination) {
+function captureSeriesBookLift_(button, book) {
+  // The series list is replaced by the detail. Keep the outer shelf/result return origin.
+  const image = bookLiftSourceImage_(button);
+  const cover = captureBookLiftCover_(image || button.querySelector('.series-volume-label'), book);
+  return cover && { ...cover, view: image ? 'card' : 'list' };
+}
+
+function openBookLift_(cover, reveal, panel, destination) {
   if (!cover) return;
   panel.classList.add('popup-no-rise');
   const end = bookLiftRect_(destination, cover.ratio);
@@ -132,7 +139,7 @@ function openBookLift_(cover, overlay, panel, destination) {
     { transform: bookLiftTransform_(cover.from, grow, lift), offset: list ? .18 : .24, easing: 'cubic-bezier(.25,.75,.25,1)' },
     { transform: bookLiftTransform_(end) }
   ], duration, 'linear');
-  motion.effects.push(overlay.animate([
+  motion.effects.push(reveal.animate([
     { opacity: 0, offset: 0 }, { opacity: 0, offset: list ? .1 : .16 }, { opacity: 1, offset: .88 }, { opacity: 1 }
   ], { duration, easing: 'ease-out', fill: 'both' }));
 

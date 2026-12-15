@@ -2413,7 +2413,7 @@ function renderSearchResultSeriesPanel_(group, seriesBooks, returnBook) {
           sourceBook,
           items,
           group
-        });
+        }, { liftSource: button });
       };
       fragment.appendChild(button);
     });
@@ -2513,7 +2513,7 @@ function showSeriesPanel(sourceBook, seriesBooks, returnContext, returnBook) {
       const idx = Number(btn.getAttribute('data-series-index'));
       const book = items[idx];
       if (!book) return;
-      showPopup(book, idx, items, { sourceBook, items, returnContext });
+      showPopup(book, idx, items, { sourceBook, items, returnContext }, { liftSource: btn });
     };
   });
 
@@ -2981,7 +2981,14 @@ function beginBookLift_(element, book, data) {
   return cover && { ...cover, source, view };
 }
 
-function openBookLift_(cover, overlay, panel, destination) {
+function captureSeriesBookLift_(button, book) {
+  // The series list is replaced by the detail. Keep the outer shelf/result return origin.
+  const image = bookLiftSourceImage_(button);
+  const cover = captureBookLiftCover_(image || button.querySelector('.series-volume-label'), book);
+  return cover && { ...cover, view: image ? 'card' : 'list' };
+}
+
+function openBookLift_(cover, reveal, panel, destination) {
   if (!cover) return;
   panel.classList.add('popup-no-rise');
   const end = bookLiftRect_(destination, cover.ratio);
@@ -2998,7 +3005,7 @@ function openBookLift_(cover, overlay, panel, destination) {
     { transform: bookLiftTransform_(cover.from, grow, lift), offset: list ? .18 : .24, easing: 'cubic-bezier(.25,.75,.25,1)' },
     { transform: bookLiftTransform_(end) }
   ], duration, 'linear');
-  motion.effects.push(overlay.animate([
+  motion.effects.push(reveal.animate([
     { opacity: 0, offset: 0 }, { opacity: 0, offset: list ? .1 : .16 }, { opacity: 1, offset: .88 }, { opacity: 1 }
   ], { duration, easing: 'ease-out', fill: 'both' }));
 
@@ -3150,6 +3157,9 @@ function showPopup(book, index, dataArr, seriesContext, options) {
   if (!wasPopupOpen) {
     cancelBookLift_();
     lift = beginBookLift_(popupOptions.liftSource, sourceBook, dataArr);
+  } else if (popupOptions.liftSource && isSeriesPopupOpen_()) {
+    cancelBookLift_();
+    lift = captureSeriesBookLift_(popupOptions.liftSource, sourceBook);
   } else {
     syncBookLiftRender_(sourceBook);
   }
@@ -3278,7 +3288,8 @@ function showPopup(book, index, dataArr, seriesContext, options) {
   }
 
   clearPopupMotionState_(popupContent);
-  openBookLift_(lift, overlay, popupContent, img);
+  // Inside the dialog, fade only the details so the search results never show through the card.
+  openBookLift_(lift, wasPopupOpen ? info : overlay, popupContent, img);
 
   overlay.onclick = function(e) {
     if (e.target === overlay) closeBookPopup_();

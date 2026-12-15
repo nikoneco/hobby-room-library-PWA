@@ -371,7 +371,9 @@ for (const entry of ['search', 'detail']) {
     appendChild(fragment) { this.children = buttons = fragment.children; }
   } : null;
   info.querySelectorAll = selector => selector === '.series-list-item'
-    ? (buttons = items.map(button)) : [];
+    ? (buttons = items.map((_, idx) => Object.assign(button(), {
+      getAttribute(name) { return name === 'data-series-index' ? String(idx) : null; }
+    }))) : [];
   h.c.setupBookImageElement_ = () => {};
   h.c.showPopup = (...args) => { opened = args; };
   h.window.seriesFixture.setFreshness('failed');
@@ -391,10 +393,14 @@ for (const entry of ['search', 'detail']) {
   h.advance(16);
   assert.equal(focused, buttons[1]);
   assert.equal(centered, buttons[1]);
+  buttons[1].onclick({ stopPropagation() {} });
+  assert.equal(opened[0].title, lastBook.title);
+  assert.equal(opened[4].liftSource, buttons[1], entry + ' lifts from the selected volume');
   if (entry === 'detail') {
     h.nodes.get('series-panel-back-detail').onclick({ stopPropagation() {} });
     assert.equal(opened[0], sourceBook, 'the original entry point is preserved separately');
     assert.equal(opened[1], series.returnContext.index);
+    assert.equal(opened[4], undefined, 'returning to the parent detail does not trigger a second lift');
   }
   focused = centered = null;
   h.c.returnToPopupSeriesPanel_(lastBook, series);

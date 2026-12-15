@@ -130,6 +130,27 @@ async function checkMotion() {
   assert.equal(body.children.length, 0, 'a refreshed sensitivity flag immediately discards the open snapshot');
   assert.equal(context.captureBookLiftCover_(image(first), { ...first, mask: true }).url, masked);
 
+  const origin = state('bookLiftOrigin_');
+  const button = box('BUTTON');
+  button.append(image(next));
+  const grid = context.captureSeriesBookLift_(button, next);
+  assert.equal(grid.url, next.url);
+  assert.equal(grid.view, 'card');
+  assert.equal(context.captureSeriesBookLift_(button, { ...next, mask: true }).url, masked);
+  const label = box('SPAN', 76, 182, 84, 30);
+  button.querySelector = selector => selector === '.series-volume-label' ? label : null;
+  const row = context.captureSeriesBookLift_(button, next);
+  assert.equal(row.url, generated);
+  assert.equal(row.view, 'list');
+  assert.equal(row.from.y, label.y);
+  assert.equal(state('bookLiftOrigin_'), origin, 'the parent book still returns to the original shelf or result');
+  button.isConnected = label.isConnected = false;
+  context.openBookLift_(row, overlay, panel, destination);
+  assert.equal(state('bookLiftMotion_').travel.options.duration, 250);
+  context.cancelBookLift_();
+  assert.equal(context.captureSeriesBookLift_(button, next), null);
+  assert(!destination.classList.contains('book-lift-cover-hidden'));
+
   context.openBookLift_(listCover, overlay, panel, destination);
   reduced = true;
   events.get('change')();
