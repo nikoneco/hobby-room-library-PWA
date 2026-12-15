@@ -415,6 +415,7 @@ function writePwaFiles() {
   './assets/librarian-presence.jpg',
   './assets/room-map.webp',
   './assets/room-map-librarian.webp',
+  './assets/room-map-walk.webp',
   './assets/js/' + gasRunShimAssetName,
   './assets/js/pwa-client.js',
   './assets/js/' + pwaClientAssetName,

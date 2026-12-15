@@ -114,17 +114,17 @@ function renderShelfJumpNav_(groups, totalCount, immersive) {
   nav.className = isImmersive ? 'shelf-jump-nav immersive' : 'shelf-jump-nav';
   nav.setAttribute('aria-label', '本棚ジャンプ');
 
+  const header = document.createElement('div');
+  header.className = 'shelf-jump-nav-header';
+  const label = document.createElement('div');
+  label.className = 'shelf-jump-nav-label';
+  const labelText = groups.length > 1 ? '棚ジャンプ' : '本棚';
+  label.textContent = Number.isFinite(totalCount) ? `${labelText} / ${totalCount}冊` : labelText;
+  header.appendChild(label);
+  nav.appendChild(header);
+  renderShelfFindControls_(header, nav);
+
   if (isImmersive) {
-    const header = document.createElement('div');
-    header.className = 'shelf-jump-nav-header';
-
-    const label = document.createElement('div');
-    label.className = 'shelf-jump-nav-label';
-    label.textContent = Number.isFinite(totalCount)
-      ? `棚ジャンプ / ${totalCount}冊`
-      : '棚ジャンプ';
-    header.appendChild(label);
-
     const topButton = document.createElement('button');
     topButton.type = 'button';
     topButton.className = 'shelf-jump-top-btn';
@@ -134,15 +134,6 @@ function renderShelfJumpNav_(groups, totalCount, immersive) {
       window.scrollTo({ top: 0, behavior: 'smooth' });
     };
     header.appendChild(topButton);
-
-    nav.appendChild(header);
-  } else {
-    const label = document.createElement('div');
-    label.className = 'shelf-jump-nav-label';
-    label.textContent = Number.isFinite(totalCount)
-      ? `棚ジャンプ / ${totalCount}冊`
-      : '棚ジャンプ';
-    nav.appendChild(label);
   }
 
   const chips = document.createElement('div');
@@ -159,7 +150,8 @@ function renderShelfJumpNav_(groups, totalCount, immersive) {
     chips.appendChild(mapButton);
   }
 
-  groups.forEach((group, index) => {
+  const jumpGroups = groups.length > 1 ? groups : [];
+  jumpGroups.forEach((group, index) => {
     const groupCount = group.count || getShelfGroupBookCount_(group);
     const button = document.createElement('button');
     button.type = 'button';
@@ -179,7 +171,7 @@ function renderShelfJumpNav_(groups, totalCount, immersive) {
     chips.appendChild(button);
   });
 
-  nav.appendChild(chips);
+  if (chips.children.length) nav.appendChild(chips);
   return nav;
 }
 </script>

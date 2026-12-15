@@ -113,17 +113,17 @@ function renderShelfJumpNav_(groups, totalCount, immersive) {
   nav.className = isImmersive ? 'shelf-jump-nav immersive' : 'shelf-jump-nav';
   nav.setAttribute('aria-label', '本棚ジャンプ');
 
+  const header = document.createElement('div');
+  header.className = 'shelf-jump-nav-header';
+  const label = document.createElement('div');
+  label.className = 'shelf-jump-nav-label';
+  const labelText = groups.length > 1 ? '棚ジャンプ' : '本棚';
+  label.textContent = Number.isFinite(totalCount) ? `${labelText} / ${totalCount}冊` : labelText;
+  header.appendChild(label);
+  nav.appendChild(header);
+  renderShelfFindControls_(header, nav);
+
   if (isImmersive) {
-    const header = document.createElement('div');
-    header.className = 'shelf-jump-nav-header';
-
-    const label = document.createElement('div');
-    label.className = 'shelf-jump-nav-label';
-    label.textContent = Number.isFinite(totalCount)
-      ? `棚ジャンプ / ${totalCount}冊`
-      : '棚ジャンプ';
-    header.appendChild(label);
-
     const topButton = document.createElement('button');
     topButton.type = 'button';
     topButton.className = 'shelf-jump-top-btn';
@@ -133,15 +133,6 @@ function renderShelfJumpNav_(groups, totalCount, immersive) {
       window.scrollTo({ top: 0, behavior: 'smooth' });
     };
     header.appendChild(topButton);
-
-    nav.appendChild(header);
-  } else {
-    const label = document.createElement('div');
-    label.className = 'shelf-jump-nav-label';
-    label.textContent = Number.isFinite(totalCount)
-      ? `棚ジャンプ / ${totalCount}冊`
-      : '棚ジャンプ';
-    nav.appendChild(label);
   }
 
   const chips = document.createElement('div');
@@ -158,7 +149,8 @@ function renderShelfJumpNav_(groups, totalCount, immersive) {
     chips.appendChild(mapButton);
   }
 
-  groups.forEach((group, index) => {
+  const jumpGroups = groups.length > 1 ? groups : [];
+  jumpGroups.forEach((group, index) => {
     const groupCount = group.count || getShelfGroupBookCount_(group);
     const button = document.createElement('button');
     button.type = 'button';
@@ -178,8 +170,549 @@ function renderShelfJumpNav_(groups, totalCount, immersive) {
     chips.appendChild(button);
   });
 
-  nav.appendChild(chips);
+  if (chips.children.length) nav.appendChild(chips);
   return nav;
+}
+
+let shelfFind_ = null;
+
+function createShelfFindButton_(name, label, icon, extraClass) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'shelf-find-' + name + (extraClass ? ' ' + extraClass : '');
+  button.setAttribute('aria-label', label);
+  button.title = label;
+  button.innerHTML = uiIcon_(icon);
+  return button;
+}
+
+function renderShelfFindControls_(header, nav) {
+  const toggle = createShelfFindButton_('toggle', '本棚内を検索', 'search', 'shelf-jump-top-btn');
+  toggle.setAttribute('aria-expanded', 'false');
+  toggle.setAttribute('aria-controls', 'shelfFindPanel');
+  header.appendChild(toggle);
+
+  const panel = document.createElement('form');
+  panel.id = 'shelfFindPanel';
+  panel.className = 'shelf-find-panel';
+  panel.hidden = true;
+  panel.setAttribute('role', 'search');
+  panel.setAttribute('aria-label', '本棚内検索');
+
+  const field = document.createElement('div');
+  field.className = 'shelf-find-field';
+  const input = document.createElement('input');
+  input.id = 'shelfFindInput';
+  input.className = 'shelf-find-input';
+  input.type = 'search';
+  input.placeholder = '棚の本を探す';
+  input.setAttribute('aria-label', '書名・読み・著者・出版社で棚の本を探す');
+  input.autocomplete = 'off';
+  input.enterKeyHint = 'search';
+  field.appendChild(input);
+  field.appendChild(createShelfFindButton_('clear', '検索語を消去', 'close'));
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'shelf-find-close';
+  close.textContent = '閉じる';
+  close.setAttribute('aria-label', '本棚内検索を閉じる');
+  field.appendChild(close);
+  panel.appendChild(field);
+
+  const paging = document.createElement('div');
+  paging.className = 'shelf-find-paging';
+  paging.appendChild(createShelfFindButton_('prev', '前の一致へ', 'chevronDown'));
+  const progress = document.createElement('span');
+  progress.className = 'shelf-find-progress';
+  const status = document.createElement('span');
+  status.className = 'shelf-find-status';
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-atomic', 'true');
+  progress.appendChild(status);
+  const place = document.createElement('span');
+  place.className = 'shelf-find-location';
+  place.setAttribute('aria-hidden', 'true');
+  progress.appendChild(place);
+  paging.appendChild(progress);
+  paging.appendChild(createShelfFindButton_('next', '次の一致へ', 'chevronDown'));
+  panel.appendChild(paging);
+  const notice = document.createElement('small');
+  notice.className = 'shelf-find-notice';
+  notice.setAttribute('role', 'status');
+  notice.hidden = true;
+  notice.textContent = '一部の本は読み・出版社を検索できません';
+  panel.appendChild(notice);
+  nav.appendChild(panel);
+}
+
+function getShelfFindFields_(book, manager, scope) {
+  let localBook;
+  if (book.yomi == null || book.publisher == null) {
+    const candidate = book.bookId
+      ? manager?.getBookById?.(book.bookId)
+      : book.rowIndex == null ? null : manager?.getBookByRowIndex?.(book.rowIndex);
+    // Old shelf caches may only have a row number. Confirm its identity before
+    // using any metadata from a newer index.
+    if (candidate && (book.bookId
+      ? candidate.bookId === book.bookId
+      : candidate.title === book.title && candidate.isbn === book.isbn)) localBook = candidate;
+  }
+  const reading = book.yomi ?? localBook?.yomi;
+  const publisher = book.publisher ?? localBook?.publisher;
+  if (reading == null || publisher == null) scope.limited = true;
+  return [
+    book.title, reading, book.author || localBook?.author,
+    ...(book.contributors || []), publisher
+  ].map(normalizeKana).filter(Boolean);
+}
+
+function mountShelfFind_(container, rows, books, findIndexById, revealBook) {
+  const nav = container.querySelector('.shelf-jump-nav');
+  const toggle = nav.querySelector('.shelf-find-toggle');
+  const panel = nav.querySelector('.shelf-find-panel');
+  const input = panel.querySelector('.shelf-find-input');
+  const prev = panel.querySelector('.shelf-find-prev');
+  const next = panel.querySelector('.shelf-find-next');
+  const clear = panel.querySelector('.shelf-find-clear');
+  const close = panel.querySelector('.shelf-find-close');
+  const status = panel.querySelector('.shelf-find-status');
+  const place = panel.querySelector('.shelf-find-location');
+  const notice = panel.querySelector('.shelf-find-notice');
+  const scope = { limited: false };
+
+  let textIndex = null;
+  let appliedQuery = '';
+  let counts = null;
+  let matches = [];
+  let matchedIndexes = new Set();
+  let current = 0;
+  let located = -1;
+  let locateTimer = 0;
+  let composing = false;
+  let position = null;
+  let queryFrame = 0;
+  let viewportFrame = 0;
+  let queryJump = 0;
+
+  function decorate_(button, index) {
+    const active = counts !== null && index === matches[current];
+    const match = matchedIndexes.has(index);
+    const highlighted = index === located;
+    button.classList.toggle('is-shelf-find-match', match);
+    button.classList.toggle('is-shelf-find-current', active);
+    button.classList.toggle('is-shelf-find-located', highlighted);
+    button.classList.toggle('is-shelf-find-dim', counts !== null && !match && !highlighted);
+    if (active) button.setAttribute('aria-current', 'true');
+    else button.removeAttribute('aria-current');
+  }
+
+  function updateBooks_() {
+    rows.forEach(row => row.nodes.forEach((node, index) => decorate_(node, row.offset + index)));
+    prev.disabled = next.disabled = matches.length < 2;
+    clear.disabled = !input.value;
+    const activeBook = books[matches[current]];
+    const position = activeBook && parseBookshelfPosition_(activeBook);
+    const location = position ? position.sectionLabel +
+      (position.levelKey === '__unknown__' ? '' : '-' + position.levelKey) : '';
+    if (place.textContent !== location) place.textContent = location;
+    notice.hidden = !counts || !scope.limited;
+    const label = activeBook ? `${current + 1} / ${matches.length}` : counts ? '一致なし' : '';
+    const description = activeBook ? `${label}冊　${location}　${activeBook.title || 'タイトルなし'}` : label;
+    if (status.getAttribute('aria-label') !== description) {
+      status.textContent = label;
+      status.setAttribute('aria-label', description);
+    }
+  }
+
+  function rememberStrip_(strip) {
+    if (position && !position.strips.has(strip)) position.strips.set(strip, strip.scrollLeft);
+  }
+
+  function restorePosition_() {
+    if (!position) return;
+    const original = position;
+    position = null;
+    original.strips.forEach((left, strip) => { strip.scrollLeft = left; });
+    window.scrollTo({ top: original.top, behavior: 'instant' });
+  }
+
+  function cancelLocation_() {
+    if (locateTimer) window.clearTimeout(locateTimer);
+    locateTimer = 0;
+    located = -1;
+  }
+
+  function revealCurrent_() {
+    const index = matches[current];
+    if (index === undefined) return;
+    revealBook(index, rememberStrip_);
+  }
+
+  function applyQuery_(keepSelection = false) {
+    if (panel.hidden || composing || !container.isConnected) return;
+    const terms = input.value.normalize('NFKC').split(/\s+/).map(normalizeKana).filter(Boolean);
+    const query = terms.join(' ');
+    if (!keepSelection && query === appliedQuery) {
+      clear.disabled = !input.value;
+      return;
+    }
+    const refreshing = keepSelection && query === appliedQuery;
+    const previous = refreshing ? matches[current] : undefined;
+    appliedQuery = query;
+    if (!refreshing) {
+      queryJump = shelfJumpGeneration;
+      cancelLocation_();
+    }
+    counts = null;
+    matches = [];
+    matchedIndexes.clear();
+    current = 0;
+    if (terms.length) {
+      if (!position) position = { top: window.scrollY, strips: new Map() };
+      if (!textIndex) {
+        scope.limited = false;
+        textIndex = books.map(book => getShelfFindFields_(book, window.ShumiLibraryLocalIndex, scope));
+      }
+      counts = new Map();
+      rows.forEach(row => {
+        for (let index = row.offset; index < row.offset + row.length; index++) {
+          if (!terms.every(term => textIndex[index].some(field => field.includes(term)))) continue;
+          matches.push(index);
+          matchedIndexes.add(index);
+          counts.set(row.groupKey, (counts.get(row.groupKey) || 0) + 1);
+        }
+      });
+      if (previous !== undefined) current = Math.max(0, matches.indexOf(previous));
+    } else {
+      restorePosition_();
+    }
+    updateBooks_();
+    const map = document.querySelector('.shelf-room-map-overlay.open .shelf-room-map-content');
+    if (map) syncRoomMapMatches_(map);
+    // A background index confirmation must not undo a manual scroll or map jump.
+    if (!refreshing || (previous === undefined && located < 0 && queryJump === shelfJumpGeneration &&
+        document.activeElement === input)) revealCurrent_();
+  }
+
+  function queueQuery_() {
+    if (queryFrame) window.cancelAnimationFrame(queryFrame);
+    const generation = resultRequestGeneration;
+    queryFrame = window.requestAnimationFrame(() => {
+      queryFrame = 0;
+      if (generation === resultRequestGeneration) applyQuery_();
+    });
+  }
+
+  function navigate_(delta) {
+    if (composing) return;
+    applyQuery_();
+    if (matches.length < 2) return;
+    cancelLocation_();
+    current = (current + delta + matches.length) % matches.length;
+    updateBooks_();
+    revealCurrent_();
+  }
+
+  function clearQuery_(closing) {
+    if (queryFrame) window.cancelAnimationFrame(queryFrame);
+    if (viewportFrame) window.cancelAnimationFrame(viewportFrame);
+    queryFrame = viewportFrame = 0;
+    composing = false;
+    input.value = '';
+    appliedQuery = '';
+    textIndex = null;
+    cancelLocation_();
+    counts = null;
+    matches = [];
+    matchedIndexes.clear();
+    current = 0;
+    if (closing) {
+      panel.hidden = true;
+      nav.classList.remove('is-shelf-find-open');
+      toggle.setAttribute('aria-expanded', 'false');
+      toggle.focus({ preventScroll: true });
+    } else {
+      input.focus({ preventScroll: true });
+    }
+    restorePosition_();
+    updateBooks_();
+  }
+
+  function syncStickyTop_() {
+    const header = document.getElementById('searchContainer');
+    const style = header && window.getComputedStyle(header);
+    const pinned = style?.position === 'sticky' || style?.position === 'fixed';
+    const top = pinned ? header.getBoundingClientRect().height + (parseFloat(style.top) || 0) : 0;
+    nav.style.setProperty('--shelf-find-top', Math.ceil(top) + 'px');
+  }
+
+  function onViewportChange_() {
+    if (panel.hidden || viewportFrame) return;
+    const generation = resultRequestGeneration;
+    viewportFrame = window.requestAnimationFrame(() => {
+      viewportFrame = 0;
+      if (!container.isConnected || generation !== resultRequestGeneration || panel.hidden) return;
+      syncStickyTop_();
+      // Mobile keyboards change the visible height asynchronously. Keep the
+      // current result below the search bar without moving input focus.
+      if (!composing && document.activeElement === input && located < 0 &&
+          !document.body.classList.contains('modal-open') &&
+          !document.body.classList.contains('shelf-room-map-modal-open')) revealCurrent_();
+    });
+  }
+
+  function refreshFields_() {
+    if (textIndex && !scope.limited) return;
+    textIndex = null;
+    if (!appliedQuery || composing || !container.isConnected) return;
+    applyQuery_(true);
+  }
+
+  toggle.onclick = () => {
+    if (!panel.hidden) return clearQuery_(true);
+    ++shelfJumpGeneration;
+    position = { top: window.scrollY, strips: new Map() };
+    syncStickyTop_();
+    panel.hidden = false;
+    nav.classList.add('is-shelf-find-open');
+    toggle.setAttribute('aria-expanded', 'true');
+    input.focus({ preventScroll: true });
+  };
+  clear.onclick = () => clearQuery_(false);
+  close.onclick = () => clearQuery_(true);
+  prev.onclick = () => navigate_(-1);
+  next.onclick = () => navigate_(1);
+  panel.onsubmit = event => {
+    event.preventDefault();
+    if (!composing) {
+      applyQuery_();
+      input.blur();
+    }
+  };
+  panel.onkeydown = event => {
+    if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229 || composing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    clearQuery_(true);
+  };
+  input.addEventListener('input', event => {
+    if (!composing && !event.isComposing) queueQuery_();
+  });
+  input.addEventListener('compositionstart', () => { composing = true; });
+  input.addEventListener('compositionend', () => {
+    composing = false;
+    queueQuery_();
+  });
+  window.addEventListener('resize', onViewportChange_);
+  window.visualViewport?.addEventListener('resize', onViewportChange_);
+  document.addEventListener('shumi-library-local-index-ready', refreshFields_);
+  updateBooks_();
+
+  return {
+    decorate: decorate_,
+    rememberStrip: rememberStrip_,
+    getCounts: () => counts,
+    selectGroup(groupKey) {
+      if (!counts?.has(groupKey)) return false;
+      const firstRow = rows.find(row => row.groupKey === groupKey);
+      if (!firstRow) return false;
+      const hit = matches.findIndex(index => index >= firstRow.offset);
+      if (hit < 0) return false;
+      ++shelfJumpGeneration;
+      cancelLocation_();
+      current = hit;
+      updateBooks_();
+      revealBook(matches[hit], rememberStrip_)?.focus({ preventScroll: true });
+      return true;
+    },
+    locate(bookId) {
+      const index = findIndexById(bookId);
+      if (index === undefined) return false;
+      ++shelfJumpGeneration;
+      cancelLocation_();
+      const hit = matches.indexOf(index);
+      if (hit !== -1) current = hit;
+      located = index;
+      updateBooks_();
+      revealBook(index, rememberStrip_)?.focus({ preventScroll: true });
+      locateTimer = window.setTimeout(() => {
+        cancelLocation_();
+        if (container.isConnected) updateBooks_();
+      }, 3000);
+      return true;
+    },
+    disconnect() {
+      if (queryFrame) window.cancelAnimationFrame(queryFrame);
+      if (viewportFrame) window.cancelAnimationFrame(viewportFrame);
+      cancelLocation_();
+      window.removeEventListener('resize', onViewportChange_);
+      window.visualViewport?.removeEventListener('resize', onViewportChange_);
+      document.removeEventListener('shumi-library-local-index-ready', refreshFields_);
+    }
+  };
+}
+
+function getShelfFindCounts_() {
+  return shelfFind_?.getCounts() || null;
+}
+
+function locateShelfBook_(bookId) {
+  return shelfFind_?.locate(bookId) ?? false;
+}
+
+// Map coordinates are the centers of the guide on room-map.webp (1464 x 1075).
+// To enter the east aisle, turn between the central bookcase and the desk chair.
+function getRoomMapWaypoints_([x, y]) {
+  const points = [[161, 915]];
+  if (x > 853) {
+    points.push([161, 684], [908, 684], [908, 500]);
+    if (x > 1100) points.push([986, 500], [986, y]);
+    else if (y !== 505) points.push([x, 500]);
+  } else if (x > 200) {
+    points.push([161, 675], [x, 675]);
+  }
+  points.push([x, y]);
+  return points;
+}
+
+function describeRoomMapPosition_(config, position) {
+  const unit = position.type === 'pcside'
+    ? config.label
+    : `${config.label}の${position.sectionSort === 1 ? '上' : '下'}側ユニット`;
+  if (position.levelKey === '__unknown__') return unit;
+  const level = position.levelKey.normalize('NFKC');
+  return /^[1-9]\d*$/.test(level) ? `${unit}、上から${level}段目` : `${unit}、${position.levelKey}`;
+}
+
+const activeRoomMapGuides_ = new WeakMap();
+
+function clearRoomMapGuide_(content) {
+  activeRoomMapGuides_.get(content)?.();
+  activeRoomMapGuides_.delete(content);
+}
+
+function showRoomMapLibrarian_(content, targetId, position) {
+  clearRoomMapGuide_(content);
+  if (!targetId) return;
+
+  const canvas = content.querySelector('.shelf-room-map-canvas');
+  const caption = content.querySelector('.room-map-guide-caption');
+  const destination = caption?.textContent;
+  const presence = () => document.body.classList.contains('pwa-shell') &&
+    document.body.classList.contains('pwa-librarian-presence');
+  const reduced = () => document.body.classList.contains('pwa-quiet-motion') ||
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  const enabled = presence();
+  let frame = 0;
+  let timeout = 0;
+  let walker;
+  let sprite;
+  let portrait;
+
+  function stopWalk_() {
+    if (frame) window.cancelAnimationFrame(frame);
+    if (timeout) window.clearTimeout(timeout);
+    if (sprite) sprite.onload = sprite.onerror = null;
+    walker?.remove();
+    frame = timeout = 0;
+  }
+
+  activeRoomMapGuides_.set(content, () => {
+    stopWalk_();
+    portrait?.remove();
+    canvas.classList.remove('guide-arrived', 'guide-walking');
+    if (caption) caption.textContent = destination;
+  });
+
+  function arrive_() {
+    stopWalk_();
+    canvas.classList.remove('guide-walking');
+    canvas.classList.add('guide-arrived');
+    if (!enabled || !presence()) return;
+    if (caption) caption.textContent = `「${destination}です。」`;
+    if (!position) {
+      content.querySelector('.room-map-action-details').prepend(portrait);
+      return;
+    }
+    portrait.style.left = `${position[0] / 1464 * 100}%`;
+    portrait.style.top = `${position[1] / 1075 * 100}%`;
+    canvas.appendChild(portrait);
+  }
+
+  if (enabled) {
+    portrait = document.createElement('img');
+    portrait.className = 'room-map-librarian';
+    portrait.src = './assets/room-map-librarian.webp';
+    portrait.width = 168;
+    portrait.height = 240;
+    portrait.alt = '';
+    portrait.setAttribute('aria-hidden', 'true');
+    portrait.draggable = false;
+    portrait.onerror = () => portrait.remove();
+  }
+  if (!enabled || !position || reduced()) {
+    arrive_();
+    return;
+  }
+
+  const points = getRoomMapWaypoints_(position);
+  let length = 0;
+  const legs = points.slice(1).map(([x, y], i) => {
+    const [left, top] = points[i];
+    const dx = x - left;
+    const dy = y - top;
+    const distance = Math.hypot(dx, dy);
+    length += distance;
+    return { left, top, dx, dy, distance, end: length };
+  });
+  const duration = Math.min(2200, Math.max(1050, length * 1.35));
+  let start;
+  let lastPose = '';
+  function step_(now) {
+    if (!content.isConnected) return clearRoomMapGuide_(content);
+    if (start === undefined) start = now;
+    const elapsed = Math.max(0, now - start);
+    if (elapsed >= duration || reduced() || !presence()) return arrive_();
+    const traveled = length * elapsed / duration;
+    const leg = legs.find(part => traveled < part.end);
+    const ratio = 1 - (leg.end - traveled) / leg.distance;
+    const x = leg.left + leg.dx * ratio;
+    const y = leg.top + leg.dy * ratio;
+    walker.style.transform = `translate3d(${x / 1464 * 100}%, ${y / 1075 * 100}%, 0)`;
+    const row = Math.abs(leg.dx) > Math.abs(leg.dy) ? 0 : leg.dy < 0 ? 1 : 2;
+    const column = Math.floor(elapsed / 90) % 4;
+    const facing = row === 0 && leg.dx < 0 ? -1 : 1;
+    const pose = `${column * 100 / 3}% ${row * 50}%`;
+    if (pose !== lastPose) {
+      crop.style.backgroundPosition = lastPose = pose;
+      crop.style.scale = `${facing} 1`;
+    }
+    frame = window.requestAnimationFrame(step_);
+  }
+
+  // Keep the marker and jump action usable even when the atlas is late or unavailable.
+  walker = document.createElement('div');
+  walker.className = 'room-map-walk';
+  walker.setAttribute('aria-hidden', 'true');
+  const crop = document.createElement('div');
+  sprite = document.createElement('img');
+  sprite.alt = '';
+  sprite.draggable = false;
+  walker.appendChild(crop);
+  sprite.onload = () => {
+    window.clearTimeout(timeout);
+    timeout = 0;
+    sprite.onload = sprite.onerror = null;
+    if (!content.isConnected) return clearRoomMapGuide_(content);
+    if (reduced() || !presence()) return arrive_();
+    crop.style.backgroundImage = `url("${sprite.src}")`;
+    canvas.classList.add('guide-walking');
+    canvas.appendChild(walker);
+    step_(performance.now());
+  };
+  sprite.onerror = arrive_;
+  timeout = window.setTimeout(arrive_, 850);
+  sprite.src = './assets/room-map-walk.webp';
 }
 
 function getRoomMapShelfConfigs_() {
@@ -199,7 +732,9 @@ function getRoomMapShelfConfigs_() {
 
 function getRoomMapGroupIndex_(groups, config) {
   const groupKey = config.groupKey || `normal:${config.label}`;
-  return (groups || []).findIndex(group => group && group.key === groupKey);
+  return (groups || []).findIndex(group => group && (group.key === groupKey ||
+    (!config.groupKey && group.key?.startsWith('normal:') &&
+      getBookshelfNumber_(group.key.slice(7)) === Number(config.key))));
 }
 
 function getRoomMapGroupCount_(group) {
@@ -289,26 +824,19 @@ function syncRoomMapCurrent_(root, target) {
   });
 }
 
-function showRoomMapLibrarian_(content, targetId, position) {
-  content.querySelector('.room-map-librarian')?.remove();
-  if (!targetId || !document.body.classList.contains('pwa-shell')) return;
-
-  const librarian = document.createElement('img');
-  librarian.className = 'room-map-librarian';
-  librarian.src = './assets/room-map-librarian.webp';
-  librarian.width = 168;
-  librarian.height = 240;
-  librarian.alt = '';
-  librarian.setAttribute('aria-hidden', 'true');
-  librarian.draggable = false;
-  if (position) {
-    const [x, y] = position;
-    librarian.style.left = `${x / 1464 * 100}%`;
-    librarian.style.top = `${y / 1075 * 100}%`;
-    content.querySelector('.shelf-room-map-canvas').append(librarian);
-  } else {
-    content.querySelector('.room-map-action-details').prepend(librarian);
-  }
+function syncRoomMapMatches_(content) {
+  const counts = getShelfFindCounts_();
+  const title = content.querySelector('.room-map-directory-title');
+  if (title) title.textContent = !counts ? '棚を選ぶ' : counts.size ? '一致した本の冊数' : '一致する本はありません';
+  content.querySelectorAll('button[data-map-group]').forEach(button => {
+    const total = Number(button.dataset.mapTotal);
+    const count = counts?.get(button.dataset.mapGroup) || 0;
+    button.classList.toggle('has-find-matches', count > 0);
+    const label = button.dataset.mapLabel;
+    button.setAttribute('aria-label', counts && total ? `${label}、${count}冊一致` : label);
+    const quantity = button.querySelector('.room-map-quantity');
+    if (quantity) quantity.textContent = String(counts ? count : total);
+  });
 }
 
 function setRoomMapDestination_(content, targetId, description, librarianPosition) {
@@ -394,14 +922,18 @@ function createShelfRoomMapContent_(groups, options) {
         button.dataset.shelfTarget = targetId;
         button.onclick = () => setRoomMapDestination_(content, targetId, description, config.librarian);
       }
-      button.setAttribute('aria-label', count ? description : `${name}は登録なし`);
+      const label = count ? description : `${name}は登録なし`;
+      button.dataset.mapGroup = groups?.[targetIndex]?.key || '';
+      button.dataset.mapTotal = String(count);
+      button.dataset.mapLabel = label;
+      button.setAttribute('aria-label', label);
       return button;
     }
 
     const entry = createButton('room-map-index-button');
     entry.innerHTML = `
       <span class="room-map-index-label${config.key.length > 1 ? ' is-word' : ''}">${escapeHtml(config.key)}</span>
-      <span class="room-map-shelf-count">${count}<small>冊</small></span>
+      <span class="room-map-shelf-count"><span class="room-map-quantity">${count}</span><small>冊</small></span>
     `;
     (onMap ? grid : extraGrid).appendChild(entry);
     if (!onMap) return;
@@ -439,6 +971,8 @@ function createShelfRoomMapContent_(groups, options) {
     if (move.disabled || !target) return;
     if (opt.modal) closeShelfRoomMapOverlay_();
     else setRoomMapDestination_(content);
+    const group = groups.find((_, index) => getShelfNavTargetId_(index) === target.id);
+    if (shelfFind_?.selectGroup(group?.key)) return;
     scrollToRoomMapShelf_(target);
   };
   content.append(viewport, actions);
@@ -471,7 +1005,8 @@ function renderShelfRoomMap_(groups) {
     summaryLabel.textContent = details.open
       ? '趣味部屋マップを閉じる'
       : '趣味部屋マップを開く';
-    if (!details.open) setRoomMapDestination_(content);
+    if (details.open) syncRoomMapMatches_(content);
+    else setRoomMapDestination_(content);
   });
 
   details.appendChild(content);
@@ -496,6 +1031,8 @@ function unmountShelfRoomMapPortal_() {
   shelfRoomMapOpener_ = null;
   document.querySelectorAll('.shelf-room-map-fab, .shelf-room-map-overlay:not(.shelf-room-map-book-location)').forEach(el => {
     if (el && el.parentNode) {
+      const content = el.querySelector('.shelf-room-map-content');
+      if (content) clearRoomMapGuide_(content);
       el.parentNode.removeChild(el);
     }
   });
@@ -569,13 +1106,37 @@ function renderShelfRoomMapOverlay_(groups, location) {
     const viewport = document.createElement('div');
     viewport.className = 'shelf-room-map-viewport modal';
     const canvas = createShelfRoomMapCanvas_();
-    canvas.setAttribute('aria-hidden', 'true');
-    const marker = document.createElement('span');
+    if (!location.bookId) canvas.setAttribute('aria-hidden', 'true');
+    const marker = document.createElement(location.bookId ? 'button' : 'span');
     marker.className = 'room-map-shelf room-map-location-marker';
     decorateRoomMapMarker_(marker, location.config);
     canvas.appendChild(marker);
     viewport.appendChild(canvas);
     panel.appendChild(viewport);
+    if (location.bookId) {
+      const jump = () => {
+        if (bookLocationShelfMap_ !== overlay) return;
+        closeBookLocationShelfMap_();
+        closeBookPopupForNavigation_();
+        if (getCurrentViewMode_() === 'shelf' && locateShelfBook_(location.bookId)) return;
+        showAllBookshelf(location.bookId);
+      };
+      marker.type = 'button';
+      marker.setAttribute('aria-label', `${location.destination}の本を本棚で見る`);
+      marker.onclick = jump;
+      const actions = document.createElement('div');
+      actions.className = 'room-map-actions';
+      const caption = document.createElement('p');
+      caption.className = 'room-map-destination room-map-guide-caption';
+      caption.textContent = location.destination;
+      const move = document.createElement('button');
+      move.type = 'button';
+      move.className = 'room-map-move';
+      move.textContent = '本棚で見る';
+      move.onclick = jump;
+      actions.append(caption, move);
+      panel.appendChild(actions);
+    }
   } else {
     panel.appendChild(createShelfRoomMapContent_(groups, { modal: true }));
   }
@@ -627,7 +1188,9 @@ function openBookLocationShelfMap_(book, opener) {
   const description = position.levelKey === '__unknown__'
     ? position.sectionLabel
     : `${position.sectionLabel}・${position.levelLabel}`;
-  const dialog = renderShelfRoomMapOverlay_(null, { config, description });
+  const bookId = String(book?.bookId || '').trim();
+  const destination = describeRoomMapPosition_(config, position);
+  const dialog = renderShelfRoomMapOverlay_(null, { config, description, destination, bookId });
   if (typeof dialog.showModal !== 'function') return false;
   bookLocationShelfMap_ = dialog;
   bookLocationShelfMapOpener_ = opener;
@@ -638,6 +1201,7 @@ function openBookLocationShelfMap_(book, opener) {
   dialog.querySelector('.shelf-room-map-modal-close').autofocus = true;
   document.body.appendChild(dialog);
   dialog.showModal();
+  showRoomMapLibrarian_(dialog, config.key, config.librarian);
   return true;
 }
 
@@ -647,6 +1211,7 @@ function closeBookLocationShelfMap_() {
   const opener = bookLocationShelfMapOpener_;
   bookLocationShelfMap_ = null;
   bookLocationShelfMapOpener_ = null;
+  clearRoomMapGuide_(dialog);
   dialog.close();
   dialog.remove();
   const focus = opener?.isConnected ? opener : document.querySelector('#image-popup-info [data-book-location-map]');
@@ -657,6 +1222,7 @@ function openShelfRoomMapOverlay_(opener) {
   const overlay = document.querySelector('.shelf-room-map-overlay:not(.shelf-room-map-book-location)');
   if (!overlay || !overlay.hidden) return;
   shelfRoomMapOpener_ = opener || document.activeElement;
+  syncRoomMapMatches_(overlay);
   overlay.hidden = false;
   overlay.querySelector('.shelf-room-map-viewport').scrollTop = 0;
   overlay.classList.add('open');
@@ -769,9 +1335,10 @@ function parseBookshelfPosition_(book) {
 
   const match = shelf.match(/^([①-⑳0-9０-９]+)\s*[-－ー―]\s*(上|下)$/);
   if (match) {
-    const bookcaseLabel = match[1];
+    const bookcaseNumber = getBookshelfNumber_(match[1]);
+    // The room map uses a single physical shelf for e.g. ⑦, ７ and 7.
+    const bookcaseLabel = '①②③④⑤⑥⑦⑧'[bookcaseNumber - 1] || match[1];
     const sectionLabel = match[2];
-    const bookcaseNumber = getBookshelfNumber_(bookcaseLabel);
     const sectionSort = sectionLabel === '上' ? 1 : 2;
     const levelKnown = Boolean(location && location !== '-');
 
@@ -940,7 +1507,7 @@ function createShelfBookElement_(book, originalIndex, data, revealIndex) {
     }
     const currentBook = data[originalIndex] || book;
     queueBookDetailPrefetch_(currentBook, true);
-    showPopup(currentBook, originalIndex, data);
+    showPopup(currentBook, originalIndex, data, null, { liftSource: button });
   }
 
   function startShelfTap_(x, y) {
@@ -1051,6 +1618,16 @@ function createShelfBookElement_(book, originalIndex, data, revealIndex) {
 
 let disconnectShelfWindow_ = null;
 let refreshShelfWindow_ = null;
+let shelfWindowView_ = null;
+
+function revealShelfBookForReturn_(book, popupData, callback) {
+  const view = shelfWindowView_;
+  if (!view || view.popupData !== popupData || !view.container.isConnected) return false;
+  const index = view.findIndexById(book?.bookId) ?? popupData.indexOf(book);
+  if (index < 0) return false;
+  callback(view.revealBook(index, shelfFind_?.rememberStrip));
+  return true;
+}
 
 function getShelfWindowRange_(length, scrollLeft, viewportWidth, step) {
   const overscan = 4;
@@ -1069,6 +1646,12 @@ function mountShelfWindow_(container, rows, popupData) {
   rows[0].track.appendChild(probe);
 
   const rowByStrip = new Map(rows.map(row => [row.strip, row]));
+  const indexesById = new Map();
+  popupData.forEach((book, index) => {
+    if (book.bookId && !indexesById.has(book.bookId)) indexesById.set(book.bookId, index);
+  });
+  const findIndexById = bookId => indexesById.get(bookId);
+  const nav = container.querySelector('.shelf-jump-nav');
   let bookWidth = 0;
   let step = 0;
   let pendingFrame = 0;
@@ -1095,7 +1678,56 @@ function mountShelfWindow_(container, rows, popupData) {
     const next = Array.from(row.track.children).find(child => Number(child.dataset.shelfBookIndex) > index);
     row.track.insertBefore(node, next || null);
     row.nodes.set(index, node);
+    shelfFind_?.decorate(node, popupIndex);
     return node;
+  }
+
+  function revealBook_(popupIndex, beforeHorizontalMove) {
+    if (!container.isConnected || document.body.classList.contains('modal-open') ||
+        document.body.classList.contains('shelf-room-map-modal-open')) return null;
+    const row = rows.find(item => item.offset <= popupIndex && popupIndex < item.offset + item.length);
+    if (!row) return null;
+    const index = popupIndex - row.offset;
+    const strip = row.strip;
+    const left = index * step;
+    if (left < strip.scrollLeft - 1 || left + bookWidth > strip.scrollLeft + strip.clientWidth + 1) {
+      beforeHorizontalMove?.(strip);
+      const centered = left - (strip.clientWidth - bookWidth) / 2;
+      const maxLeft = (row.length - 1) * step + bookWidth - strip.clientWidth;
+      strip.scrollLeft = Math.max(0, Math.min(maxLeft, centered));
+    }
+
+    const viewport = window.visualViewport;
+    const viewTop = viewport?.offsetTop || 0;
+    let visibleTop = viewTop + 8;
+    let visibleBottom = viewTop + (viewport?.height || window.innerHeight) - 8;
+    const header = document.getElementById('searchContainer');
+    [header, nav].forEach(bar => {
+      if (!bar) return;
+      const style = window.getComputedStyle(bar);
+      if (style.position !== 'sticky' && style.position !== 'fixed') return;
+      const rect = bar.getBoundingClientRect();
+      if (rect.height) {
+        // A sticky bar above the target will still take space after the jump.
+        visibleTop = Math.max(visibleTop, (parseFloat(style.top) || 0) + rect.height + 8, rect.top <= viewTop ? rect.bottom + 8 : 0);
+      }
+    });
+    const dock = document.getElementById('mobileAppDock');
+    const dockRect = dock?.getBoundingClientRect();
+    if (dockRect?.height && dockRect.top > visibleTop) visibleBottom = Math.min(visibleBottom, dockRect.top - 8);
+    const rect = strip.getBoundingClientRect();
+    const availableHeight = visibleBottom - visibleTop;
+    // On short visual viewports, bring the upper part of the cover below the controls.
+    const targetBottom = rect.top + Math.min(rect.bottom - rect.top, Math.max(48, availableHeight));
+    if (rect.top < visibleTop - 1 || targetBottom > visibleBottom + 1) {
+      const centeredTop = visibleTop + Math.max(0, (availableHeight - (rect.bottom - rect.top)) / 2);
+      window.scrollTo({ top: window.scrollY + rect.top - centeredTop, behavior: 'instant' });
+    }
+    const groupId = strip.closest('.bookshelf-group')?.id;
+    if (groupId) syncActiveShelfNavigation_(groupId);
+    const book = ensureBook_(row, index);
+    schedule_();
+    return book;
   }
 
   function sync_() {
@@ -1152,6 +1784,8 @@ function mountShelfWindow_(container, rows, popupData) {
 
   // The track keeps each row's dimensions and scroll extent even when its books are detached.
   measure_();
+  shelfWindowView_ = { container, popupData, findIndexById, revealBook: revealBook_ };
+  shelfFind_ = mountShelfFind_(container, rows, popupData, findIndexById, revealBook_);
   window.addEventListener('scroll', schedule_, { passive: true });
   window.addEventListener('resize', resize_);
   container.addEventListener('scroll', schedule_, { capture: true, passive: true });
@@ -1171,6 +1805,9 @@ function mountShelfWindow_(container, rows, popupData) {
     container.removeEventListener('scroll', schedule_, true);
     container.removeEventListener('focusin', schedule_);
     container.removeEventListener('keydown', onKey_);
+    shelfFind_.disconnect();
+    shelfFind_ = null;
+    shelfWindowView_ = null;
     refreshShelfWindow_ = null;
     disconnectShelfWindow_ = null;
   };
@@ -1197,7 +1834,7 @@ function renderShelfView_(data, result) {
   const container = document.createElement('div');
   container.className = 'shelf-view shelf-window';
 
-  if (groups.length > 1) {
+  if (groups.length) {
     container.appendChild(renderShelfJumpNav_(groups, data.length, isShelfImmersiveMode));
   }
 
@@ -1255,7 +1892,7 @@ function renderShelfView_(data, result) {
         const track = document.createElement('div');
         track.className = 'shelf-window-track';
         strip.appendChild(track);
-        rows.push({ strip, track, offset: popupOffset, length: level.books.length, nodes: new Map() });
+        rows.push({ strip, track, groupKey: group.key, offset: popupOffset, length: level.books.length, nodes: new Map() });
         popupOffset += level.books.length;
 
         levelWrap.appendChild(strip);
@@ -1275,8 +1912,11 @@ function renderShelfView_(data, result) {
   return container;
 }
 
+let revealResultBookForReturn_ = null;
+
 function resetResultRenderQueue_() {
   if (disconnectShelfWindow_) disconnectShelfWindow_();
+  revealResultBookForReturn_ = null;
   resultRenderRunId += 1;
   if (resultRenderObserver && typeof resultRenderObserver.disconnect === 'function') {
     resultRenderObserver.disconnect();
@@ -1290,10 +1930,11 @@ function scheduleIncrementalResultRender_(result, data, viewMode, appendItems, r
   const chunkSize = viewMode === 'list'
     ? RESULT_RENDER_LIST_CHUNK_SIZE
     : RESULT_RENDER_CARD_CHUNK_SIZE;
-  const minimumRendered = restoration ? Math.min(data.length, restoration.minimumRendered) : 0;
+  let minimumRendered = restoration ? Math.min(data.length, restoration.minimumRendered) : 0;
   let onMinimumRendered = restoration && restoration.onMinimumRendered;
   let nextIndex = Math.min(initialLimit, data.length);
   let sentinel = null;
+  let appendPending = false;
 
   appendItems(0, nextIndex);
   pwaPerfEnd_(renderPerfToken, {
@@ -1309,6 +1950,7 @@ function scheduleIncrementalResultRender_(result, data, viewMode, appendItems, r
   }
 
   function appendNextChunk_() {
+    appendPending = false;
     if (runId !== resultRenderRunId) return;
     if (onMinimumRendered && !restoration.isCurrent()) {
       onMinimumRendered = null;
@@ -1355,6 +1997,8 @@ function scheduleIncrementalResultRender_(result, data, viewMode, appendItems, r
   }
 
   function scheduleAppend_() {
+    if (appendPending) return;
+    appendPending = true;
     if (typeof window.requestAnimationFrame === 'function') {
       window.requestAnimationFrame(appendNextChunk_);
     } else {
@@ -1365,25 +2009,61 @@ function scheduleIncrementalResultRender_(result, data, viewMode, appendItems, r
   function observeNextChunk_() {
     if (runId !== resultRenderRunId) return;
     if (typeof window.IntersectionObserver !== 'function') {
-      window.setTimeout(appendNextChunk_, 16);
+      scheduleAppend_();
       return;
     }
 
     if (resultRenderObserver && typeof resultRenderObserver.disconnect === 'function') {
       resultRenderObserver.disconnect();
     }
-    resultRenderObserver = new window.IntersectionObserver(function(entries) {
-      if (runId !== resultRenderRunId || !entries.some(entry => entry.isIntersecting)) return;
-      resultRenderObserver.disconnect();
+    const observer = new window.IntersectionObserver(function(entries) {
+      if (resultRenderObserver !== observer || runId !== resultRenderRunId || !entries.some(entry => entry.isIntersecting)) return;
+      observer.disconnect();
       resultRenderObserver = null;
       scheduleAppend_();
     }, {
       rootMargin: '0px 0px 480px 0px'
     });
-    resultRenderObserver.observe(sentinel);
+    resultRenderObserver = observer;
+    observer.observe(sentinel);
   }
 
   continueRendering_();
+  return function revealResultIndex_(index, onReady, isCurrent) {
+    if (runId !== resultRenderRunId) return false;
+    if (index < nextIndex) {
+      onReady();
+      return true;
+    }
+    restoration = { isCurrent };
+    minimumRendered = index + 1;
+    onMinimumRendered = onReady;
+    scheduleAppend_();
+    return true;
+  };
+}
+
+function createResultBookReturn_(container, renderItems, data, presentation, revealIndex) {
+  return function revealResultBook_(book, sourceData, callback, isCurrent) {
+    if (sourceData !== data || !container.isConnected) return false;
+    const identity = similarBookIdentity_(book);
+    const match = candidate => similarBookIdentity_(candidate) === identity;
+    const index = renderItems.findIndex(entry => !presentation ? match(entry)
+      : entry.kind === 'series' ? entry.books.some(match) : match(entry.book));
+    if (index < 0) return false;
+    const entry = renderItems[index];
+    const matchesCover = !presentation || entry.kind !== 'series' || match(entry.representativeBook);
+    return revealIndex(index, function() {
+      if (!isCurrent()) return;
+      const item = container.querySelector(`[data-book-lift-index="${index}"]`);
+      const cover = item?.querySelector('img');
+      const rect = cover?.getBoundingClientRect();
+      if (rect && (rect.top < 8 || rect.bottom > window.innerHeight - 12)) {
+        item.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
+      }
+      callback(item, matchesCover);
+    }, isCurrent);
+  };
 }
 
 function isGroupableSearchResultBook_(book) {
@@ -1499,6 +2179,7 @@ function createSearchResultSeriesCard_(group, viewMode, displayIndex) {
   card.className = viewMode === 'list'
     ? 'book-card list search-series-card'
     : 'book-card search-series-card';
+  card.dataset.bookLiftIndex = displayIndex;
   card.setAttribute('aria-label', `${title}。シリーズの所蔵${group.ownedCount || matchCount}冊を見る。検索一致${matchCount}冊`);
   setBookRevealIndex_(card, displayIndex);
   card.onclick = function() {
@@ -1556,6 +2237,7 @@ function showResult(data, searchPerf, restoration) {
   if (typeof syncMobileAppDockState_ === 'function') syncMobileAppDockState_();
 
   const result = document.getElementById('result');
+  cancelBookLift_();
   result.innerHTML = '';
   resetResultRenderQueue_();
   syncSearchResultBookDetailPrefetch_(data, lastResultKind);
@@ -1626,7 +2308,9 @@ function showResult(data, searchPerf, restoration) {
           const original = label.textContent;
           label.setAttribute('role', 'status');
           label.textContent = savedSearchCount_(data);
-          source.checked.then(() => { label.textContent = savedSearchCount_(data) || original; });
+          source.checked.then(() => {
+            if (!label.classList.contains('shelf-destination-missing')) label.textContent = savedSearchCount_(data) || original;
+          });
         }
       }
       mountShelfRoomMapPortal_(currentShelfRoomMapGroups);
@@ -1639,7 +2323,7 @@ function showResult(data, searchPerf, restoration) {
     container.className = 'card-view';
     result.appendChild(container);
 
-    scheduleIncrementalResultRender_(result, renderItems, viewMode, function(start, end) {
+    const revealIndex = scheduleIncrementalResultRender_(result, renderItems, viewMode, function(start, end) {
       const fragment = document.createDocumentFragment();
       for (let idx = start; idx < end; idx += 1) {
       const entry = renderItems[idx];
@@ -1651,6 +2335,7 @@ function showResult(data, searchPerf, restoration) {
       const originalIndex = presentation ? entry.originalIndex : idx;
       const card = document.createElement('div');
       card.className = 'book-card';
+      card.dataset.bookLiftIndex = idx;
       setBookRevealIndex_(card, idx);
       setupBookOpenSurface_(card, book, originalIndex, data);
 
@@ -1660,7 +2345,7 @@ function showResult(data, searchPerf, restoration) {
       img.style.cursor = 'zoom-in';
       img.onclick = function(e) {
         e.stopPropagation();
-        showPopup(book, originalIndex, data);
+        showPopup(book, originalIndex, data, null, { liftSource: img });
       };
 
       setupBookImageElement_(img, book, {
@@ -1691,13 +2376,14 @@ function showResult(data, searchPerf, restoration) {
       }
       container.appendChild(fragment);
     }, renderPerfToken, restoration);
+    revealResultBookForReturn_ = createResultBookReturn_(container, renderItems, data, presentation, revealIndex);
   } else {
     unmountShelfRoomMapPortal_();
     const container = document.createElement('div');
     container.className = 'list-view';
     result.appendChild(container);
 
-    scheduleIncrementalResultRender_(result, renderItems, viewMode, function(start, end) {
+    const revealIndex = scheduleIncrementalResultRender_(result, renderItems, viewMode, function(start, end) {
       const fragment = document.createDocumentFragment();
       for (let idx = start; idx < end; idx += 1) {
       const entry = renderItems[idx];
@@ -1709,6 +2395,7 @@ function showResult(data, searchPerf, restoration) {
       const originalIndex = presentation ? entry.originalIndex : idx;
       const card = document.createElement('div');
       card.className = 'book-card list';
+      card.dataset.bookLiftIndex = idx;
       setBookRevealIndex_(card, idx);
 
       const thumb = document.createElement('img');
@@ -1717,7 +2404,7 @@ function showResult(data, searchPerf, restoration) {
       thumb.style.cursor = 'zoom-in';
       thumb.onclick = function(e) {
         e.stopPropagation();
-        showPopup(book, originalIndex, data);
+        showPopup(book, originalIndex, data, null, { liftSource: thumb });
       };
 
       setupBookImageElement_(thumb, book, {
@@ -1794,6 +2481,7 @@ function showResult(data, searchPerf, restoration) {
       }
       container.appendChild(fragment);
     }, renderPerfToken, restoration);
+    revealResultBookForReturn_ = createResultBookReturn_(container, renderItems, data, presentation, revealIndex);
   }
 
   if (viewMode === 'shelf') {

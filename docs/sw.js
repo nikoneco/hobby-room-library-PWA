@@ -1,6 +1,6 @@
-const CACHE_NAME = "shumi-library-pwa-4c95ef5d398c";
+const CACHE_NAME = "shumi-library-pwa-79778471d1ec";
 const CACHE_PREFIX = 'shumi-library-pwa-';
-const SHELL_REVISION = "2f1b0e5a6b";
+const SHELL_REVISION = "40cde99ca7";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -8,10 +8,10 @@ const APP_SHELL = [
   "./manifest.webmanifest",
   "./assets/css/style.legacy-core.169ac30bc3.css",
   "./assets/css/style.legacy-modal.fa9316721b.css",
-  "./assets/css/style.shelf.6cc01d0ac3.css",
+  "./assets/css/style.shelf.3a8c14d2aa.css",
   "./assets/css/style.modern-core.095f289d93.css",
-  "./assets/css/style.modern-modal.b31916a70e.css",
-  "./assets/css/style.modern-shelf.ea7536e5b8.css",
+  "./assets/css/style.modern-modal.95822e07a7.css",
+  "./assets/css/style.modern-shelf.6ca4bcfa85.css",
   "./assets/css/style.responsive.2e04482fbc.css",
   "./assets/css/style.night-library.2baa6422ad.css",
   "./assets/css/tokens.3be63e18df.css",
@@ -19,15 +19,16 @@ const APP_SHELL = [
   "./assets/librarian-presence.jpg",
   "./assets/room-map.webp",
   "./assets/room-map-librarian.webp",
+  "./assets/room-map-walk.webp",
   "./assets/js/gas-run-shim.7807e54257.js",
   "./assets/js/pwa-client.js",
   "./assets/js/pwa-client.bbee24893b.js",
   "./assets/js/script.state.be1f377967.js",
   "./assets/js/script.images.16347d1ff4.js",
-  "./assets/js/script.search.5a2f4f5e13.js",
+  "./assets/js/script.search.568a9037bd.js",
   "./assets/js/script.render.0642c34961.js",
-  "./assets/js/script.shelf.8b2d4c7a1f.js",
-  "./assets/js/script.modal.62b2435469.js",
+  "./assets/js/script.shelf.abe33bc0e8.js",
+  "./assets/js/script.modal.c6d1539853.js",
   "./assets/js/script.boot.032fd118ff.js",
   "./assets/icons/icon-lantern-192.png",
   "./assets/icons/icon-lantern-512.png",

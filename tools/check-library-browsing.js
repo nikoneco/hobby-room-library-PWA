@@ -585,6 +585,44 @@ async function checkDelayedBookshelfLoad_() {
   activateIndex();
   await flush();
   assert.equal(renders.length, 2, 'a late index cannot replace a visible fallback');
+
+  // A map target can already exist in a detail from a newer revision than the saved shelf.
+  context.navigator.onLine = true;
+  const manager = context.window.ShumiLibraryLocalIndex;
+  let confirm;
+  let fresh = false;
+  manager.getFreshnessState = () => fresh ? 'fresh' : 'checking';
+  manager.getBrowseSnapshot = () => ({
+    data: [{ title: '旧本棚', bookId: 'old' }],
+    checked: new Promise(resolve => { confirm = resolve; }),
+    state: () => 'updated'
+  });
+  const located = [];
+  context.locateShelfBook_ = id => { located.push(id); return true; };
+  const before = requests.length;
+  context.showAllBookshelf('new');
+  assert.equal(renders.length, 2, 'a shelf known to lack the requested book does not flash first');
+  context.beginResultRequest_('search');
+  confirm();
+  await flush();
+  assert.equal(requests.length, before, 'a newer search cancels a pending map jump');
+  context.showAllBookshelf('new');
+  revision = 'r3';
+  fresh = true;
+  confirm();
+  await flush();
+  assert.equal(requests.length, before + 1);
+  const updated = [{ title: '新刊', bookId: 'new' }];
+  requests.at(-1).success(updated, { source: 'local' });
+  assert.deepEqual(located, ['new']);
+  assert.equal(renders.at(-1), updated);
+  assert.equal(run('bookshelfPendingRestoreScroll'), false);
+  fresh = false;
+  context.showAllBookshelf('old');
+  assert.deepEqual(located, ['new', 'old'], 'a present target jumps without waiting');
+  confirm();
+  await flush();
+  assert.equal(requests.length, before + 1);
 }
 
 checkDelayedBookshelfLoad_().then(() => {

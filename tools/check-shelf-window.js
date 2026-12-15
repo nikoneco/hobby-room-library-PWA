@@ -1,4 +1,6 @@
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const vm = require('node:vm');
 
 function eventTarget() {
@@ -38,13 +40,18 @@ class Element {
     this.classList = {
       contains: name => this.className.split(' ').includes(name),
       add: name => { if (!this.classList.contains(name)) this.className += ' ' + name; },
-      remove: name => { this.className = this.className.split(' ').filter(part => part !== name).join(' '); }
+      remove: (...names) => { this.className = this.className.split(' ').filter(part => !names.includes(part)).join(' '); },
+      toggle: (name, on) => { if (on) this.classList.add(name); else this.classList.remove(name); }
     };
+    this.value = '';
   }
 
   get isConnected() { return this === document.body || Boolean(this.parent?.isConnected); }
   setAttribute(name, value) { this.attributes[name] = value; }
+  getAttribute(name) { return this.attributes[name] ?? null; }
+  removeAttribute(name) { delete this.attributes[name]; }
   appendChild(node) { return this.insertBefore(node, null); }
+  append(...nodes) { nodes.forEach(node => this.appendChild(node)); }
   insertBefore(node, next) {
     node.parent = this;
     this.children.splice(next ? this.children.indexOf(next) : this.children.length, 0, node);
@@ -65,6 +72,7 @@ class Element {
     return this.parent?.closest(selector) || null;
   }
   focus() { document.activeElement = this; }
+  blur() { if (document.activeElement === this) document.activeElement = document.body; }
   showModal() {
     this.open = true;
     this.querySelector('.shelf-room-map-modal-close').focus();
@@ -74,7 +82,7 @@ class Element {
     if (this.classList.contains('shelf-window-probe')) return { width: bookWidth, height: bookHeight };
     const row = this.closest('.shelf-view').querySelectorAll('.bookshelf-strip').indexOf(this);
     const top = 450 + row * (bookHeight + 42) - window.scrollY;
-    return { top, bottom: top + bookHeight };
+    return { top, bottom: top + bookHeight, height: bookHeight };
   }
 }
 
@@ -84,25 +92,31 @@ document = {
   createElement: tag => new Element(tag),
   body: new Element('body'),
   querySelector: () => fallbackOpener,
+  querySelectorAll: selector => document.body.querySelectorAll(selector),
   getElementById: () => null
 };
 document.activeElement = document.body;
 
 const queuedFrames = new Map();
+const scriptedTimers = new Map();
 let frameId = 0;
+let timerId = 0;
 window = {
   ...eventTarget(),
   innerHeight: 760,
   scrollY: 0,
   PointerEvent: function () {},
   getComputedStyle: () => ({ columnGap: '8px' }),
+  scrollTo({ top }) { this.scrollY = Math.max(0, top); this.fire('scroll'); },
+  setTimeout(callback) { scriptedTimers.set(++timerId, callback); return timerId; },
+  clearTimeout(id) { scriptedTimers.delete(id); },
   requestAnimationFrame(callback) { queuedFrames.set(++frameId, callback); return frameId; },
   cancelAnimationFrame(id) { queuedFrames.delete(id); }
 };
-function flushFrames() {
+function flushFrames(now = 0) {
   const callbacks = [...queuedFrames.values()];
   queuedFrames.clear();
-  callbacks.forEach(callback => callback());
+  callbacks.forEach(callback => callback(now));
 }
 
 let restored = false;
@@ -113,13 +127,15 @@ const context = vm.createContext({
   escapeHtml: String,
   pwaPerfStart_() {}, pwaPerfEnd_() {},
   restoreBookshelfScroll_() { restored = true; },
-  setupBookImageElement_() { covers += 1; }
+  setupBookImageElement_() { covers += 1; },
+  syncRoomMapCurrent_() {}
 });
-for (const file of ['script.state.js.html', 'script.shelf.js.html', 'script.modal.js.html']) {
-  const source = require('./client-sources').readClientScript(file);
+for (const file of ['script.state.js.html', 'script.search.setup.js.html', 'script.shelf.js.html', 'script.modal.js.html']) {
+  const source = file === 'script.search.setup.js.html' ? fs.readFileSync(path.join(__dirname, '..', file), 'utf8')
+    : require('./client-sources').readClientScript(file);
   vm.runInContext(source.replace(/^<script>\s*/, '').replace(/<\/script>\s*$/, ''), context, { filename: file });
 }
-context.showPopup = (book, index, data) => { opened = { book, index, data }; };
+context.showPopup = (book, index, data, options, lift) => { opened = { book, index, data, lift }; };
 context.queueBookDetailPrefetch_ = () => {};
 context.resetBookDetailPrefetchObserver_ = () => {};
 context.observeBookDetailPrefetch_ = () => {};
@@ -171,6 +187,7 @@ assert.equal(renderedBooks()[1].querySelector('.shelf-book-volume'), null);
 // On touch screens a cached book can open over the tap coordinate before
 // the browser dispatches a second (compatibility) click on the author.
 const timers = [];
+const originalSetTimeout = window.setTimeout;
 window.setTimeout = callback => timers.push(callback);
 const finger = { pointerType: 'touch', clientX: 85, clientY: 422 };
 first.fire('pointerdown', finger);
@@ -187,8 +204,10 @@ first.fire('pointerup', finger);
 assert(!first.fire('touchend', { cancelable: true }).defaultPrevented);
 assert.equal(opened, null, 'a drag or cancellation must not open a book');
 timers.forEach(callback => callback());
+window.setTimeout = originalSetTimeout;
 first.onkeydown({ key: 'Enter', preventDefault() {}, stopPropagation() {} });
 assert.equal(opened.book, books[0]);
+assert.equal(opened.lift.liftSource, first);
 first.focus();
 assert(shelf.fire('keydown', { key: 'End', target: first }).defaultPrevented);
 flushFrames();
@@ -200,6 +219,15 @@ assert.equal(opened.book.bookId, '0:103');
 assert.equal(opened.index, 103);
 assert.equal(opened.data.length, 2484);
 assert.equal(opened.data[opened.index + 1].bookId, '1:0', 'swipe continues into the next row');
+const scrollBeforeReturn = window.scrollY;
+const stripBeforeReturn = strips[0].scrollLeft;
+assert(context.revealShelfBookForReturn_(opened.book, opened.data, button => {
+  assert.equal(button, document.activeElement, 'visible return reuses its mounted book');
+}));
+assert.equal(window.scrollY, scrollBeforeReturn, 'visible return does not scroll vertically');
+assert.equal(strips[0].scrollLeft, stripBeforeReturn, 'visible return does not scroll horizontally');
+assert(!context.revealShelfBookForReturn_(opened.book, opened.data.slice(), () => assert.fail('obsolete shelf array')));
+flushFrames();
 
 window.scrollY = 5600;
 window.fire('scroll');
@@ -244,3 +272,5 @@ assert.equal(queuedFrames.size, 0);
 window.fire('scroll');
 assert.equal(queuedFrames.size, 0, 'replacing the view removes its scroll listener');
 console.log('shelf window checks ok: 2484-book navigation, bounded rows/covers, resize, focus, and detail map');
+
+module.exports = { context, document, window, result, shelf, books, flushFrames };

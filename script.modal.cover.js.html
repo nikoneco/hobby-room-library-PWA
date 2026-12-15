@@ -48,6 +48,7 @@ function openCoverFullscreen_(book) {
   const caption = document.getElementById('cover-fullscreen-caption');
   const closeBtn = document.getElementById('cover-fullscreen-close');
   if (!overlay || !img || !closeBtn || !book) return;
+  cancelBookLift_();
 
   img.alt = `${book.title || '表紙'} の拡大画像`;
   img.setAttribute('role', 'button');

@@ -227,6 +227,12 @@ assert(sw.includes('offline.html'), 'service worker caches offline fallback');
 assert(/shumi-library-pwa-[a-f0-9]{12}/.test(sw), 'service worker cache name is content hashed');
 assert(!sw.includes('./assets/logo.png'), 'hidden legacy logo is excluded from precache');
 assert(sw.includes('./assets/librarian-presence.jpg'), 'service worker caches librarian presence logo');
+for (const name of ['room-map', 'room-map-librarian', 'room-map-walk']) {
+  const file = name + '.webp';
+  const image = fs.readFileSync(path.join(docs, 'assets', file));
+  assert(image.toString('ascii', 8, 12) === 'WEBP', file + ' is a WebP asset');
+  assert(sw.includes('./assets/' + file), file + ' is available for offline guidance');
+}
 assert(!sw.includes('splash-lantern.'), 'hidden splash images are excluded from precache');
 assert(/\.\/assets\/js\/script\.state\.[a-f0-9]{10}\.js/.test(sw), 'service worker caches hashed state script');
 assert(/\.\/assets\/css\/style\.responsive\.[0-9a-f]{10}\.css/.test(sw), 'service worker caches versioned responsive CSS');

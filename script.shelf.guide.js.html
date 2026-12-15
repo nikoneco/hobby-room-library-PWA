@@ -1,0 +1,156 @@
+<script>
+// Map coordinates are the centers of the guide on room-map.webp (1464 x 1075).
+// To enter the east aisle, turn between the central bookcase and the desk chair.
+function getRoomMapWaypoints_([x, y]) {
+  const points = [[161, 915]];
+  if (x > 853) {
+    points.push([161, 684], [908, 684], [908, 500]);
+    if (x > 1100) points.push([986, 500], [986, y]);
+    else if (y !== 505) points.push([x, 500]);
+  } else if (x > 200) {
+    points.push([161, 675], [x, 675]);
+  }
+  points.push([x, y]);
+  return points;
+}
+
+function describeRoomMapPosition_(config, position) {
+  const unit = position.type === 'pcside'
+    ? config.label
+    : `${config.label}の${position.sectionSort === 1 ? '上' : '下'}側ユニット`;
+  if (position.levelKey === '__unknown__') return unit;
+  const level = position.levelKey.normalize('NFKC');
+  return /^[1-9]\d*$/.test(level) ? `${unit}、上から${level}段目` : `${unit}、${position.levelKey}`;
+}
+
+const activeRoomMapGuides_ = new WeakMap();
+
+function clearRoomMapGuide_(content) {
+  activeRoomMapGuides_.get(content)?.();
+  activeRoomMapGuides_.delete(content);
+}
+
+function showRoomMapLibrarian_(content, targetId, position) {
+  clearRoomMapGuide_(content);
+  if (!targetId) return;
+
+  const canvas = content.querySelector('.shelf-room-map-canvas');
+  const caption = content.querySelector('.room-map-guide-caption');
+  const destination = caption?.textContent;
+  const presence = () => document.body.classList.contains('pwa-shell') &&
+    document.body.classList.contains('pwa-librarian-presence');
+  const reduced = () => document.body.classList.contains('pwa-quiet-motion') ||
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  const enabled = presence();
+  let frame = 0;
+  let timeout = 0;
+  let walker;
+  let sprite;
+  let portrait;
+
+  function stopWalk_() {
+    if (frame) window.cancelAnimationFrame(frame);
+    if (timeout) window.clearTimeout(timeout);
+    if (sprite) sprite.onload = sprite.onerror = null;
+    walker?.remove();
+    frame = timeout = 0;
+  }
+
+  activeRoomMapGuides_.set(content, () => {
+    stopWalk_();
+    portrait?.remove();
+    canvas.classList.remove('guide-arrived', 'guide-walking');
+    if (caption) caption.textContent = destination;
+  });
+
+  function arrive_() {
+    stopWalk_();
+    canvas.classList.remove('guide-walking');
+    canvas.classList.add('guide-arrived');
+    if (!enabled || !presence()) return;
+    if (caption) caption.textContent = `「${destination}です。」`;
+    if (!position) {
+      content.querySelector('.room-map-action-details').prepend(portrait);
+      return;
+    }
+    portrait.style.left = `${position[0] / 1464 * 100}%`;
+    portrait.style.top = `${position[1] / 1075 * 100}%`;
+    canvas.appendChild(portrait);
+  }
+
+  if (enabled) {
+    portrait = document.createElement('img');
+    portrait.className = 'room-map-librarian';
+    portrait.src = './assets/room-map-librarian.webp';
+    portrait.width = 168;
+    portrait.height = 240;
+    portrait.alt = '';
+    portrait.setAttribute('aria-hidden', 'true');
+    portrait.draggable = false;
+    portrait.onerror = () => portrait.remove();
+  }
+  if (!enabled || !position || reduced()) {
+    arrive_();
+    return;
+  }
+
+  const points = getRoomMapWaypoints_(position);
+  let length = 0;
+  const legs = points.slice(1).map(([x, y], i) => {
+    const [left, top] = points[i];
+    const dx = x - left;
+    const dy = y - top;
+    const distance = Math.hypot(dx, dy);
+    length += distance;
+    return { left, top, dx, dy, distance, end: length };
+  });
+  const duration = Math.min(2200, Math.max(1050, length * 1.35));
+  let start;
+  let lastPose = '';
+  function step_(now) {
+    if (!content.isConnected) return clearRoomMapGuide_(content);
+    if (start === undefined) start = now;
+    const elapsed = Math.max(0, now - start);
+    if (elapsed >= duration || reduced() || !presence()) return arrive_();
+    const traveled = length * elapsed / duration;
+    const leg = legs.find(part => traveled < part.end);
+    const ratio = 1 - (leg.end - traveled) / leg.distance;
+    const x = leg.left + leg.dx * ratio;
+    const y = leg.top + leg.dy * ratio;
+    walker.style.transform = `translate3d(${x / 1464 * 100}%, ${y / 1075 * 100}%, 0)`;
+    const row = Math.abs(leg.dx) > Math.abs(leg.dy) ? 0 : leg.dy < 0 ? 1 : 2;
+    const column = Math.floor(elapsed / 90) % 4;
+    const facing = row === 0 && leg.dx < 0 ? -1 : 1;
+    const pose = `${column * 100 / 3}% ${row * 50}%`;
+    if (pose !== lastPose) {
+      crop.style.backgroundPosition = lastPose = pose;
+      crop.style.scale = `${facing} 1`;
+    }
+    frame = window.requestAnimationFrame(step_);
+  }
+
+  // Keep the marker and jump action usable even when the atlas is late or unavailable.
+  walker = document.createElement('div');
+  walker.className = 'room-map-walk';
+  walker.setAttribute('aria-hidden', 'true');
+  const crop = document.createElement('div');
+  sprite = document.createElement('img');
+  sprite.alt = '';
+  sprite.draggable = false;
+  walker.appendChild(crop);
+  sprite.onload = () => {
+    window.clearTimeout(timeout);
+    timeout = 0;
+    sprite.onload = sprite.onerror = null;
+    if (!content.isConnected) return clearRoomMapGuide_(content);
+    if (reduced() || !presence()) return arrive_();
+    crop.style.backgroundImage = `url("${sprite.src}")`;
+    canvas.classList.add('guide-walking');
+    canvas.appendChild(walker);
+    step_(performance.now());
+  };
+  sprite.onerror = arrive_;
+  timeout = window.setTimeout(arrive_, 850);
+  sprite.src = './assets/room-map-walk.webp';
+}
+</script>

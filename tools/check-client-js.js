@@ -1062,7 +1062,7 @@ assert(
 assert(
   clientScriptSources[clientScriptFiles.indexOf('script.shelf.js.html')].includes("button.addEventListener('pointerup'") &&
     clientScriptSources[clientScriptFiles.indexOf('script.shelf.js.html')].includes('function openShelfBook_') &&
-    clientScriptSources[clientScriptFiles.indexOf('script.shelf.js.html')].includes('showPopup(book, originalIndex, data)'),
+    clientScriptSources[clientScriptFiles.indexOf('script.shelf.js.html')].includes('showPopup(currentBook, originalIndex, data, null, { liftSource: button })'),
   'bookshelf book tiles have resilient tap-to-open detail handling'
 );
 assert(
@@ -1361,8 +1361,8 @@ assert(
 assert(
   clientScriptSources[clientScriptFiles.indexOf('script.state.js.html')].includes('bookshelfPendingRestoreScroll') &&
     clientScriptSources[clientScriptFiles.indexOf('script.shelf.js.html')].includes('restoreBookshelfScrollAfterRender_') &&
-    clientScriptSources[clientScriptFiles.indexOf('script.search.js.html')].includes('bookshelfPendingRestoreScroll = Boolean(opt.restoreScroll)'),
-  'bookshelf scroll restore waits for asynchronous shelf tile rendering'
+    clientScriptSources[clientScriptFiles.indexOf('script.search.js.html')].includes('bookshelfPendingRestoreScroll = !destinationId && Boolean(opt.restoreScroll)'),
+  'bookshelf scroll restore waits for rendering and never overrides a book selected on the map'
 );
 {
   const modalSource = clientScriptSources[clientScriptFiles.indexOf('script.modal.js.html')];
@@ -1418,12 +1418,16 @@ const cachedShelfBook = sandbox.sanitizeBookshelfCacheBook_({
   location: '1',
   isSensitive: true,
   summary: '保存しない',
+  yomi: 'たなのほん',
+  publisher: '棚の出版社',
   author: '保存する著者 | 関係者',
   contributors: ['保存する著者', '関係者'],
   volume: 4
 });
 assertEqual(cachedShelfBook.detailLoaded, false, 'bookshelf cache keeps details deferred');
 assertEqual(cachedShelfBook.title, '棚の本', 'bookshelf cache keeps title');
+assertEqual(cachedShelfBook.yomi, 'たなのほん', 'bookshelf cache keeps available reading');
+assertEqual(cachedShelfBook.publisher, '棚の出版社', 'bookshelf cache keeps available publisher');
 assert(!('summary' in cachedShelfBook), 'bookshelf cache excludes summaries');
 assertEqual(cachedShelfBook.author, '保存する著者 | 関係者', 'bookshelf cache preserves raw author needed by fallback cover');
 assertEqual(cachedShelfBook.contributors.length, 2, 'bookshelf cache preserves contributor names');

@@ -1,0 +1,387 @@
+<script>
+let shelfFind_ = null;
+
+function createShelfFindButton_(name, label, icon, extraClass) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'shelf-find-' + name + (extraClass ? ' ' + extraClass : '');
+  button.setAttribute('aria-label', label);
+  button.title = label;
+  button.innerHTML = uiIcon_(icon);
+  return button;
+}
+
+function renderShelfFindControls_(header, nav) {
+  const toggle = createShelfFindButton_('toggle', '本棚内を検索', 'search', 'shelf-jump-top-btn');
+  toggle.setAttribute('aria-expanded', 'false');
+  toggle.setAttribute('aria-controls', 'shelfFindPanel');
+  header.appendChild(toggle);
+
+  const panel = document.createElement('form');
+  panel.id = 'shelfFindPanel';
+  panel.className = 'shelf-find-panel';
+  panel.hidden = true;
+  panel.setAttribute('role', 'search');
+  panel.setAttribute('aria-label', '本棚内検索');
+
+  const field = document.createElement('div');
+  field.className = 'shelf-find-field';
+  const input = document.createElement('input');
+  input.id = 'shelfFindInput';
+  input.className = 'shelf-find-input';
+  input.type = 'search';
+  input.placeholder = '棚の本を探す';
+  input.setAttribute('aria-label', '書名・読み・著者・出版社で棚の本を探す');
+  input.autocomplete = 'off';
+  input.enterKeyHint = 'search';
+  field.appendChild(input);
+  field.appendChild(createShelfFindButton_('clear', '検索語を消去', 'close'));
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'shelf-find-close';
+  close.textContent = '閉じる';
+  close.setAttribute('aria-label', '本棚内検索を閉じる');
+  field.appendChild(close);
+  panel.appendChild(field);
+
+  const paging = document.createElement('div');
+  paging.className = 'shelf-find-paging';
+  paging.appendChild(createShelfFindButton_('prev', '前の一致へ', 'chevronDown'));
+  const progress = document.createElement('span');
+  progress.className = 'shelf-find-progress';
+  const status = document.createElement('span');
+  status.className = 'shelf-find-status';
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-atomic', 'true');
+  progress.appendChild(status);
+  const place = document.createElement('span');
+  place.className = 'shelf-find-location';
+  place.setAttribute('aria-hidden', 'true');
+  progress.appendChild(place);
+  paging.appendChild(progress);
+  paging.appendChild(createShelfFindButton_('next', '次の一致へ', 'chevronDown'));
+  panel.appendChild(paging);
+  const notice = document.createElement('small');
+  notice.className = 'shelf-find-notice';
+  notice.setAttribute('role', 'status');
+  notice.hidden = true;
+  notice.textContent = '一部の本は読み・出版社を検索できません';
+  panel.appendChild(notice);
+  nav.appendChild(panel);
+}
+
+function getShelfFindFields_(book, manager, scope) {
+  let localBook;
+  if (book.yomi == null || book.publisher == null) {
+    const candidate = book.bookId
+      ? manager?.getBookById?.(book.bookId)
+      : book.rowIndex == null ? null : manager?.getBookByRowIndex?.(book.rowIndex);
+    // Old shelf caches may only have a row number. Confirm its identity before
+    // using any metadata from a newer index.
+    if (candidate && (book.bookId
+      ? candidate.bookId === book.bookId
+      : candidate.title === book.title && candidate.isbn === book.isbn)) localBook = candidate;
+  }
+  const reading = book.yomi ?? localBook?.yomi;
+  const publisher = book.publisher ?? localBook?.publisher;
+  if (reading == null || publisher == null) scope.limited = true;
+  return [
+    book.title, reading, book.author || localBook?.author,
+    ...(book.contributors || []), publisher
+  ].map(normalizeKana).filter(Boolean);
+}
+
+function mountShelfFind_(container, rows, books, findIndexById, revealBook) {
+  const nav = container.querySelector('.shelf-jump-nav');
+  const toggle = nav.querySelector('.shelf-find-toggle');
+  const panel = nav.querySelector('.shelf-find-panel');
+  const input = panel.querySelector('.shelf-find-input');
+  const prev = panel.querySelector('.shelf-find-prev');
+  const next = panel.querySelector('.shelf-find-next');
+  const clear = panel.querySelector('.shelf-find-clear');
+  const close = panel.querySelector('.shelf-find-close');
+  const status = panel.querySelector('.shelf-find-status');
+  const place = panel.querySelector('.shelf-find-location');
+  const notice = panel.querySelector('.shelf-find-notice');
+  const scope = { limited: false };
+
+  let textIndex = null;
+  let appliedQuery = '';
+  let counts = null;
+  let matches = [];
+  let matchedIndexes = new Set();
+  let current = 0;
+  let located = -1;
+  let locateTimer = 0;
+  let composing = false;
+  let position = null;
+  let queryFrame = 0;
+  let viewportFrame = 0;
+  let queryJump = 0;
+
+  function decorate_(button, index) {
+    const active = counts !== null && index === matches[current];
+    const match = matchedIndexes.has(index);
+    const highlighted = index === located;
+    button.classList.toggle('is-shelf-find-match', match);
+    button.classList.toggle('is-shelf-find-current', active);
+    button.classList.toggle('is-shelf-find-located', highlighted);
+    button.classList.toggle('is-shelf-find-dim', counts !== null && !match && !highlighted);
+    if (active) button.setAttribute('aria-current', 'true');
+    else button.removeAttribute('aria-current');
+  }
+
+  function updateBooks_() {
+    rows.forEach(row => row.nodes.forEach((node, index) => decorate_(node, row.offset + index)));
+    prev.disabled = next.disabled = matches.length < 2;
+    clear.disabled = !input.value;
+    const activeBook = books[matches[current]];
+    const position = activeBook && parseBookshelfPosition_(activeBook);
+    const location = position ? position.sectionLabel +
+      (position.levelKey === '__unknown__' ? '' : '-' + position.levelKey) : '';
+    if (place.textContent !== location) place.textContent = location;
+    notice.hidden = !counts || !scope.limited;
+    const label = activeBook ? `${current + 1} / ${matches.length}` : counts ? '一致なし' : '';
+    const description = activeBook ? `${label}冊　${location}　${activeBook.title || 'タイトルなし'}` : label;
+    if (status.getAttribute('aria-label') !== description) {
+      status.textContent = label;
+      status.setAttribute('aria-label', description);
+    }
+  }
+
+  function rememberStrip_(strip) {
+    if (position && !position.strips.has(strip)) position.strips.set(strip, strip.scrollLeft);
+  }
+
+  function restorePosition_() {
+    if (!position) return;
+    const original = position;
+    position = null;
+    original.strips.forEach((left, strip) => { strip.scrollLeft = left; });
+    window.scrollTo({ top: original.top, behavior: 'instant' });
+  }
+
+  function cancelLocation_() {
+    if (locateTimer) window.clearTimeout(locateTimer);
+    locateTimer = 0;
+    located = -1;
+  }
+
+  function revealCurrent_() {
+    const index = matches[current];
+    if (index === undefined) return;
+    revealBook(index, rememberStrip_);
+  }
+
+  function applyQuery_(keepSelection = false) {
+    if (panel.hidden || composing || !container.isConnected) return;
+    const terms = input.value.normalize('NFKC').split(/\s+/).map(normalizeKana).filter(Boolean);
+    const query = terms.join(' ');
+    if (!keepSelection && query === appliedQuery) {
+      clear.disabled = !input.value;
+      return;
+    }
+    const refreshing = keepSelection && query === appliedQuery;
+    const previous = refreshing ? matches[current] : undefined;
+    appliedQuery = query;
+    if (!refreshing) {
+      queryJump = shelfJumpGeneration;
+      cancelLocation_();
+    }
+    counts = null;
+    matches = [];
+    matchedIndexes.clear();
+    current = 0;
+    if (terms.length) {
+      if (!position) position = { top: window.scrollY, strips: new Map() };
+      if (!textIndex) {
+        scope.limited = false;
+        textIndex = books.map(book => getShelfFindFields_(book, window.ShumiLibraryLocalIndex, scope));
+      }
+      counts = new Map();
+      rows.forEach(row => {
+        for (let index = row.offset; index < row.offset + row.length; index++) {
+          if (!terms.every(term => textIndex[index].some(field => field.includes(term)))) continue;
+          matches.push(index);
+          matchedIndexes.add(index);
+          counts.set(row.groupKey, (counts.get(row.groupKey) || 0) + 1);
+        }
+      });
+      if (previous !== undefined) current = Math.max(0, matches.indexOf(previous));
+    } else {
+      restorePosition_();
+    }
+    updateBooks_();
+    const map = document.querySelector('.shelf-room-map-overlay.open .shelf-room-map-content');
+    if (map) syncRoomMapMatches_(map);
+    // A background index confirmation must not undo a manual scroll or map jump.
+    if (!refreshing || (previous === undefined && located < 0 && queryJump === shelfJumpGeneration &&
+        document.activeElement === input)) revealCurrent_();
+  }
+
+  function queueQuery_() {
+    if (queryFrame) window.cancelAnimationFrame(queryFrame);
+    const generation = resultRequestGeneration;
+    queryFrame = window.requestAnimationFrame(() => {
+      queryFrame = 0;
+      if (generation === resultRequestGeneration) applyQuery_();
+    });
+  }
+
+  function navigate_(delta) {
+    if (composing) return;
+    applyQuery_();
+    if (matches.length < 2) return;
+    cancelLocation_();
+    current = (current + delta + matches.length) % matches.length;
+    updateBooks_();
+    revealCurrent_();
+  }
+
+  function clearQuery_(closing) {
+    if (queryFrame) window.cancelAnimationFrame(queryFrame);
+    if (viewportFrame) window.cancelAnimationFrame(viewportFrame);
+    queryFrame = viewportFrame = 0;
+    composing = false;
+    input.value = '';
+    appliedQuery = '';
+    textIndex = null;
+    cancelLocation_();
+    counts = null;
+    matches = [];
+    matchedIndexes.clear();
+    current = 0;
+    if (closing) {
+      panel.hidden = true;
+      nav.classList.remove('is-shelf-find-open');
+      toggle.setAttribute('aria-expanded', 'false');
+      toggle.focus({ preventScroll: true });
+    } else {
+      input.focus({ preventScroll: true });
+    }
+    restorePosition_();
+    updateBooks_();
+  }
+
+  function syncStickyTop_() {
+    const header = document.getElementById('searchContainer');
+    const style = header && window.getComputedStyle(header);
+    const pinned = style?.position === 'sticky' || style?.position === 'fixed';
+    const top = pinned ? header.getBoundingClientRect().height + (parseFloat(style.top) || 0) : 0;
+    nav.style.setProperty('--shelf-find-top', Math.ceil(top) + 'px');
+  }
+
+  function onViewportChange_() {
+    if (panel.hidden || viewportFrame) return;
+    const generation = resultRequestGeneration;
+    viewportFrame = window.requestAnimationFrame(() => {
+      viewportFrame = 0;
+      if (!container.isConnected || generation !== resultRequestGeneration || panel.hidden) return;
+      syncStickyTop_();
+      // Mobile keyboards change the visible height asynchronously. Keep the
+      // current result below the search bar without moving input focus.
+      if (!composing && document.activeElement === input && located < 0 &&
+          !document.body.classList.contains('modal-open') &&
+          !document.body.classList.contains('shelf-room-map-modal-open')) revealCurrent_();
+    });
+  }
+
+  function refreshFields_() {
+    if (textIndex && !scope.limited) return;
+    textIndex = null;
+    if (!appliedQuery || composing || !container.isConnected) return;
+    applyQuery_(true);
+  }
+
+  toggle.onclick = () => {
+    if (!panel.hidden) return clearQuery_(true);
+    ++shelfJumpGeneration;
+    position = { top: window.scrollY, strips: new Map() };
+    syncStickyTop_();
+    panel.hidden = false;
+    nav.classList.add('is-shelf-find-open');
+    toggle.setAttribute('aria-expanded', 'true');
+    input.focus({ preventScroll: true });
+  };
+  clear.onclick = () => clearQuery_(false);
+  close.onclick = () => clearQuery_(true);
+  prev.onclick = () => navigate_(-1);
+  next.onclick = () => navigate_(1);
+  panel.onsubmit = event => {
+    event.preventDefault();
+    if (!composing) {
+      applyQuery_();
+      input.blur();
+    }
+  };
+  panel.onkeydown = event => {
+    if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229 || composing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    clearQuery_(true);
+  };
+  input.addEventListener('input', event => {
+    if (!composing && !event.isComposing) queueQuery_();
+  });
+  input.addEventListener('compositionstart', () => { composing = true; });
+  input.addEventListener('compositionend', () => {
+    composing = false;
+    queueQuery_();
+  });
+  window.addEventListener('resize', onViewportChange_);
+  window.visualViewport?.addEventListener('resize', onViewportChange_);
+  document.addEventListener('shumi-library-local-index-ready', refreshFields_);
+  updateBooks_();
+
+  return {
+    decorate: decorate_,
+    rememberStrip: rememberStrip_,
+    getCounts: () => counts,
+    selectGroup(groupKey) {
+      if (!counts?.has(groupKey)) return false;
+      const firstRow = rows.find(row => row.groupKey === groupKey);
+      if (!firstRow) return false;
+      const hit = matches.findIndex(index => index >= firstRow.offset);
+      if (hit < 0) return false;
+      ++shelfJumpGeneration;
+      cancelLocation_();
+      current = hit;
+      updateBooks_();
+      revealBook(matches[hit], rememberStrip_)?.focus({ preventScroll: true });
+      return true;
+    },
+    locate(bookId) {
+      const index = findIndexById(bookId);
+      if (index === undefined) return false;
+      ++shelfJumpGeneration;
+      cancelLocation_();
+      const hit = matches.indexOf(index);
+      if (hit !== -1) current = hit;
+      located = index;
+      updateBooks_();
+      revealBook(index, rememberStrip_)?.focus({ preventScroll: true });
+      locateTimer = window.setTimeout(() => {
+        cancelLocation_();
+        if (container.isConnected) updateBooks_();
+      }, 3000);
+      return true;
+    },
+    disconnect() {
+      if (queryFrame) window.cancelAnimationFrame(queryFrame);
+      if (viewportFrame) window.cancelAnimationFrame(viewportFrame);
+      cancelLocation_();
+      window.removeEventListener('resize', onViewportChange_);
+      window.visualViewport?.removeEventListener('resize', onViewportChange_);
+      document.removeEventListener('shumi-library-local-index-ready', refreshFields_);
+    }
+  };
+}
+
+function getShelfFindCounts_() {
+  return shelfFind_?.getCounts() || null;
+}
+
+function locateShelfBook_(bookId) {
+  return shelfFind_?.locate(bookId) ?? false;
+}
+</script>

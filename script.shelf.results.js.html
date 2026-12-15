@@ -1,6 +1,9 @@
 <script>
+let revealResultBookForReturn_ = null;
+
 function resetResultRenderQueue_() {
   if (disconnectShelfWindow_) disconnectShelfWindow_();
+  revealResultBookForReturn_ = null;
   resultRenderRunId += 1;
   if (resultRenderObserver && typeof resultRenderObserver.disconnect === 'function') {
     resultRenderObserver.disconnect();
@@ -14,10 +17,11 @@ function scheduleIncrementalResultRender_(result, data, viewMode, appendItems, r
   const chunkSize = viewMode === 'list'
     ? RESULT_RENDER_LIST_CHUNK_SIZE
     : RESULT_RENDER_CARD_CHUNK_SIZE;
-  const minimumRendered = restoration ? Math.min(data.length, restoration.minimumRendered) : 0;
+  let minimumRendered = restoration ? Math.min(data.length, restoration.minimumRendered) : 0;
   let onMinimumRendered = restoration && restoration.onMinimumRendered;
   let nextIndex = Math.min(initialLimit, data.length);
   let sentinel = null;
+  let appendPending = false;
 
   appendItems(0, nextIndex);
   pwaPerfEnd_(renderPerfToken, {
@@ -33,6 +37,7 @@ function scheduleIncrementalResultRender_(result, data, viewMode, appendItems, r
   }
 
   function appendNextChunk_() {
+    appendPending = false;
     if (runId !== resultRenderRunId) return;
     if (onMinimumRendered && !restoration.isCurrent()) {
       onMinimumRendered = null;
@@ -79,6 +84,8 @@ function scheduleIncrementalResultRender_(result, data, viewMode, appendItems, r
   }
 
   function scheduleAppend_() {
+    if (appendPending) return;
+    appendPending = true;
     if (typeof window.requestAnimationFrame === 'function') {
       window.requestAnimationFrame(appendNextChunk_);
     } else {
@@ -89,25 +96,61 @@ function scheduleIncrementalResultRender_(result, data, viewMode, appendItems, r
   function observeNextChunk_() {
     if (runId !== resultRenderRunId) return;
     if (typeof window.IntersectionObserver !== 'function') {
-      window.setTimeout(appendNextChunk_, 16);
+      scheduleAppend_();
       return;
     }
 
     if (resultRenderObserver && typeof resultRenderObserver.disconnect === 'function') {
       resultRenderObserver.disconnect();
     }
-    resultRenderObserver = new window.IntersectionObserver(function(entries) {
-      if (runId !== resultRenderRunId || !entries.some(entry => entry.isIntersecting)) return;
-      resultRenderObserver.disconnect();
+    const observer = new window.IntersectionObserver(function(entries) {
+      if (resultRenderObserver !== observer || runId !== resultRenderRunId || !entries.some(entry => entry.isIntersecting)) return;
+      observer.disconnect();
       resultRenderObserver = null;
       scheduleAppend_();
     }, {
       rootMargin: '0px 0px 480px 0px'
     });
-    resultRenderObserver.observe(sentinel);
+    resultRenderObserver = observer;
+    observer.observe(sentinel);
   }
 
   continueRendering_();
+  return function revealResultIndex_(index, onReady, isCurrent) {
+    if (runId !== resultRenderRunId) return false;
+    if (index < nextIndex) {
+      onReady();
+      return true;
+    }
+    restoration = { isCurrent };
+    minimumRendered = index + 1;
+    onMinimumRendered = onReady;
+    scheduleAppend_();
+    return true;
+  };
+}
+
+function createResultBookReturn_(container, renderItems, data, presentation, revealIndex) {
+  return function revealResultBook_(book, sourceData, callback, isCurrent) {
+    if (sourceData !== data || !container.isConnected) return false;
+    const identity = similarBookIdentity_(book);
+    const match = candidate => similarBookIdentity_(candidate) === identity;
+    const index = renderItems.findIndex(entry => !presentation ? match(entry)
+      : entry.kind === 'series' ? entry.books.some(match) : match(entry.book));
+    if (index < 0) return false;
+    const entry = renderItems[index];
+    const matchesCover = !presentation || entry.kind !== 'series' || match(entry.representativeBook);
+    return revealIndex(index, function() {
+      if (!isCurrent()) return;
+      const item = container.querySelector(`[data-book-lift-index="${index}"]`);
+      const cover = item?.querySelector('img');
+      const rect = cover?.getBoundingClientRect();
+      if (rect && (rect.top < 8 || rect.bottom > window.innerHeight - 12)) {
+        item.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
+      }
+      callback(item, matchesCover);
+    }, isCurrent);
+  };
 }
 
 function isGroupableSearchResultBook_(book) {
@@ -223,6 +266,7 @@ function createSearchResultSeriesCard_(group, viewMode, displayIndex) {
   card.className = viewMode === 'list'
     ? 'book-card list search-series-card'
     : 'book-card search-series-card';
+  card.dataset.bookLiftIndex = displayIndex;
   card.setAttribute('aria-label', `${title}。シリーズの所蔵${group.ownedCount || matchCount}冊を見る。検索一致${matchCount}冊`);
   setBookRevealIndex_(card, displayIndex);
   card.onclick = function() {
@@ -280,6 +324,7 @@ function showResult(data, searchPerf, restoration) {
   if (typeof syncMobileAppDockState_ === 'function') syncMobileAppDockState_();
 
   const result = document.getElementById('result');
+  cancelBookLift_();
   result.innerHTML = '';
   resetResultRenderQueue_();
   syncSearchResultBookDetailPrefetch_(data, lastResultKind);
@@ -350,7 +395,9 @@ function showResult(data, searchPerf, restoration) {
           const original = label.textContent;
           label.setAttribute('role', 'status');
           label.textContent = savedSearchCount_(data);
-          source.checked.then(() => { label.textContent = savedSearchCount_(data) || original; });
+          source.checked.then(() => {
+            if (!label.classList.contains('shelf-destination-missing')) label.textContent = savedSearchCount_(data) || original;
+          });
         }
       }
       mountShelfRoomMapPortal_(currentShelfRoomMapGroups);
@@ -363,7 +410,7 @@ function showResult(data, searchPerf, restoration) {
     container.className = 'card-view';
     result.appendChild(container);
 
-    scheduleIncrementalResultRender_(result, renderItems, viewMode, function(start, end) {
+    const revealIndex = scheduleIncrementalResultRender_(result, renderItems, viewMode, function(start, end) {
       const fragment = document.createDocumentFragment();
       for (let idx = start; idx < end; idx += 1) {
       const entry = renderItems[idx];
@@ -375,6 +422,7 @@ function showResult(data, searchPerf, restoration) {
       const originalIndex = presentation ? entry.originalIndex : idx;
       const card = document.createElement('div');
       card.className = 'book-card';
+      card.dataset.bookLiftIndex = idx;
       setBookRevealIndex_(card, idx);
       setupBookOpenSurface_(card, book, originalIndex, data);
 
@@ -384,7 +432,7 @@ function showResult(data, searchPerf, restoration) {
       img.style.cursor = 'zoom-in';
       img.onclick = function(e) {
         e.stopPropagation();
-        showPopup(book, originalIndex, data);
+        showPopup(book, originalIndex, data, null, { liftSource: img });
       };
 
       setupBookImageElement_(img, book, {
@@ -415,13 +463,14 @@ function showResult(data, searchPerf, restoration) {
       }
       container.appendChild(fragment);
     }, renderPerfToken, restoration);
+    revealResultBookForReturn_ = createResultBookReturn_(container, renderItems, data, presentation, revealIndex);
   } else {
     unmountShelfRoomMapPortal_();
     const container = document.createElement('div');
     container.className = 'list-view';
     result.appendChild(container);
 
-    scheduleIncrementalResultRender_(result, renderItems, viewMode, function(start, end) {
+    const revealIndex = scheduleIncrementalResultRender_(result, renderItems, viewMode, function(start, end) {
       const fragment = document.createDocumentFragment();
       for (let idx = start; idx < end; idx += 1) {
       const entry = renderItems[idx];
@@ -433,6 +482,7 @@ function showResult(data, searchPerf, restoration) {
       const originalIndex = presentation ? entry.originalIndex : idx;
       const card = document.createElement('div');
       card.className = 'book-card list';
+      card.dataset.bookLiftIndex = idx;
       setBookRevealIndex_(card, idx);
 
       const thumb = document.createElement('img');
@@ -441,7 +491,7 @@ function showResult(data, searchPerf, restoration) {
       thumb.style.cursor = 'zoom-in';
       thumb.onclick = function(e) {
         e.stopPropagation();
-        showPopup(book, originalIndex, data);
+        showPopup(book, originalIndex, data, null, { liftSource: thumb });
       };
 
       setupBookImageElement_(thumb, book, {
@@ -518,6 +568,7 @@ function showResult(data, searchPerf, restoration) {
       }
       container.appendChild(fragment);
     }, renderPerfToken, restoration);
+    revealResultBookForReturn_ = createResultBookReturn_(container, renderItems, data, presentation, revealIndex);
   }
 
   if (viewMode === 'shelf') {

@@ -1,3 +1,22 @@
+.book-lift-flight {
+  position: fixed;
+  inset: 0 auto auto 0;
+  z-index: 10041;
+  transform-origin: left top;
+  pointer-events: none;
+}
+
+.book-lift-flight img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  border-radius: 2px;
+  box-shadow: 0 13px 31px rgba(0, 0, 0, .34);
+}
+
+.book-lift-cover-hidden { visibility: hidden !important; }
+
 #image-popup-overlay {
   background:
     radial-gradient(circle at 18% 12%, rgba(104, 191, 215, 0.050), transparent 34%),

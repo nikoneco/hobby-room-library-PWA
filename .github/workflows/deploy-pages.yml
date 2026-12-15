@@ -64,8 +64,12 @@ jobs:
       - name: Check client request races
         run: node tools/check-client-races.js
 
-      - name: Check shelf rendering and book location map
-        run: node tools/check-shelf-window.js
+      - name: Check shelf rendering, search, cover motion and room guidance
+        run: |
+          node tools/check-shelf-window.js
+          node tools/check-shelf-find.js
+          node tools/check-book-lift.js
+          node tools/check-room-guide.js
 
       - name: Check browsing state, genre counts and shelf cache
         run: node tools/check-library-browsing.js

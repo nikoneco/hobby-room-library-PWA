@@ -263,11 +263,13 @@ document.addEventListener('keydown', function(event) {
   }
 }, true);
 
-function setPopupModalOpen_(enabled) {
+function setPopupModalOpen_(enabled, options) {
   const body = document.body;
   const root = document.documentElement;
   if (!body || !body.classList) return;
   if (!enabled) {
+    cancelBookLift_();
+    bookLiftOrigin_ = null;
     cancelBookImageLoad_(document.getElementById('image-popup-img'));
     resetPopupCardFlip_();
   }
@@ -304,11 +306,11 @@ function setPopupModalOpen_(enabled) {
   popupInertElements_.forEach((inert, element) => { element.inert = inert; });
   popupInertElements_.clear();
   setShelfPopupPerformanceMode_(false);
-  if (popupFocusReturn_ && popupFocusReturn_.isConnected && typeof popupFocusReturn_.focus === 'function') {
+  if (options?.restoreFocus !== false && popupFocusReturn_?.isConnected && typeof popupFocusReturn_.focus === 'function') {
     popupFocusReturn_.focus({ preventScroll: true });
   }
   popupFocusReturn_ = null;
-  if (restoreY !== null && Number.isFinite(restoreY) && typeof window.scrollTo === 'function') {
+  if (options?.restoreScroll !== false && restoreY !== null && Number.isFinite(restoreY) && typeof window.scrollTo === 'function') {
     window.scrollTo({ top: restoreY, behavior: 'auto' });
   }
 }
@@ -318,7 +320,7 @@ function setupBookOpenSurface_(element, book, idx, data) {
   element.classList.add('book-open-surface');
   element.onclick = function(e) {
     if (shouldIgnoreBookOpenSurfaceClick_(e.target)) return;
-    showPopup(book, idx, data);
+    showPopup(book, idx, data, null, { liftSource: element });
   };
 }
 
@@ -333,7 +335,7 @@ function setupBookKeyboardOpenSurface_(element, book, idx, data) {
     if (e.key !== 'Enter' && e.key !== ' ') return;
 
     e.preventDefault();
-    showPopup(book, idx, data);
+    showPopup(book, idx, data, null, { liftSource: element.closest('.book-card') });
   };
 }
 
@@ -425,6 +427,7 @@ function attachPopupActionHandlers(book, seriesContext) {
   if (seriesBtn) {
     seriesBtn.onclick = function(e) {
       e.stopPropagation();
+      cancelBookLift_();
       openSeriesPanel(book);
     };
   }
@@ -440,6 +443,7 @@ function attachPopupActionHandlers(book, seriesContext) {
 
 function returnToPopupSeriesPanel_(book, seriesContext) {
   if (!seriesContext || !Array.isArray(seriesContext.items)) return false;
+  cancelBookLift_();
   closeCoverFullscreen_();
   clearPopupNeighborDetailTimer_();
   clearPopupImagePrefetchTimer_();
@@ -2013,6 +2017,7 @@ function openCoverFullscreen_(book) {
   const caption = document.getElementById('cover-fullscreen-caption');
   const closeBtn = document.getElementById('cover-fullscreen-close');
   if (!overlay || !img || !closeBtn || !book) return;
+  cancelBookLift_();
 
   img.alt = `${book.title || '表紙'} の拡大画像`;
   img.setAttribute('role', 'button');
@@ -2860,6 +2865,237 @@ document.addEventListener('shumi-library-local-index-ready', function() {
   if (popupCardFlip_) updatePopupCardBack_(popupCardFlip_.book);
 });
 
+let bookLiftOrigin_ = null;
+let bookLiftMotion_ = null;
+let bookLiftReturn_ = null;
+
+function bookLiftSourceImage_(element) {
+  if (!element || !element.isConnected) return null;
+  return element.tagName === 'IMG' ? element : element.querySelector('img');
+}
+
+function bookLiftFocusTarget_(element) {
+  if (!element || !element.isConnected) return null;
+  return element.closest('button') || element.closest('.book-card')?.querySelector('.book-open-keyboard-surface');
+}
+
+function bookLiftRect_(element, ratio) {
+  const rect = element.getBoundingClientRect();
+  if (rect.width < 2 || rect.height < 2 || rect.bottom <= 0 || rect.right <= 0 ||
+      rect.top >= window.innerHeight || rect.left >= window.innerWidth) return null;
+  const height = Math.min(rect.width / ratio, rect.height);
+  const width = height * ratio;
+  return { x: rect.left + (rect.width - width) / 2, y: rect.top + (rect.height - height) / 2, width, height };
+}
+
+function bookLiftCoverAllowed_(book, url) {
+  return getBookImageLoadPlan_(book).candidates.some(candidate => candidate.url === url);
+}
+
+function captureBookLiftCover_(element, book) {
+  if (!element?.isConnected || shouldReducePopupCardMotion_() || typeof element.animate !== 'function') return null;
+  const candidates = getBookImageLoadPlan_(book).candidates;
+  const current = element.currentSrc || element.src;
+  const loaded = element.complete && element.naturalWidth > 0 && element.naturalHeight > 0 && current === element.src &&
+    candidates.some(candidate => candidate.url === current);
+  // The same generated or privacy-masked cover used by the image pipeline also works while loading.
+  const url = loaded ? current : candidates.find(candidate => candidate.generated)?.url || NO_IMAGE_URL;
+  const ratio = loaded ? element.naturalWidth / element.naturalHeight : 300 / 430;
+  const from = bookLiftRect_(element, ratio);
+  return from && { from, url, ratio, identity: similarBookIdentity_(book) };
+}
+
+function settleBookLiftMotion_() {
+  const motion = bookLiftMotion_;
+  if (!motion) return;
+  bookLiftMotion_ = null;
+  window.clearTimeout(motion.revealTimer);
+  motion.resizeObserver?.disconnect();
+  motion.travel?.cancel();
+  motion.effects.forEach(effect => effect.cancel());
+  motion.source?.classList.remove('book-lift-cover-hidden');
+  motion.destination?.classList.remove('book-lift-cover-hidden');
+  motion.layer.remove();
+}
+
+function cancelBookLift_() {
+  settleBookLiftMotion_();
+  if (!bookLiftReturn_) return;
+  window.clearTimeout(bookLiftReturn_.waitTimer);
+  bookLiftReturn_ = null;
+}
+
+function createBookLiftMotion_(cover, source, destination) {
+  const layer = document.createElement('div');
+  layer.className = 'book-lift-flight';
+  layer.inert = true;
+  layer.setAttribute('aria-hidden', 'true');
+  const img = document.createElement('img');
+  img.src = cover.url;
+  img.alt = '';
+  img.draggable = false;
+  layer.appendChild(img);
+  layer.style.width = `${420 * cover.ratio}px`;
+  layer.style.height = '420px';
+  layer.style.transform = bookLiftTransform_(cover.from);
+  document.body.appendChild(layer);
+  const motion = { ...cover, layer, source, destination, effects: [] };
+  source?.classList.add('book-lift-cover-hidden');
+  destination?.classList.add('book-lift-cover-hidden');
+  bookLiftMotion_ = motion;
+  return motion;
+}
+
+function bookLiftTransform_(rect, grow = 1, rise = 0) {
+  return `translate3d(${rect.x - rect.width * (grow - 1) / 2}px, ${rect.y - rect.height * (grow - 1) / 2 - rise}px, 0) scale(${rect.height / 420 * grow})`;
+}
+
+function travelBookLift_(motion, frames, duration, easing) {
+  motion.travel?.cancel();
+  const travel = motion.layer.animate(frames, { duration, easing, fill: 'both' });
+  motion.travel = travel;
+  travel.finished.then(function() {
+    if (bookLiftMotion_ === motion && motion.travel === travel) settleBookLiftMotion_();
+  }, function() {});
+}
+
+function fadeBookLift_(motion, duration) {
+  motion.revealTimer = window.setTimeout(function() {
+    if (bookLiftMotion_ === motion) motion.destination?.classList.remove('book-lift-cover-hidden');
+  }, duration - 46);
+  motion.effects.push(motion.layer.animate([
+    { opacity: 1, offset: 0 }, { opacity: 1, offset: (duration - 46) / duration }, { opacity: 0 }
+  ], { duration, fill: 'both' }));
+}
+
+function beginBookLift_(element, book, data) {
+  const source = bookLiftSourceImage_(element);
+  const view = element?.closest('.shelf-book') ? 'shelf' : element?.closest('.list-view') ? 'list' : 'card';
+  bookLiftOrigin_ = element && { source: element, view, data, identity: similarBookIdentity_(book) };
+  const cover = captureBookLiftCover_(source, book);
+  return cover && { ...cover, source, view };
+}
+
+function openBookLift_(cover, overlay, panel, destination) {
+  if (!cover) return;
+  panel.classList.add('popup-no-rise');
+  const end = bookLiftRect_(destination, cover.ratio);
+  if (!end) return;
+  const motion = createBookLiftMotion_(cover, cover.source, destination);
+  const list = cover.view === 'list';
+  const duration = list ? 250 : 300;
+  const lift = list ? 4 : 11;
+  const grow = list ? 1.04 : 1.10;
+  motion.end = end;
+  motion.duration = duration;
+  fadeBookLift_(motion, duration);
+  travelBookLift_(motion, [
+    { transform: bookLiftTransform_(cover.from), easing: 'cubic-bezier(.2,.7,.3,1)' },
+    { transform: bookLiftTransform_(cover.from, grow, lift), offset: list ? .18 : .24, easing: 'cubic-bezier(.25,.75,.25,1)' },
+    { transform: bookLiftTransform_(end) }
+  ], duration, 'linear');
+  motion.effects.push(overlay.animate([
+    { opacity: 0, offset: 0 }, { opacity: 0, offset: list ? .1 : .16 }, { opacity: 1, offset: .88 }, { opacity: 1 }
+  ], { duration, easing: 'ease-out', fill: 'both' }));
+
+  // Covers can settle to a new aspect ratio while the immediate detail render is visible.
+  if (typeof ResizeObserver === 'function') {
+    motion.resizeObserver = new ResizeObserver(function() {
+      if (bookLiftMotion_ !== motion) return;
+      const next = bookLiftRect_(destination, motion.ratio);
+      if (!next || Math.abs(next.x - motion.end.x) + Math.abs(next.y - motion.end.y) +
+          Math.abs(next.height - motion.end.height) < 2) return;
+      const elapsed = Number(motion.travel.currentTime) || 0;
+      if (motion.duration - elapsed < 48) return;
+      const current = bookLiftRect_(motion.layer, motion.ratio);
+      if (!current) return;
+      motion.duration -= elapsed;
+      motion.end = next;
+      travelBookLift_(motion, [{ transform: bookLiftTransform_(current) }, { transform: bookLiftTransform_(next) }],
+        motion.duration, 'cubic-bezier(.25,.75,.25,1)');
+    });
+    motion.resizeObserver.observe(destination);
+  }
+}
+
+function syncBookLiftRender_(book) {
+  if (bookLiftReturn_ || (bookLiftMotion_ && (bookLiftMotion_.identity !== similarBookIdentity_(book) ||
+      !bookLiftCoverAllowed_(book, bookLiftMotion_.url)))) cancelBookLift_();
+}
+
+function captureBookLiftReturn_(book, img) {
+  if (!book || popupCardFlip_?.showingBack || popupCardFlip_?.turning) return null;
+  const motion = bookLiftMotion_;
+  if (motion && motion.identity === similarBookIdentity_(book) && bookLiftCoverAllowed_(book, motion.url)) {
+    const from = bookLiftRect_(motion.layer, motion.ratio);
+    if (from) return { from, url: motion.url, ratio: motion.ratio, identity: motion.identity };
+  }
+  return captureBookLiftCover_(img, book);
+}
+
+function returnBookLift_(origin, book, cover, fallbackFocus) {
+  const pending = {};
+  const motion = cover && createBookLiftMotion_(cover, null, null);
+  const isCurrent = () => bookLiftReturn_ === pending && !isBookPopupOpen_();
+  bookLiftReturn_ = pending;
+  function endReturn_(element, match = true) {
+    if (!isCurrent()) return;
+    bookLiftReturn_ = null;
+    window.clearTimeout(pending.waitTimer);
+    const focus = bookLiftFocusTarget_(element) || fallbackFocus;
+    if (focus?.isConnected) focus.focus({ preventScroll: true });
+    if (!motion || bookLiftMotion_ !== motion || motion.travel) return;
+    if (shouldReducePopupCardMotion_() || !bookLiftCoverAllowed_(book, motion.url)) {
+      settleBookLiftMotion_();
+      return;
+    }
+    const destination = match && bookLiftSourceImage_(element);
+    const end = destination && bookLiftRect_(destination, motion.ratio);
+    if (!end) {
+      fadeUnplacedBookLift_(motion);
+      return;
+    }
+    motion.destination = destination;
+    destination.classList.add('book-lift-cover-hidden');
+    fadeBookLift_(motion, 235);
+    travelBookLift_(motion, [{ transform: bookLiftTransform_(motion.from) }, { transform: bookLiftTransform_(end) }],
+      235, 'cubic-bezier(.36,.08,.24,1)');
+  }
+
+  // Leave the visual at its last location briefly while the virtual row is materialized.
+  if (motion) pending.waitTimer = window.setTimeout(() => fadeUnplacedBookLift_(motion), 105);
+  if (origin.view === 'shelf') {
+    if (typeof revealShelfBookForReturn_ === 'function' && revealShelfBookForReturn_(book, origin.data, endReturn_)) return;
+  } else if (typeof revealResultBookForReturn_ === 'function' &&
+      revealResultBookForReturn_(book, origin.data, endReturn_, isCurrent)) return;
+  if (origin.identity === similarBookIdentity_(book) && origin.source.isConnected) endReturn_(origin.source);
+  else endReturn_(null);
+}
+
+function fadeUnplacedBookLift_(motion) {
+  if (bookLiftMotion_ !== motion || motion.travel) return;
+  travelBookLift_(motion, [{ opacity: 1 }, { opacity: 0 }], 85, 'ease-out');
+}
+
+function settleReducedBookLift_() {
+  if (bookLiftMotion_ && shouldReducePopupCardMotion_()) settleBookLiftMotion_();
+}
+
+const bookLiftMotionPreference_ = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)');
+if (bookLiftMotionPreference_?.addEventListener) bookLiftMotionPreference_.addEventListener('change', settleReducedBookLift_);
+else if (bookLiftMotionPreference_?.addListener) bookLiftMotionPreference_.addListener(settleReducedBookLift_);
+if (typeof MutationObserver === 'function') {
+  new MutationObserver(settleReducedBookLift_).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+}
+window.addEventListener('resize', cancelBookLift_);
+document.addEventListener('pointerdown', function(event) {
+  if (bookLiftReturn_ || (bookLiftMotion_ && !isBookPopupOpen_()) ||
+      event.target.closest?.('[data-popup-card-back], [data-popup-card-front]')) cancelBookLift_();
+}, true);
+document.addEventListener('click', function(event) {
+  if (event.target.closest?.('[data-popup-card-back], [data-popup-card-front]')) cancelBookLift_();
+}, true);
+
 function showPopup(book, index, dataArr, seriesContext, options) {
   const sameCard = popupCardFlip_ && popupCardFlip_.identity === similarBookIdentity_(book);
   const similarScroll = isBookPopupOpen_() && sameCard
@@ -2907,6 +3143,13 @@ function showPopup(book, index, dataArr, seriesContext, options) {
     }
   }
   const renderBook = deferCurrentDetailRender ? createPopupDeferredRenderBook_(book) : book;
+  let lift = null;
+  if (!wasPopupOpen) {
+    cancelBookLift_();
+    lift = beginBookLift_(popupOptions.liftSource, sourceBook, dataArr);
+  } else {
+    syncBookLiftRender_(sourceBook);
+  }
 
   popupIndex = index;
   popupData = dataArr;
@@ -2982,7 +3225,10 @@ function showPopup(book, index, dataArr, seriesContext, options) {
   `;
 
   const locationMap = info.querySelector('.popup-location-map-btn');
-  if (locationMap) locationMap.onclick = () => openBookLocationShelfMap_(renderBook, locationMap);
+  if (locationMap) locationMap.onclick = () => {
+    cancelBookLift_();
+    openBookLocationShelfMap_(renderBook, locationMap);
+  };
   bindPopupDetailRetry_(info, sourceBook);
   attachPopupActionHandlers(renderBook, popupSeriesContext);
   mountPopupCardFlip_(renderBook);
@@ -3012,6 +3258,9 @@ function showPopup(book, index, dataArr, seriesContext, options) {
 
   overlay.style.display = 'flex';
   setPopupModalOpen_(true);
+  if (!wasPopupOpen && bookLiftOrigin_) {
+    popupFocusReturn_ = bookLiftFocusTarget_(bookLiftOrigin_.source) || popupFocusReturn_;
+  }
 
   bindSimilarBooks_(renderBook);
   if (similarScroll) {
@@ -3025,31 +3274,18 @@ function showPopup(book, index, dataArr, seriesContext, options) {
   }
 
   clearPopupMotionState_(popupContent);
-
-  function hide() {
-    closeCoverFullscreen_();
-    clearPopupTouchHandlers_();
-    clearPopupNeighborDetailTimer_();
-    clearPopupImagePrefetchTimer_();
-    overlay.style.display = 'none';
-    setPopupModalOpen_(false);
-    document.onkeydown = null;
-    resumeBookDetailPrefetchQueue_();
-    window.requestAnimationFrame(function() {
-      window.scrollTo({ top: popupReturnScrollY || 0, behavior: 'auto' });
-    });
-  }
+  openBookLift_(lift, overlay, popupContent, img);
 
   overlay.onclick = function(e) {
-    if (e.target === overlay) hide();
+    if (e.target === overlay) closeBookPopup_();
   };
   closeBtn.onclick = function() {
-    if (!returnToPopupSeriesPanel_(sourceBook, popupSeriesContext)) hide();
+    if (!returnToPopupSeriesPanel_(sourceBook, popupSeriesContext)) closeBookPopup_();
   };
 
   document.onkeydown = function(e) {
     if (isBookLocationShelfMapOpen_()) return;
-    if (e.key === 'Escape') hide();
+    if (e.key === 'Escape') closeBookPopup_();
     if (!shouldHandlePopupArrowKey_(e)) return;
     if (e.key === 'ArrowLeft') { e.preventDefault(); popupMove(-1); }
     if (e.key === 'ArrowRight') { e.preventDefault(); popupMove(1); }
@@ -3071,9 +3307,34 @@ function showPopup(book, index, dataArr, seriesContext, options) {
 
 }
 
+function closeBookPopupForNavigation_() {
+  closeBookPopup_(true);
+}
+
+function closeBookPopup_(navigating = false) {
+  if (!isBookPopupOpen_()) {
+    cancelBookLift_();
+    return;
+  }
+  const origin = navigating ? null : bookLiftOrigin_;
+  const book = popupData?.[popupIndex];
+  const cover = origin && captureBookLiftReturn_(book, document.getElementById('image-popup-img'));
+  const focus = popupFocusReturn_;
+  closeCoverFullscreen_();
+  clearPopupTouchHandlers_();
+  clearPopupNeighborDetailTimer_();
+  clearPopupImagePrefetchTimer_();
+  document.getElementById('image-popup-overlay').style.display = 'none';
+  setPopupModalOpen_(false, { restoreFocus: !navigating && !origin, restoreScroll: !navigating });
+  document.onkeydown = null;
+  resumeBookDetailPrefetchQueue_();
+  if (origin && book) returnBookLift_(origin, book, cover, focus);
+}
+
 function popupMove(diff, options) {
   const newIndex = popupIndex + diff;
   if (newIndex < 0 || newIndex >= popupData.length) return;
+  cancelBookLift_();
 
   const movePerfToken = pwaPerfStart_('popup:move', {
     from: popupIndex,

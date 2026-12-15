@@ -7,6 +7,9 @@ function sanitizeBookshelfCacheBook_(book) {
     bookId: book.bookId || '',
     detailLoaded: false,
     title: book.title || '',
+    // Missing fields distinguish a lightweight shelf from a known empty value.
+    yomi: typeof book.yomi === 'string' ? book.yomi : undefined,
+    publisher: typeof book.publisher === 'string' ? book.publisher : undefined,
     author: book.author || '',
     contributors: parseBookContributors_(Array.isArray(book.contributors)
       ? book.contributors.join('|')
@@ -143,7 +146,8 @@ function areBookshelfSnapshotsEqual_(previous, next) {
   return previous.every((book, index) => {
     const other = next[index];
     return book && other && fields.every(field => String(book[field] ?? '') === String(other[field] ?? '')) &&
-      contributorsKey(book) === contributorsKey(other);
+      contributorsKey(book) === contributorsKey(other) &&
+      ['publisher', 'yomi'].every(key => other[key] == null || book[key] === other[key]);
   });
 }
 
@@ -154,7 +158,8 @@ function getUsableLocalBookshelfRevision_() {
   return String(manager.getRevision() || '');
 }
 
-function showAllBookshelf() {
+function showAllBookshelf(targetBookId) {
+  const destinationId = typeof targetBookId === 'string' ? targetBookId.trim() : '';
   const requestGeneration = beginResultRequest_();
   const initialJumpGeneration = shelfJumpGeneration;
   const alreadyViewingShelf = lastResultKind === 'shelf' && isShelfImmersiveMode;
@@ -182,17 +187,34 @@ function showAllBookshelf() {
     let renderedFromCache = false;
     let canRetry = true;
 
+    const hasDestination = books => !destinationId || books.some(book => book.bookId === destinationId);
+
+    function revealDestination_() {
+      if (locateShelfBook_(destinationId)) return;
+      const message = navigator.onLine === false ? '保存分にこの本がありません' : 'この本が見つかりません';
+      const label = document.querySelector('.shelf-jump-nav-label');
+      if (label) {
+        label.setAttribute('role', 'status');
+        label.textContent = message;
+        label.classList.add('shelf-destination-missing');
+      } else {
+        showSearchStatusNotice_(message);
+      }
+      scrollToBookshelfTop_();
+    }
+
     function finishBookshelfLoad_(loadedBooks, options) {
       if (!isCurrentResultRequest_(requestGeneration)) return;
       const opt = options || {};
       const resultBooks = Array.isArray(loadedBooks) ? loadedBooks : [];
       if (!resultBooks.length && renderedFromCache) return;
 
-      bookshelfPendingRestoreScroll = Boolean(opt.restoreScroll);
+      bookshelfPendingRestoreScroll = !destinationId && Boolean(opt.restoreScroll);
       lastResultKind = 'shelf';
       lastResult = resultBooks;
       showResult(resultBooks);
       showSearchStatusResult_('shelf', resultBooks.length, opt.statusParams || {});
+      if (destinationId) return revealDestination_();
       if (opt.restoreScroll) {
         return;
       }
@@ -226,6 +248,7 @@ function showAllBookshelf() {
       if (alreadyViewingShelf && lastResult === localBookshelfSnapshot.books) {
         hideSpinner();
         showSearchStatusResult_('shelf', lastResult.length, {});
+        if (destinationId) revealDestination_();
       } else {
         finishBookshelfLoad_(localBookshelfSnapshot.books, { restoreScroll: true });
       }
@@ -235,12 +258,29 @@ function showAllBookshelf() {
     function renderSavedIndex_() {
       const books = readBrowseSnapshot_('shelf');
       if (!books) return false;
+      const source = savedSearchSources_.get(books);
+      if (source?.status === 'checking' && !hasDestination(books)) {
+        // Only an absent destination needs to wait for the in-flight check.
+        // A late confirmation must never reopen a shelf the reader has left.
+        showSpinner('この本の置き場所を確認しています', { kind: 'shelf' });
+        source.checked.then(() => {
+          if (!isCurrentResultRequest_(requestGeneration)) return;
+          if (source.status === 'same' || navigator.onLine === false) {
+            finishBookshelfLoad_(books, { restoreScroll: false });
+            return;
+          }
+          const revision = getUsableLocalBookshelfRevision_();
+          if (!renderLocalBookshelfSnapshot_(revision)) requestBookshelf_(revision);
+        });
+        return true;
+      }
       finishBookshelfLoad_(books, { restoreScroll: true });
       return true;
     }
 
     if (renderSavedIndex_() || renderLocalBookshelfSnapshot_(localRevision)) return;
     if (!localRevision) cachedBookshelf = readBookshelfCache_();
+    if (cachedBookshelf && !hasDestination(cachedBookshelf.books)) cachedBookshelf = null;
 
     function showFallbackCache_() {
       renderedFromCache = true;

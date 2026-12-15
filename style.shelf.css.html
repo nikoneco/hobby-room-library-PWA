@@ -801,8 +801,31 @@ body.pwa-shell .shelf-room-map-canvas {
     room-map-librarian-idle 4s ease-in-out 520ms infinite;
 }
 
-body:not(.pwa-librarian-presence) .room-map-librarian {
+body:not(.pwa-librarian-presence) :is(.room-map-librarian, .room-map-walk) {
   display: none;
+}
+
+/* Keep movement in map coordinates. Only the crop and the sprite translate. */
+.room-map-walk {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  user-select: none;
+  will-change: transform;
+}
+
+.room-map-walk > div {
+  position: absolute;
+  width: 8.19672%;
+  height: 15.62791%;
+  translate: -50% -50%;
+  background-size: 400% 300%;
+  background-repeat: no-repeat;
+}
+
+.shelf-room-map-canvas.guide-walking .room-map-entrance {
+  visibility: hidden;
 }
 
 .shelf-room-map-canvas > .room-map-librarian {
@@ -810,6 +833,15 @@ body:not(.pwa-librarian-presence) .room-map-librarian {
   z-index: 1;
   height: 14.5%;
   translate: -50% -50%;
+}
+
+.shelf-room-map-canvas.guide-arrived > .room-map-librarian {
+  animation: room-map-librarian-idle 4s ease-in-out infinite;
+}
+
+body.pwa-quiet-motion .shelf-room-map-canvas > .room-map-librarian,
+body.pwa-quiet-motion .room-map-librarian {
+  animation: none;
 }
 
 @keyframes room-map-librarian-appear {
@@ -823,7 +855,8 @@ body:not(.pwa-librarian-presence) .room-map-librarian {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .room-map-librarian {
+  .room-map-librarian,
+  .shelf-room-map-canvas.guide-arrived > .room-map-librarian {
     animation: none;
   }
 }
@@ -1361,7 +1394,8 @@ dialog.shelf-room-map-book-location:not([open]) {
   grid-template-columns: minmax(0, 1fr);
 }
 
-.room-map-location-marker {
+.shelf-room-map-canvas .room-map-location-marker,
+.shelf-room-map-canvas .room-map-shelf.has-find-matches {
   position: absolute;
   z-index: 1;
   border-radius: 4px;
@@ -1369,10 +1403,46 @@ dialog.shelf-room-map-book-location:not([open]) {
   box-shadow: inset 0 0 0 2px var(--map-accent), 0 0 0 1px var(--map-selected-ink);
 }
 
-.room-map-location-marker .room-map-pin {
+.room-map-location-marker .room-map-pin,
+.room-map-shelf.has-find-matches .room-map-pin {
   border-color: var(--map-selected-ink);
   background: var(--map-accent);
   color: var(--map-selected-ink);
+}
+
+.shelf-room-map-canvas.guide-arrived .room-map-location-marker,
+.shelf-room-map-canvas.guide-arrived button.room-map-shelf[aria-pressed="true"],
+.shelf-room-map-canvas button.room-map-shelf.has-find-matches {
+  background: color-mix(in srgb, #ffdda1 30%, transparent);
+  box-shadow: inset 0 0 0 2px #fff0bc, 0 0 0 1.5px #70432b, 0 0 12px 3px #fff1bf;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  body:not(.pwa-quiet-motion) .guide-arrived :is(.room-map-location-marker, .room-map-shelf[aria-pressed="true"]) {
+    animation: room-map-illuminate 900ms ease-out;
+  }
+}
+
+@keyframes room-map-illuminate {
+  35% { background-color: #fff1bca1; }
+}
+
+button.room-map-index-button.has-find-matches:not([aria-pressed="true"]) {
+  border-color: var(--map-selected);
+  background: var(--map-hover);
+  box-shadow: inset 0 0 0 1px var(--map-selected);
+}
+
+.room-map-index-button.has-find-matches .room-map-index-label {
+  background: var(--map-selected);
+  color: var(--map-selected-ink);
+}
+
+.room-map-guide-caption {
+  max-width: 24em;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
 }
 
 @media (max-width: 900px) {

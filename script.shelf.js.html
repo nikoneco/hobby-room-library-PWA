@@ -85,9 +85,10 @@ function parseBookshelfPosition_(book) {
 
   const match = shelf.match(/^([①-⑳0-9０-９]+)\s*[-－ー―]\s*(上|下)$/);
   if (match) {
-    const bookcaseLabel = match[1];
+    const bookcaseNumber = getBookshelfNumber_(match[1]);
+    // The room map uses a single physical shelf for e.g. ⑦, ７ and 7.
+    const bookcaseLabel = '①②③④⑤⑥⑦⑧'[bookcaseNumber - 1] || match[1];
     const sectionLabel = match[2];
-    const bookcaseNumber = getBookshelfNumber_(bookcaseLabel);
     const sectionSort = sectionLabel === '上' ? 1 : 2;
     const levelKnown = Boolean(location && location !== '-');
 
@@ -256,7 +257,7 @@ function createShelfBookElement_(book, originalIndex, data, revealIndex) {
     }
     const currentBook = data[originalIndex] || book;
     queueBookDetailPrefetch_(currentBook, true);
-    showPopup(currentBook, originalIndex, data);
+    showPopup(currentBook, originalIndex, data, null, { liftSource: button });
   }
 
   function startShelfTap_(x, y) {
@@ -367,6 +368,16 @@ function createShelfBookElement_(book, originalIndex, data, revealIndex) {
 
 let disconnectShelfWindow_ = null;
 let refreshShelfWindow_ = null;
+let shelfWindowView_ = null;
+
+function revealShelfBookForReturn_(book, popupData, callback) {
+  const view = shelfWindowView_;
+  if (!view || view.popupData !== popupData || !view.container.isConnected) return false;
+  const index = view.findIndexById(book?.bookId) ?? popupData.indexOf(book);
+  if (index < 0) return false;
+  callback(view.revealBook(index, shelfFind_?.rememberStrip));
+  return true;
+}
 
 function getShelfWindowRange_(length, scrollLeft, viewportWidth, step) {
   const overscan = 4;
@@ -385,6 +396,12 @@ function mountShelfWindow_(container, rows, popupData) {
   rows[0].track.appendChild(probe);
 
   const rowByStrip = new Map(rows.map(row => [row.strip, row]));
+  const indexesById = new Map();
+  popupData.forEach((book, index) => {
+    if (book.bookId && !indexesById.has(book.bookId)) indexesById.set(book.bookId, index);
+  });
+  const findIndexById = bookId => indexesById.get(bookId);
+  const nav = container.querySelector('.shelf-jump-nav');
   let bookWidth = 0;
   let step = 0;
   let pendingFrame = 0;
@@ -411,7 +428,56 @@ function mountShelfWindow_(container, rows, popupData) {
     const next = Array.from(row.track.children).find(child => Number(child.dataset.shelfBookIndex) > index);
     row.track.insertBefore(node, next || null);
     row.nodes.set(index, node);
+    shelfFind_?.decorate(node, popupIndex);
     return node;
+  }
+
+  function revealBook_(popupIndex, beforeHorizontalMove) {
+    if (!container.isConnected || document.body.classList.contains('modal-open') ||
+        document.body.classList.contains('shelf-room-map-modal-open')) return null;
+    const row = rows.find(item => item.offset <= popupIndex && popupIndex < item.offset + item.length);
+    if (!row) return null;
+    const index = popupIndex - row.offset;
+    const strip = row.strip;
+    const left = index * step;
+    if (left < strip.scrollLeft - 1 || left + bookWidth > strip.scrollLeft + strip.clientWidth + 1) {
+      beforeHorizontalMove?.(strip);
+      const centered = left - (strip.clientWidth - bookWidth) / 2;
+      const maxLeft = (row.length - 1) * step + bookWidth - strip.clientWidth;
+      strip.scrollLeft = Math.max(0, Math.min(maxLeft, centered));
+    }
+
+    const viewport = window.visualViewport;
+    const viewTop = viewport?.offsetTop || 0;
+    let visibleTop = viewTop + 8;
+    let visibleBottom = viewTop + (viewport?.height || window.innerHeight) - 8;
+    const header = document.getElementById('searchContainer');
+    [header, nav].forEach(bar => {
+      if (!bar) return;
+      const style = window.getComputedStyle(bar);
+      if (style.position !== 'sticky' && style.position !== 'fixed') return;
+      const rect = bar.getBoundingClientRect();
+      if (rect.height) {
+        // A sticky bar above the target will still take space after the jump.
+        visibleTop = Math.max(visibleTop, (parseFloat(style.top) || 0) + rect.height + 8, rect.top <= viewTop ? rect.bottom + 8 : 0);
+      }
+    });
+    const dock = document.getElementById('mobileAppDock');
+    const dockRect = dock?.getBoundingClientRect();
+    if (dockRect?.height && dockRect.top > visibleTop) visibleBottom = Math.min(visibleBottom, dockRect.top - 8);
+    const rect = strip.getBoundingClientRect();
+    const availableHeight = visibleBottom - visibleTop;
+    // On short visual viewports, bring the upper part of the cover below the controls.
+    const targetBottom = rect.top + Math.min(rect.bottom - rect.top, Math.max(48, availableHeight));
+    if (rect.top < visibleTop - 1 || targetBottom > visibleBottom + 1) {
+      const centeredTop = visibleTop + Math.max(0, (availableHeight - (rect.bottom - rect.top)) / 2);
+      window.scrollTo({ top: window.scrollY + rect.top - centeredTop, behavior: 'instant' });
+    }
+    const groupId = strip.closest('.bookshelf-group')?.id;
+    if (groupId) syncActiveShelfNavigation_(groupId);
+    const book = ensureBook_(row, index);
+    schedule_();
+    return book;
   }
 
   function sync_() {
@@ -468,6 +534,8 @@ function mountShelfWindow_(container, rows, popupData) {
 
   // The track keeps each row's dimensions and scroll extent even when its books are detached.
   measure_();
+  shelfWindowView_ = { container, popupData, findIndexById, revealBook: revealBook_ };
+  shelfFind_ = mountShelfFind_(container, rows, popupData, findIndexById, revealBook_);
   window.addEventListener('scroll', schedule_, { passive: true });
   window.addEventListener('resize', resize_);
   container.addEventListener('scroll', schedule_, { capture: true, passive: true });
@@ -487,6 +555,9 @@ function mountShelfWindow_(container, rows, popupData) {
     container.removeEventListener('scroll', schedule_, true);
     container.removeEventListener('focusin', schedule_);
     container.removeEventListener('keydown', onKey_);
+    shelfFind_.disconnect();
+    shelfFind_ = null;
+    shelfWindowView_ = null;
     refreshShelfWindow_ = null;
     disconnectShelfWindow_ = null;
   };
@@ -513,7 +584,7 @@ function renderShelfView_(data, result) {
   const container = document.createElement('div');
   container.className = 'shelf-view shelf-window';
 
-  if (groups.length > 1) {
+  if (groups.length) {
     container.appendChild(renderShelfJumpNav_(groups, data.length, isShelfImmersiveMode));
   }
 
@@ -571,7 +642,7 @@ function renderShelfView_(data, result) {
         const track = document.createElement('div');
         track.className = 'shelf-window-track';
         strip.appendChild(track);
-        rows.push({ strip, track, offset: popupOffset, length: level.books.length, nodes: new Map() });
+        rows.push({ strip, track, groupKey: group.key, offset: popupOffset, length: level.books.length, nodes: new Map() });
         popupOffset += level.books.length;
 
         levelWrap.appendChild(strip);

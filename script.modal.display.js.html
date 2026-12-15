@@ -46,6 +46,13 @@ function showPopup(book, index, dataArr, seriesContext, options) {
     }
   }
   const renderBook = deferCurrentDetailRender ? createPopupDeferredRenderBook_(book) : book;
+  let lift = null;
+  if (!wasPopupOpen) {
+    cancelBookLift_();
+    lift = beginBookLift_(popupOptions.liftSource, sourceBook, dataArr);
+  } else {
+    syncBookLiftRender_(sourceBook);
+  }
 
   popupIndex = index;
   popupData = dataArr;
@@ -121,7 +128,10 @@ function showPopup(book, index, dataArr, seriesContext, options) {
   `;
 
   const locationMap = info.querySelector('.popup-location-map-btn');
-  if (locationMap) locationMap.onclick = () => openBookLocationShelfMap_(renderBook, locationMap);
+  if (locationMap) locationMap.onclick = () => {
+    cancelBookLift_();
+    openBookLocationShelfMap_(renderBook, locationMap);
+  };
   bindPopupDetailRetry_(info, sourceBook);
   attachPopupActionHandlers(renderBook, popupSeriesContext);
   mountPopupCardFlip_(renderBook);
@@ -151,6 +161,9 @@ function showPopup(book, index, dataArr, seriesContext, options) {
 
   overlay.style.display = 'flex';
   setPopupModalOpen_(true);
+  if (!wasPopupOpen && bookLiftOrigin_) {
+    popupFocusReturn_ = bookLiftFocusTarget_(bookLiftOrigin_.source) || popupFocusReturn_;
+  }
 
   bindSimilarBooks_(renderBook);
   if (similarScroll) {
@@ -164,31 +177,18 @@ function showPopup(book, index, dataArr, seriesContext, options) {
   }
 
   clearPopupMotionState_(popupContent);
-
-  function hide() {
-    closeCoverFullscreen_();
-    clearPopupTouchHandlers_();
-    clearPopupNeighborDetailTimer_();
-    clearPopupImagePrefetchTimer_();
-    overlay.style.display = 'none';
-    setPopupModalOpen_(false);
-    document.onkeydown = null;
-    resumeBookDetailPrefetchQueue_();
-    window.requestAnimationFrame(function() {
-      window.scrollTo({ top: popupReturnScrollY || 0, behavior: 'auto' });
-    });
-  }
+  openBookLift_(lift, overlay, popupContent, img);
 
   overlay.onclick = function(e) {
-    if (e.target === overlay) hide();
+    if (e.target === overlay) closeBookPopup_();
   };
   closeBtn.onclick = function() {
-    if (!returnToPopupSeriesPanel_(sourceBook, popupSeriesContext)) hide();
+    if (!returnToPopupSeriesPanel_(sourceBook, popupSeriesContext)) closeBookPopup_();
   };
 
   document.onkeydown = function(e) {
     if (isBookLocationShelfMapOpen_()) return;
-    if (e.key === 'Escape') hide();
+    if (e.key === 'Escape') closeBookPopup_();
     if (!shouldHandlePopupArrowKey_(e)) return;
     if (e.key === 'ArrowLeft') { e.preventDefault(); popupMove(-1); }
     if (e.key === 'ArrowRight') { e.preventDefault(); popupMove(1); }
@@ -210,9 +210,34 @@ function showPopup(book, index, dataArr, seriesContext, options) {
 
 }
 
+function closeBookPopupForNavigation_() {
+  closeBookPopup_(true);
+}
+
+function closeBookPopup_(navigating = false) {
+  if (!isBookPopupOpen_()) {
+    cancelBookLift_();
+    return;
+  }
+  const origin = navigating ? null : bookLiftOrigin_;
+  const book = popupData?.[popupIndex];
+  const cover = origin && captureBookLiftReturn_(book, document.getElementById('image-popup-img'));
+  const focus = popupFocusReturn_;
+  closeCoverFullscreen_();
+  clearPopupTouchHandlers_();
+  clearPopupNeighborDetailTimer_();
+  clearPopupImagePrefetchTimer_();
+  document.getElementById('image-popup-overlay').style.display = 'none';
+  setPopupModalOpen_(false, { restoreFocus: !navigating && !origin, restoreScroll: !navigating });
+  document.onkeydown = null;
+  resumeBookDetailPrefetchQueue_();
+  if (origin && book) returnBookLift_(origin, book, cover, focus);
+}
+
 function popupMove(diff, options) {
   const newIndex = popupIndex + diff;
   if (newIndex < 0 || newIndex >= popupData.length) return;
+  cancelBookLift_();
 
   const movePerfToken = pwaPerfStart_('popup:move', {
     from: popupIndex,

@@ -61,11 +61,13 @@ document.addEventListener('keydown', function(event) {
   }
 }, true);
 
-function setPopupModalOpen_(enabled) {
+function setPopupModalOpen_(enabled, options) {
   const body = document.body;
   const root = document.documentElement;
   if (!body || !body.classList) return;
   if (!enabled) {
+    cancelBookLift_();
+    bookLiftOrigin_ = null;
     cancelBookImageLoad_(document.getElementById('image-popup-img'));
     resetPopupCardFlip_();
   }
@@ -102,11 +104,11 @@ function setPopupModalOpen_(enabled) {
   popupInertElements_.forEach((inert, element) => { element.inert = inert; });
   popupInertElements_.clear();
   setShelfPopupPerformanceMode_(false);
-  if (popupFocusReturn_ && popupFocusReturn_.isConnected && typeof popupFocusReturn_.focus === 'function') {
+  if (options?.restoreFocus !== false && popupFocusReturn_?.isConnected && typeof popupFocusReturn_.focus === 'function') {
     popupFocusReturn_.focus({ preventScroll: true });
   }
   popupFocusReturn_ = null;
-  if (restoreY !== null && Number.isFinite(restoreY) && typeof window.scrollTo === 'function') {
+  if (options?.restoreScroll !== false && restoreY !== null && Number.isFinite(restoreY) && typeof window.scrollTo === 'function') {
     window.scrollTo({ top: restoreY, behavior: 'auto' });
   }
 }
@@ -116,7 +118,7 @@ function setupBookOpenSurface_(element, book, idx, data) {
   element.classList.add('book-open-surface');
   element.onclick = function(e) {
     if (shouldIgnoreBookOpenSurfaceClick_(e.target)) return;
-    showPopup(book, idx, data);
+    showPopup(book, idx, data, null, { liftSource: element });
   };
 }
 
@@ -131,7 +133,7 @@ function setupBookKeyboardOpenSurface_(element, book, idx, data) {
     if (e.key !== 'Enter' && e.key !== ' ') return;
 
     e.preventDefault();
-    showPopup(book, idx, data);
+    showPopup(book, idx, data, null, { liftSource: element.closest('.book-card') });
   };
 }
 
@@ -223,6 +225,7 @@ function attachPopupActionHandlers(book, seriesContext) {
   if (seriesBtn) {
     seriesBtn.onclick = function(e) {
       e.stopPropagation();
+      cancelBookLift_();
       openSeriesPanel(book);
     };
   }
@@ -238,6 +241,7 @@ function attachPopupActionHandlers(book, seriesContext) {
 
 function returnToPopupSeriesPanel_(book, seriesContext) {
   if (!seriesContext || !Array.isArray(seriesContext.items)) return false;
+  cancelBookLift_();
   closeCoverFullscreen_();
   clearPopupNeighborDetailTimer_();
   clearPopupImagePrefetchTimer_();
