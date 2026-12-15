@@ -122,7 +122,7 @@ function renderShelfJumpNav_(groups, totalCount, immersive) {
   label.textContent = Number.isFinite(totalCount) ? `${labelText} / ${totalCount}冊` : labelText;
   header.appendChild(label);
   nav.appendChild(header);
-  renderShelfFindControls_(header, nav);
+  renderShelfFindPanel_(nav);
 
   if (isImmersive) {
     const topButton = document.createElement('button');

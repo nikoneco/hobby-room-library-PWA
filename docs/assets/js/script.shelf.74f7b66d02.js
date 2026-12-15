@@ -121,7 +121,7 @@ function renderShelfJumpNav_(groups, totalCount, immersive) {
   label.textContent = Number.isFinite(totalCount) ? `${labelText} / ${totalCount}冊` : labelText;
   header.appendChild(label);
   nav.appendChild(header);
-  renderShelfFindControls_(header, nav);
+  renderShelfFindPanel_(nav);
 
   if (isImmersive) {
     const topButton = document.createElement('button');
@@ -186,12 +186,21 @@ function createShelfFindButton_(name, label, icon, extraClass) {
   return button;
 }
 
-function renderShelfFindControls_(header, nav) {
-  const toggle = createShelfFindButton_('toggle', '本棚内を検索', 'search', 'shelf-jump-top-btn');
+function renderShelfFloatingActions_(immersive) {
+  const actions = document.createElement('div');
+  actions.id = 'shelfFloatingActions';
+  actions.className = 'shelf-floating-actions';
+  actions.setAttribute('role', 'group');
+  actions.setAttribute('aria-label', '本棚の操作');
+  const toggle = createShelfFindButton_('toggle', '本棚内を検索', 'search');
   toggle.setAttribute('aria-expanded', 'false');
   toggle.setAttribute('aria-controls', 'shelfFindPanel');
-  header.appendChild(toggle);
+  actions.appendChild(toggle);
+  if (immersive) actions.appendChild(renderShelfRoomMapFloatingLauncher_());
+  return actions;
+}
 
+function renderShelfFindPanel_(nav) {
   const panel = document.createElement('form');
   panel.id = 'shelfFindPanel';
   panel.className = 'shelf-find-panel';
@@ -268,7 +277,11 @@ function getShelfFindFields_(book, manager, scope) {
 
 function mountShelfFind_(container, rows, books, findIndexById, revealBook) {
   const nav = container.querySelector('.shelf-jump-nav');
-  const toggle = nav.querySelector('.shelf-find-toggle');
+  // The immersive result creates a containing block for fixed descendants.
+  // Keep these controls ahead of the books in the tab order, outside that block.
+  const actions = renderShelfFloatingActions_(isShelfImmersiveMode);
+  document.body.insertBefore(actions, document.getElementById('result'));
+  const toggle = actions.querySelector('.shelf-find-toggle');
   const panel = nav.querySelector('.shelf-find-panel');
   const input = panel.querySelector('.shelf-find-input');
   const prev = panel.querySelector('.shelf-find-prev');
@@ -542,6 +555,7 @@ function mountShelfFind_(container, rows, books, findIndexById, revealBook) {
       return true;
     },
     disconnect() {
+      actions.remove();
       if (queryFrame) window.cancelAnimationFrame(queryFrame);
       if (viewportFrame) window.cancelAnimationFrame(viewportFrame);
       cancelLocation_();
@@ -561,17 +575,41 @@ function locateShelfBook_(bookId) {
 }
 
 // Map coordinates are the centers of the guide on room-map.webp (1464 x 1075).
-// To enter the east aisle, turn between the central bookcase and the desk chair.
-function getRoomMapWaypoints_([x, y]) {
-  const points = [[161, 915]];
-  if (x > 853) {
-    points.push([161, 684], [908, 684], [908, 500]);
-    if (x > 1100) points.push([986, 500], [986, y]);
-    else if (y !== 505) points.push([x, 500]);
-  } else if (x > 200) {
-    points.push([161, 675], [x, 675]);
+const ROOM_MAP_ENTRANCE_ = [161, 915];
+
+function getRoomMapWaypoints_(to, from = ROOM_MAP_ENTRANCE_) {
+  // The east aisle meets the main passage in the gap between ④ and the chair.
+  const corner = [908, 684];
+  const east = ([x, y]) => x >= corner[0] && y < corner[1];
+  if (east(from) && !east(to)) return getRoomMapWaypoints_(from, to).reverse();
+
+  const points = [from];
+  function add(point) {
+    const [x, y] = points[points.length - 1];
+    if (point[0] !== x || point[1] !== y) points.push(point);
   }
-  points.push([x, y]);
+  if (from[0] !== to[0]) {
+    if (east(to)) {
+      if (!east(from)) {
+        add([from[0], corner[1]]);
+        add(corner);
+      }
+      const [x, y] = points[points.length - 1];
+      // Cross above the PC for ① and above the chair for the other east shelves.
+      if (x !== to[0]) {
+        const across = Math.max(x, to[0]) > 1024 ? 271 : Math.min(505, Math.max(y, to[1]));
+        add([x, across]);
+        add([to[0], across]);
+      }
+    } else {
+      // Stay in the west aisle for nearby shelves, clear of ⑦ when turning to ⑥.
+      const across = Math.max(from[0], to[0]) <= 495
+        ? Math.min(corner[1], Math.max(from[1], to[1])) : corner[1];
+      add([from[0], across]);
+      add([to[0], across]);
+    }
+  }
+  add(to);
   return points;
 }
 
@@ -587,14 +625,21 @@ function describeRoomMapPosition_(config, position) {
 const activeRoomMapGuides_ = new WeakMap();
 
 function clearRoomMapGuide_(content) {
-  activeRoomMapGuides_.get(content)?.();
+  activeRoomMapGuides_.get(content)?.clear();
   activeRoomMapGuides_.delete(content);
 }
 
 function showRoomMapLibrarian_(content, targetId, position) {
-  clearRoomMapGuide_(content);
-  if (!targetId) return;
+  if (!targetId) return clearRoomMapGuide_(content);
+  let guide = activeRoomMapGuides_.get(content);
+  if (!guide) {
+    guide = createRoomMapGuide_(content);
+    activeRoomMapGuides_.set(content, guide);
+  }
+  guide.move(position);
+}
 
+function createRoomMapGuide_(content) {
   const canvas = content.querySelector('.shelf-room-map-canvas');
   const caption = content.querySelector('.room-map-guide-caption');
   const destination = caption?.textContent;
@@ -602,12 +647,15 @@ function showRoomMapLibrarian_(content, targetId, position) {
     document.body.classList.contains('pwa-librarian-presence');
   const reduced = () => document.body.classList.contains('pwa-quiet-motion') ||
     window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-  const enabled = presence();
+  let current = ROOM_MAP_ENTRANCE_;
+  let position;
   let frame = 0;
   let timeout = 0;
-  let walker;
   let sprite;
+  let walker;
+  let crop;
   let portrait;
+  let strideStart;
 
   function stopWalk_() {
     if (frame) window.cancelAnimationFrame(frame);
@@ -617,19 +665,21 @@ function showRoomMapLibrarian_(content, targetId, position) {
     frame = timeout = 0;
   }
 
-  activeRoomMapGuides_.set(content, () => {
+  function clear() {
     stopWalk_();
     portrait?.remove();
     canvas.classList.remove('guide-arrived', 'guide-walking');
     if (caption) caption.textContent = destination;
-  });
+  }
 
   function arrive_() {
     stopWalk_();
+    if (position) current = position;
     canvas.classList.remove('guide-walking');
     canvas.classList.add('guide-arrived');
-    if (!enabled || !presence()) return;
+    if (!presence()) return;
     if (caption) caption.textContent = `「${destination}です。」`;
+    if (!portrait) return;
     if (!position) {
       content.querySelector('.room-map-action-details').prepend(portrait);
       return;
@@ -639,80 +689,92 @@ function showRoomMapLibrarian_(content, targetId, position) {
     canvas.appendChild(portrait);
   }
 
-  if (enabled) {
-    portrait = document.createElement('img');
-    portrait.className = 'room-map-librarian';
-    portrait.src = './assets/room-map-librarian.webp';
-    portrait.width = 168;
-    portrait.height = 240;
-    portrait.alt = '';
-    portrait.setAttribute('aria-hidden', 'true');
-    portrait.draggable = false;
-    portrait.onerror = () => portrait.remove();
-  }
-  if (!enabled || !position || reduced()) {
-    arrive_();
-    return;
-  }
-
-  const points = getRoomMapWaypoints_(position);
-  let length = 0;
-  const legs = points.slice(1).map(([x, y], i) => {
-    const [left, top] = points[i];
-    const dx = x - left;
-    const dy = y - top;
-    const distance = Math.hypot(dx, dy);
-    length += distance;
-    return { left, top, dx, dy, distance, end: length };
-  });
-  const duration = Math.min(2200, Math.max(1050, length * 1.35));
-  let start;
-  let lastPose = '';
-  function step_(now) {
-    if (!content.isConnected) return clearRoomMapGuide_(content);
-    if (start === undefined) start = now;
-    const elapsed = Math.max(0, now - start);
-    if (elapsed >= duration || reduced() || !presence()) return arrive_();
-    const traveled = length * elapsed / duration;
-    const leg = legs.find(part => traveled < part.end);
-    const ratio = 1 - (leg.end - traveled) / leg.distance;
-    const x = leg.left + leg.dx * ratio;
-    const y = leg.top + leg.dy * ratio;
-    walker.style.transform = `translate3d(${x / 1464 * 100}%, ${y / 1075 * 100}%, 0)`;
-    const row = Math.abs(leg.dx) > Math.abs(leg.dy) ? 0 : leg.dy < 0 ? 1 : 2;
-    const column = Math.floor(elapsed / 90) % 4;
-    const facing = row === 0 && leg.dx < 0 ? -1 : 1;
-    const pose = `${column * 100 / 3}% ${row * 50}%`;
-    if (pose !== lastPose) {
-      crop.style.backgroundPosition = lastPose = pose;
-      crop.style.scale = `${facing} 1`;
-    }
-    frame = window.requestAnimationFrame(step_);
-  }
-
-  // Keep the marker and jump action usable even when the atlas is late or unavailable.
-  walker = document.createElement('div');
-  walker.className = 'room-map-walk';
-  walker.setAttribute('aria-hidden', 'true');
-  const crop = document.createElement('div');
-  sprite = document.createElement('img');
-  sprite.alt = '';
-  sprite.draggable = false;
-  walker.appendChild(crop);
-  sprite.onload = () => {
-    window.clearTimeout(timeout);
-    timeout = 0;
-    sprite.onload = sprite.onerror = null;
+  function walk_() {
     if (!content.isConnected) return clearRoomMapGuide_(content);
     if (reduced() || !presence()) return arrive_();
-    crop.style.backgroundImage = `url("${sprite.src}")`;
-    canvas.classList.add('guide-walking');
-    canvas.appendChild(walker);
-    step_(performance.now());
-  };
-  sprite.onerror = arrive_;
-  timeout = window.setTimeout(arrive_, 850);
-  sprite.src = './assets/room-map-walk.webp';
+    const points = getRoomMapWaypoints_(position, current);
+    if (points.length === 1) return arrive_();
+    let length = 0;
+    const legs = points.slice(1).map(([x, y], i) => {
+      const [left, top] = points[i];
+      const dx = x - left;
+      const dy = y - top;
+      const distance = Math.hypot(dx, dy);
+      const begin = length;
+      length += distance;
+      return { left, top, dx, dy, distance, begin, end: length };
+    });
+    const duration = Math.min(2200, Math.max(180, length * 1.6));
+    const start = performance.now();
+    if (!walker.isConnected) {
+      strideStart = start;
+      canvas.classList.add('guide-walking');
+      canvas.appendChild(walker);
+    }
+    function step_(now) {
+      if (!content.isConnected) return clearRoomMapGuide_(content);
+      const elapsed = Math.max(0, now - start);
+      if (elapsed >= duration || reduced() || !presence()) return arrive_();
+      const traveled = length * elapsed / duration;
+      const leg = legs.find(part => traveled < part.end);
+      const ratio = (traveled - leg.begin) / leg.distance;
+      const x = leg.left + leg.dx * ratio;
+      const y = leg.top + leg.dy * ratio;
+      current = [x, y];
+      walker.style.transform = `translate3d(${x / 1464 * 100}%, ${y / 1075 * 100}%, 0)`;
+      const row = Math.abs(leg.dx) > Math.abs(leg.dy) ? 0 : leg.dy < 0 ? 1 : 2;
+      const column = Math.floor(Math.max(0, now - strideStart) / 90) % 4;
+      crop.style.backgroundPosition = `${column * 100 / 3}% ${row * 50}%`;
+      crop.style.scale = row === 0 && leg.dx < 0 ? '-1 1' : '1 1';
+      frame = window.requestAnimationFrame(step_);
+    }
+    step_(start);
+  }
+
+  function move(next) {
+    if (frame) window.cancelAnimationFrame(frame);
+    frame = 0;
+    position = next;
+    canvas.classList.remove('guide-arrived');
+    portrait?.remove();
+    if (!presence()) return arrive_();
+    if (!portrait) {
+      portrait = document.createElement('img');
+      portrait.className = 'room-map-librarian';
+      portrait.width = 168;
+      portrait.height = 240;
+      portrait.alt = '';
+      portrait.setAttribute('aria-hidden', 'true');
+      portrait.draggable = false;
+      portrait.onerror = () => {
+        portrait.remove();
+        portrait = null; // Retry on the next selection without interrupting the route.
+      };
+      portrait.src = './assets/room-map-librarian.webp';
+    }
+    if (!position || reduced()) return arrive_();
+    if (walker) return walk_();
+    if (timeout) return; // A pending atlas load will start toward the latest shelf.
+
+    sprite = document.createElement('img');
+    sprite.alt = '';
+    sprite.onload = () => {
+      window.clearTimeout(timeout);
+      timeout = 0;
+      sprite.onload = sprite.onerror = null;
+      walker = document.createElement('div');
+      walker.className = 'room-map-walk';
+      walker.setAttribute('aria-hidden', 'true');
+      crop = document.createElement('div');
+      crop.style.backgroundImage = `url("${sprite.src}")`;
+      walker.appendChild(crop);
+      walk_();
+    };
+    sprite.onerror = arrive_;
+    timeout = window.setTimeout(arrive_, 850);
+    sprite.src = './assets/room-map-walk.webp';
+  }
+  return { move, clear };
 }
 
 function getRoomMapShelfConfigs_() {
@@ -1029,7 +1091,7 @@ let shelfRoomMapOpener_ = null;
 
 function unmountShelfRoomMapPortal_() {
   shelfRoomMapOpener_ = null;
-  document.querySelectorAll('.shelf-room-map-fab, .shelf-room-map-overlay:not(.shelf-room-map-book-location)').forEach(el => {
+  document.querySelectorAll('.shelf-room-map-overlay:not(.shelf-room-map-book-location)').forEach(el => {
     if (el && el.parentNode) {
       const content = el.querySelector('.shelf-room-map-content');
       if (content) clearRoomMapGuide_(content);
@@ -1046,7 +1108,6 @@ function mountShelfRoomMapPortal_(groups) {
     return;
   }
 
-  document.body.appendChild(renderShelfRoomMapFloatingLauncher_());
   document.body.appendChild(renderShelfRoomMapOverlay_(groups));
 }
 
@@ -1712,9 +1773,10 @@ function mountShelfWindow_(container, rows, popupData) {
         visibleTop = Math.max(visibleTop, (parseFloat(style.top) || 0) + rect.height + 8, rect.top <= viewTop ? rect.bottom + 8 : 0);
       }
     });
-    const dock = document.getElementById('mobileAppDock');
-    const dockRect = dock?.getBoundingClientRect();
-    if (dockRect?.height && dockRect.top > visibleTop) visibleBottom = Math.min(visibleBottom, dockRect.top - 8);
+    for (const id of ['shelfFloatingActions', 'mobileAppDock']) {
+      const controls = document.getElementById(id)?.getBoundingClientRect();
+      if (controls?.height && controls.top > visibleTop) visibleBottom = Math.min(visibleBottom, controls.top - 8);
+    }
     const rect = strip.getBoundingClientRect();
     const availableHeight = visibleBottom - visibleTop;
     // On short visual viewports, bring the upper part of the cover below the controls.
@@ -1726,6 +1788,8 @@ function mountShelfWindow_(container, rows, popupData) {
     const groupId = strip.closest('.bookshelf-group')?.id;
     if (groupId) syncActiveShelfNavigation_(groupId);
     const book = ensureBook_(row, index);
+    // A newly materialized hit must be visible immediately, even deep in a long row.
+    book.style.animation = 'none';
     schedule_();
     return book;
   }

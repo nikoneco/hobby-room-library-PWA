@@ -11,12 +11,21 @@ function createShelfFindButton_(name, label, icon, extraClass) {
   return button;
 }
 
-function renderShelfFindControls_(header, nav) {
-  const toggle = createShelfFindButton_('toggle', '本棚内を検索', 'search', 'shelf-jump-top-btn');
+function renderShelfFloatingActions_(immersive) {
+  const actions = document.createElement('div');
+  actions.id = 'shelfFloatingActions';
+  actions.className = 'shelf-floating-actions';
+  actions.setAttribute('role', 'group');
+  actions.setAttribute('aria-label', '本棚の操作');
+  const toggle = createShelfFindButton_('toggle', '本棚内を検索', 'search');
   toggle.setAttribute('aria-expanded', 'false');
   toggle.setAttribute('aria-controls', 'shelfFindPanel');
-  header.appendChild(toggle);
+  actions.appendChild(toggle);
+  if (immersive) actions.appendChild(renderShelfRoomMapFloatingLauncher_());
+  return actions;
+}
 
+function renderShelfFindPanel_(nav) {
   const panel = document.createElement('form');
   panel.id = 'shelfFindPanel';
   panel.className = 'shelf-find-panel';
@@ -93,7 +102,11 @@ function getShelfFindFields_(book, manager, scope) {
 
 function mountShelfFind_(container, rows, books, findIndexById, revealBook) {
   const nav = container.querySelector('.shelf-jump-nav');
-  const toggle = nav.querySelector('.shelf-find-toggle');
+  // The immersive result creates a containing block for fixed descendants.
+  // Keep these controls ahead of the books in the tab order, outside that block.
+  const actions = renderShelfFloatingActions_(isShelfImmersiveMode);
+  document.body.insertBefore(actions, document.getElementById('result'));
+  const toggle = actions.querySelector('.shelf-find-toggle');
   const panel = nav.querySelector('.shelf-find-panel');
   const input = panel.querySelector('.shelf-find-input');
   const prev = panel.querySelector('.shelf-find-prev');
@@ -367,6 +380,7 @@ function mountShelfFind_(container, rows, books, findIndexById, revealBook) {
       return true;
     },
     disconnect() {
+      actions.remove();
       if (queryFrame) window.cancelAnimationFrame(queryFrame);
       if (viewportFrame) window.cancelAnimationFrame(viewportFrame);
       cancelLocation_();

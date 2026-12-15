@@ -82,6 +82,7 @@ function showPopup(book, index, dataArr, seriesContext, options) {
   img.setAttribute('aria-label', '表紙を全画面で表示');
   setupBookImageElement_(img, renderBook, {
     track: false,
+    reuseLoaded: Boolean(wasPopupOpen && sameCard),
     loading: 'eager',
     fetchPriority: 'high',
     onSettled: updatePopupNavPlacement_

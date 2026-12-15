@@ -2895,8 +2895,8 @@ function bookLiftCoverAllowed_(book, url) {
 function captureBookLiftCover_(element, book) {
   if (!element?.isConnected || shouldReducePopupCardMotion_() || typeof element.animate !== 'function') return null;
   const candidates = getBookImageLoadPlan_(book).candidates;
-  const current = element.currentSrc || element.src;
-  const loaded = element.complete && element.naturalWidth > 0 && element.naturalHeight > 0 && current === element.src &&
+  const current = element.getAttribute('src');
+  const loaded = element.complete && element.naturalWidth > 0 && element.naturalHeight > 0 && element.currentSrc === element.src &&
     candidates.some(candidate => candidate.url === current);
   // The same generated or privacy-masked cover used by the image pipeline also works while loading.
   const url = loaded ? current : candidates.find(candidate => candidate.generated)?.url || NO_IMAGE_URL;
@@ -2909,7 +2909,6 @@ function settleBookLiftMotion_() {
   const motion = bookLiftMotion_;
   if (!motion) return;
   bookLiftMotion_ = null;
-  window.clearTimeout(motion.revealTimer);
   motion.resizeObserver?.disconnect();
   motion.travel?.cancel();
   motion.effects.forEach(effect => effect.cancel());
@@ -2931,6 +2930,7 @@ function createBookLiftMotion_(cover, source, destination) {
   layer.inert = true;
   layer.setAttribute('aria-hidden', 'true');
   const img = document.createElement('img');
+  img.decoding = 'sync';
   img.src = cover.url;
   img.alt = '';
   img.draggable = false;
@@ -2955,17 +2955,22 @@ function travelBookLift_(motion, frames, duration, easing) {
   const travel = motion.layer.animate(frames, { duration, easing, fill: 'both' });
   motion.travel = travel;
   travel.finished.then(function() {
-    if (bookLiftMotion_ === motion && motion.travel === travel) settleBookLiftMotion_();
-  }, function() {});
-}
+    if (bookLiftMotion_ !== motion || motion.travel !== travel) return;
+    const target = motion.destination;
+    if (!target) return settleBookLiftMotion_();
 
-function fadeBookLift_(motion, duration) {
-  motion.revealTimer = window.setTimeout(function() {
-    if (bookLiftMotion_ === motion) motion.destination?.classList.remove('book-lift-cover-hidden');
-  }, duration - 46);
-  motion.effects.push(motion.layer.animate([
-    { opacity: 1, offset: 0 }, { opacity: 1, offset: (duration - 46) / duration }, { opacity: 0 }
-  ], { duration, fill: 'both' }));
+    // WebKit can advance the compositor before a JS timer fires. Keep the
+    // snapshot opaque until the destination has been revealed and painted.
+    motion.resizeObserver?.disconnect();
+    prepareBookImageHandoff_(target);
+    target.classList.remove('book-lift-cover-hidden');
+    const fade = motion.layer.animate([{ opacity: 1 }, { opacity: 0 }],
+      { delay: 34, duration: 46, fill: 'both' });
+    motion.effects.push(fade);
+    fade.finished.then(function() {
+      if (bookLiftMotion_ === motion) settleBookLiftMotion_();
+    }, function() {});
+  }, function() {});
 }
 
 function beginBookLift_(element, book, data) {
@@ -2988,7 +2993,6 @@ function openBookLift_(cover, overlay, panel, destination) {
   const grow = list ? 1.04 : 1.10;
   motion.end = end;
   motion.duration = duration;
-  fadeBookLift_(motion, duration);
   travelBookLift_(motion, [
     { transform: bookLiftTransform_(cover.from), easing: 'cubic-bezier(.2,.7,.3,1)' },
     { transform: bookLiftTransform_(cover.from, grow, lift), offset: list ? .18 : .24, easing: 'cubic-bezier(.25,.75,.25,1)' },
@@ -3057,7 +3061,6 @@ function returnBookLift_(origin, book, cover, fallbackFocus) {
     }
     motion.destination = destination;
     destination.classList.add('book-lift-cover-hidden');
-    fadeBookLift_(motion, 235);
     travelBookLift_(motion, [{ transform: bookLiftTransform_(motion.from) }, { transform: bookLiftTransform_(end) }],
       235, 'cubic-bezier(.36,.08,.24,1)');
   }
@@ -3179,6 +3182,7 @@ function showPopup(book, index, dataArr, seriesContext, options) {
   img.setAttribute('aria-label', '表紙を全画面で表示');
   setupBookImageElement_(img, renderBook, {
     track: false,
+    reuseLoaded: Boolean(wasPopupOpen && sameCard),
     loading: 'eager',
     fetchPriority: 'high',
     onSettled: updatePopupNavPlacement_

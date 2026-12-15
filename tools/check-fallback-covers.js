@@ -33,6 +33,32 @@ function harness() {
 }
 const svg = url => decodeURIComponent(url.split(',').slice(1).join(','));
 
+{
+  const { context: c, image } = harness();
+  const book = { title: '詳細が遅い本', fallbackImg: 'https://example.test/My Book.jpg', fallbackImageSource: 'Manual' };
+  const cover = image();
+  c.setupBookImageElement_(cover, book);
+  c.prepareBookImageHandoff_(cover);
+  assert(cover.classes.has('book-image-preview'), 'a pending destination has a cover before the snapshot fades');
+  cover.load();
+  assert(cover.classes.has('book-image-preview-kept'), 'late cover arrival must not restart the opacity animation');
+  const raw = cover.src;
+  cover.complete = true;
+  cover.getAttribute = name => name === 'src' ? raw : cover[name];
+  cover.src = new URL(raw).href;
+  const requests = cover.assignments.length;
+  c.setupBookImageElement_(cover, { ...book, memo: '新しいデータ' }, { reuseLoaded: true });
+  assert.equal(cover.assignments.length, requests, 'same raw URL survives browser URL normalization');
+  const changed = { ...book, fallbackImg: 'https://example.test/new.jpg' };
+  c.setupBookImageElement_(cover, changed, { reuseLoaded: true });
+  assert.equal(cover.src, changed.fallbackImg, 'a changed manual cover is requested');
+  assert(cover.classes.has('book-image-preview'));
+  cover.load();
+  c.setupBookImageElement_(cover, { ...changed, isSensitive: true }, { reuseLoaded: true });
+  assert.equal(cover.src, c.NO_IMAGE_URL, 'the sensitive setting still supersedes the displayed cover');
+  assert(!cover.classes.has('book-image-preview'));
+}
+
 function previewHarness() {
   const h = harness();
   const timers = new Map(), frames = [], observed = new Set();

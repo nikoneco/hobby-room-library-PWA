@@ -313,7 +313,7 @@ let shelfRoomMapOpener_ = null;
 
 function unmountShelfRoomMapPortal_() {
   shelfRoomMapOpener_ = null;
-  document.querySelectorAll('.shelf-room-map-fab, .shelf-room-map-overlay:not(.shelf-room-map-book-location)').forEach(el => {
+  document.querySelectorAll('.shelf-room-map-overlay:not(.shelf-room-map-book-location)').forEach(el => {
     if (el && el.parentNode) {
       const content = el.querySelector('.shelf-room-map-content');
       if (content) clearRoomMapGuide_(content);
@@ -330,7 +330,6 @@ function mountShelfRoomMapPortal_(groups) {
     return;
   }
 
-  document.body.appendChild(renderShelfRoomMapFloatingLauncher_());
   document.body.appendChild(renderShelfRoomMapOverlay_(groups));
 }
 

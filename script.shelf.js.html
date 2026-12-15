@@ -462,9 +462,10 @@ function mountShelfWindow_(container, rows, popupData) {
         visibleTop = Math.max(visibleTop, (parseFloat(style.top) || 0) + rect.height + 8, rect.top <= viewTop ? rect.bottom + 8 : 0);
       }
     });
-    const dock = document.getElementById('mobileAppDock');
-    const dockRect = dock?.getBoundingClientRect();
-    if (dockRect?.height && dockRect.top > visibleTop) visibleBottom = Math.min(visibleBottom, dockRect.top - 8);
+    for (const id of ['shelfFloatingActions', 'mobileAppDock']) {
+      const controls = document.getElementById(id)?.getBoundingClientRect();
+      if (controls?.height && controls.top > visibleTop) visibleBottom = Math.min(visibleBottom, controls.top - 8);
+    }
     const rect = strip.getBoundingClientRect();
     const availableHeight = visibleBottom - visibleTop;
     // On short visual viewports, bring the upper part of the cover below the controls.
@@ -476,6 +477,8 @@ function mountShelfWindow_(container, rows, popupData) {
     const groupId = strip.closest('.bookshelf-group')?.id;
     if (groupId) syncActiveShelfNavigation_(groupId);
     const book = ensureBook_(row, index);
+    // A newly materialized hit must be visible immediately, even deep in a long row.
+    book.style.animation = 'none';
     schedule_();
     return book;
   }

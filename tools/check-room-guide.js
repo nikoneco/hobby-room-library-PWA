@@ -3,20 +3,22 @@ const { context, document, window, flushFrames } = require('./check-shelf-window
 
 const shelves = context.getRoomMapShelfConfigs_();
 assert.equal(shelves.length, 9);
+const entrance = [161, 915];
 const furniture = [
   ...shelves.map(({ x, y, w, h }) => [x, y, x + w, y + h]),
   [583, 884, 872, 1017], [870, 875, 1419, 1017], [1150, 562, 1419, 875],
   [964, 631, 1122, 787], [1151, 352, 1418, 450]
 ];
-for (const config of shelves) {
-  const points = context.getRoomMapWaypoints_(config.librarian);
-  assert.deepEqual([...points[0]], [161, 915]);
-  assert.deepEqual(points.at(-1), config.librarian);
+function checkRoute(points, from, to, label) {
+  assert.deepEqual([...points[0]], [...from], `${label} starts at the guide`);
+  assert.deepEqual([...points.at(-1)], [...to], `${label} ends at the selected shelf`);
+  let length = 0;
   for (let i = 1; i < points.length; i++) {
     const [x0, y0] = points[i - 1];
     const [x1, y1] = points[i];
     const distance = Math.hypot(x1 - x0, y1 - y0);
-    assert(distance > 0);
+    assert(distance > 0, `${label} has a zero-length segment`);
+    length += distance;
     for (let step = 0; step <= Math.ceil(distance); step++) {
       const t = step / Math.ceil(distance);
       const x = x0 + (x1 - x0) * t;
@@ -24,9 +26,57 @@ for (const config of shelves) {
       // Opaque body of the guide, excluding the transparent cell padding.
       for (const [left, top, right, bottom] of furniture) {
         assert(x + 46 <= left || x - 46 >= right || y + 75 <= top || y - 75 >= bottom,
-          `path to ${config.key} intersects furniture at ${x}, ${y}`);
+          `${label} intersects furniture at ${x}, ${y}`);
       }
     }
+  }
+  return length;
+}
+
+const retargetPoints = new Map();
+function sampleRoute(points) {
+  for (let i = 1; i < points.length; i++) {
+    const [x0, y0] = points[i - 1];
+    const [x1, y1] = points[i];
+    // Include the turns and intermediate positions within each aisle.
+    for (const t of [0, 0.25, 0.5, 0.75, 1]) {
+      const point = [x0 + (x1 - x0) * t, y0 + (y1 - y0) * t];
+      retargetPoints.set(point.join(','), point);
+    }
+  }
+}
+
+for (const to of shelves) {
+  const points = context.getRoomMapWaypoints_(to.librarian);
+  checkRoute(points, entrance, to.librarian, `entrance to ${to.key}`);
+  sampleRoute(points);
+  for (const from of shelves) {
+    const label = `${from.key} to ${to.key}`;
+    const route = context.getRoomMapWaypoints_(to.librarian, from.librarian);
+    checkRoute(route, from.librarian, to.librarian, label);
+    assert(route.every(([, y]) => y < entrance[1]), `${label} stays inside the room`);
+    if (from === to) assert.equal(route.length, 1, `${label} needs no movement`);
+    sampleRoute(route);
+  }
+}
+
+for (const current of retargetPoints.values()) {
+  for (const to of shelves) {
+    const route = context.getRoomMapWaypoints_(to.librarian, current);
+    const label = `retarget from ${current} to ${to.key}`;
+    checkRoute(route, current, to.librarian, label);
+    assert(route.slice(1).every(([, y]) => y < entrance[1]), `${label} stays inside the room`);
+  }
+}
+
+for (const [fromKey, toKey] of [['7', '8'], ['5', '6'], ['2', '3'], ['PC横', '3']]) {
+  const from = shelves.find(({ key }) => key === fromKey).librarian;
+  const to = shelves.find(({ key }) => key === toKey).librarian;
+  for (const [start, end] of [[from, to], [to, from]]) {
+    const label = `nearby shelves ${fromKey} and ${toKey}`;
+    const route = context.getRoomMapWaypoints_(end, start);
+    const length = checkRoute(route, start, end, label);
+    assert(length <= Math.abs(from[0] - to[0]) + Math.abs(from[1] - to[1]), `${label} needs no detour`);
   }
 }
 
@@ -121,4 +171,147 @@ flushFrames(2600);
 assert.deepEqual(transitions.slice(-2), ['unlock', 'reuse-' + book.bookId]);
 assert(!dialog.querySelector('.room-map-walk'));
 assert(!dialog.querySelector('.room-map-librarian'));
-console.log('room guide checks ok: all routes, level direction, motion, cleanup, fallback and ID navigation');
+
+function checkMapRetargeting() {
+  function append(parent, tag, className) {
+    const node = document.createElement(tag);
+    node.className = className;
+    return parent.appendChild(node);
+  }
+
+  // The VM DOM does not parse innerHTML. Provide the main map's guide and controls.
+  const overlay = append(document.body, 'div', 'shelf-room-map-overlay');
+  overlay.hidden = true;
+  const content = append(overlay, 'div', 'shelf-room-map-content');
+  const viewport = append(content, 'div', 'shelf-room-map-viewport');
+  append(viewport, 'div', 'shelf-room-map-canvas');
+  append(content, 'p', 'room-map-destination');
+  append(content, 'button', 'room-map-move');
+
+  const querySelector = document.querySelector;
+  const { setTimeout, clearTimeout } = window;
+  const originalNow = context.performance.now;
+  const timers = new Map();
+  let timerId = 0;
+  let now = 3000;
+  document.querySelector = selector => selector === '.shelf-room-map-overlay:not(.shelf-room-map-book-location)'
+    ? overlay : querySelector(selector);
+  window.setTimeout = (callback, delay) => {
+    timers.set(++timerId, { callback, deadline: now + delay });
+    return timerId;
+  };
+  window.clearTimeout = id => timers.delete(id);
+  context.performance.now = () => now;
+  function advance(ms) {
+    now += ms;
+    for (const [id, { callback, deadline }] of timers) {
+      if (deadline > now) continue;
+      timers.delete(id);
+      callback();
+    }
+    flushFrames(now);
+  }
+  const configFor = key => shelves.find(shelf => shelf.key === key);
+  function select(key) {
+    const { label, librarian } = configFor(key);
+    context.setRoomMapDestination_(content, `shelf-${key}`, label, librarian);
+  }
+  const walking = () => content.querySelector('.room-map-walk');
+  const portrait = () => content.querySelector('.room-map-librarian');
+  const atlases = () => images.filter(image => image.src?.endsWith('/room-map-walk.webp'));
+  function walkPosition() {
+    const match = walking()?.style.transform?.match(/^translate3d\(([^%]+)%, ([^%]+)%, 0\)$/);
+    assert(match, 'the guide has a walking position');
+    return [Number(match[1]) * 1464 / 100, Number(match[2]) * 1075 / 100];
+  }
+  function assertPosition(actual, expected, label) {
+    assert(Math.hypot(actual[0] - expected[0], actual[1] - expected[1]) < 0.001, label);
+  }
+  function assertArrival(key) {
+    assert(!walking());
+    const arrived = portrait();
+    assert(arrived && content.querySelector('.guide-arrived'), `the guide arrived at shelf ${key}`);
+    const position = [parseFloat(arrived.style.left) * 1464 / 100, parseFloat(arrived.style.top) * 1075 / 100];
+    assertPosition(position, configFor(key).librarian, `the portrait is at shelf ${key}`);
+  }
+
+  try {
+    context.openShelfRoomMapOverlay_(opener);
+    const atlasCount = atlases().length;
+    select('7');
+    const pendingAtlas = atlases().at(-1);
+    const failedPortrait = images.at(-2);
+    assert(failedPortrait.src.endsWith('/room-map-librarian.webp'));
+    failedPortrait.onerror();
+    select('8');
+    assert.equal(atlases().length, atlasCount + 1, 'retargeting while loading reuses the pending atlas');
+    assert(!walking());
+    pendingAtlas.onload();
+    assertPosition(walkPosition(), entrance, 'the first walk starts at the entrance');
+    advance(2300);
+    assertArrival('8');
+    assert.notEqual(portrait(), failedPortrait, 'a new selection retries a failed portrait');
+
+    select('7');
+    assertPosition(walkPosition(), configFor('8').librarian, 'after arriving, a new walk starts at the previous shelf');
+    advance(120);
+    const enRoute = walkPosition();
+    assert(enRoute[0] > configFor('8').librarian[0] && enRoute[0] < configFor('7').librarian[0]);
+    select('3');
+    assertPosition(walkPosition(), enRoute, 'the first interruption keeps the visible position');
+    select('PC横');
+    assertPosition(walkPosition(), enRoute, 'a second immediate interruption keeps the visible position');
+    assert.equal(content.querySelectorAll('.room-map-walk').length, 1);
+    advance(2300);
+    assertArrival('PC横');
+
+    select('3');
+    const beforeClose = walking();
+    assert(beforeClose);
+    context.closeShelfRoomMapOverlay_();
+    assert(overlay.hidden);
+    assert(!beforeClose.isConnected);
+    advance(2300);
+    assert(!walking() && !portrait() && !content.querySelector('.guide-arrived'));
+
+    context.openShelfRoomMapOverlay_(opener);
+    select('4');
+    const closingAtlas = atlases().at(-1);
+    assert.equal(typeof closingAtlas.onload, 'function');
+    context.closeShelfRoomMapOverlay_();
+    assert.equal(closingAtlas.onload, null);
+    assert.equal(closingAtlas.onerror, null);
+    advance(2300);
+    assert(!walking() && !portrait() && !content.querySelector('.guide-arrived'));
+
+    context.openShelfRoomMapOverlay_(opener);
+    select('6');
+    atlases().at(-1).onload();
+    assertPosition(walkPosition(), entrance, 'reopening the map starts a new visit');
+    advance(2300);
+    assertArrival('6');
+
+    context.closeShelfRoomMapOverlay_();
+    context.openShelfRoomMapOverlay_(opener);
+    select('5');
+    const slowAtlas = atlases().at(-1);
+    select('4');
+    advance(1000);
+    assert.equal(slowAtlas.onload, null, 'the timed-out atlas can no longer start a walk');
+    assertArrival('4');
+    select('7');
+    images.findLast(image => image.src?.endsWith('/room-map-librarian.webp')).onerror();
+    advance(2300);
+    assert(!portrait() && content.querySelector('.guide-arrived'), 'missing portrait does not break arrival');
+  } finally {
+    context.closeShelfRoomMapOverlay_();
+    document.querySelector = querySelector;
+    window.setTimeout = setTimeout;
+    window.clearTimeout = clearTimeout;
+    context.performance.now = originalNow;
+    overlay.remove();
+  }
+}
+
+checkMapRetargeting();
+console.log('room guide checks ok: shelf-to-shelf routes, retargeting, motion, cleanup, fallback and ID navigation');

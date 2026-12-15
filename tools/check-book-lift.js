@@ -29,6 +29,7 @@ function box(tagName, x = 30, y = 35, width = 60, height = 95) {
     appendChild(child) { this.append(child); },
     remove() { this.isConnected = false; this.parent.children = this.parent.children.filter(child => child !== this); },
     setAttribute(key, value) { this.attributes[key] = value; },
+    getAttribute(key) { return this.attributes[key] ?? this[key]; },
     focus() { activeElement = this; },
     closest(selector) { return selector === 'button' && this.tagName === 'BUTTON' ? this : null; },
     querySelector(selector) { return selector === 'img' ? this.children[0] : null; },
@@ -65,6 +66,10 @@ const context = vm.createContext({
     disconnect() { if (resizeTarget === this) resizeTarget = null; }
   },
   similarBookIdentity_: book => book?.id || '',
+  prepareBookImageHandoff_: img => {
+    assert(img.classList.contains('book-lift-cover-hidden'), 'prepare the resting image before removing the snapshot');
+    img.prepared = true;
+  },
   isBookPopupOpen_: () => popupOpen,
   shouldReducePopupCardMotion_: () => reduced,
   popupCardFlip_: null,
@@ -98,7 +103,16 @@ async function checkMotion() {
   resizeTarget.callback();
   assert(priorTravel.canceled);
   assert.equal(motion.travel.options.duration, 180);
+  assert.equal(motion.effects.length, 1, 'only the panel animates in parallel with travel');
   motion.travel.finish();
+  await Promise.resolve();
+  assert(!destination.classList.contains('book-lift-cover-hidden'));
+  assert.equal(body.children.length, 1, 'the snapshot stays up until the destination can paint');
+  assert(destination.prepared);
+  const fade = motion.effects.at(-1);
+  assert(fade.options.delay > 0);
+  assert.equal(fade.frames.at(-1).opacity, 0);
+  fade.finish();
   await Promise.resolve();
   assert.equal(body.children.length, 0);
   assert.equal(resizeTarget, null);
@@ -144,9 +158,13 @@ async function checkReturn() {
   reveal(currentButton);
   assert.equal(activeElement, currentButton);
   assert(currentButton.children[0].classList.contains('book-lift-cover-hidden'));
-  state('bookLiftMotion_').travel.finish();
+  const returning = state('bookLiftMotion_');
+  returning.travel.finish();
   await Promise.resolve();
   assert(!currentButton.children[0].classList.contains('book-lift-cover-hidden'));
+  returning.effects.at(-1).finish();
+  await Promise.resolve();
+  assert.equal(body.children.length, 0);
 
   activeElement = overlay;
   context.returnBookLift_(origin, next, cover, previousButton);

@@ -328,20 +328,15 @@
   overflow-anchor: none;
 }
 
-.shelf-jump-nav .shelf-find-toggle {
-  display: inline-grid;
-  grid-template-columns: auto;
-  place-items: center;
-  margin-inline-start: auto;
-  inline-size: 40px;
-  min-block-size: 38px;
+.shelf-floating-actions .shelf-find-toggle {
+  width: 46px;
   padding: 0;
+  font-size: 20px;
 }
 
-#result .shelf-jump-nav .shelf-find-toggle[aria-expanded="true"] {
-  border-color: var(--lib-amber, #d6a45f);
-  background: var(--lib-panel-strong, #24201a);
-  color: var(--lib-amber-2, #ffe0a3);
+.shelf-floating-actions .shelf-find-toggle[aria-expanded="true"] {
+  background: var(--night-accent, #d6a45f);
+  color: var(--night-bg, #151b21);
 }
 
 .shelf-find-panel {
@@ -387,7 +382,7 @@
 
 #result .shelf-find-input:focus-visible,
 #result .shelf-find-panel button:focus-visible,
-#result .shelf-find-toggle:focus-visible {
+.shelf-floating-actions button:focus-visible {
   outline: 2px solid var(--lib-amber, #d6a45f);
   outline-offset: -2px;
 }
@@ -508,16 +503,23 @@
   color: var(--lib-text, #f8f3e9);
 }
 
+/* The menu stays in the top right at every width, even above a pinned search. */
+#result .shelf-jump-nav.immersive .shelf-jump-nav-header {
+  padding-inline-end: max(42px, calc(env(safe-area-inset-right) + 32px));
+}
+
 @media (max-width: 600px) {
-  /* Keep the fixed menu clear, including when the search controls are pinned. */
   #result .shelf-jump-nav .shelf-jump-nav-header {
     display: flex;
     gap: 6px;
   }
 
-  #result .shelf-jump-nav.immersive .shelf-jump-nav-header,
   #result .shelf-jump-nav.immersive .shelf-find-field {
     padding-inline-end: 42px;
+  }
+
+  #result .shelf-jump-nav.immersive .shelf-find-paging {
+    margin-block-start: 6px;
   }
 
   #result .shelf-jump-nav .shelf-jump-top-btn {
@@ -528,22 +530,12 @@
     font-size: 12px;
   }
 
-  #result .shelf-jump-nav .shelf-find-toggle {
-    width: 44px;
-    padding: 0;
-  }
-
   #result .shelf-jump-nav.is-shelf-find-open {
     padding: 8px 10px;
   }
 
   #result .shelf-jump-nav.is-shelf-find-open .shelf-jump-nav-header {
     display: none;
-  }
-
-  .shelf-jump-nav .shelf-find-toggle {
-    inline-size: 44px;
-    min-block-size: 44px;
   }
 
   .shelf-find-panel {
@@ -944,7 +936,7 @@ body.shelf-immersive-active .shelf-book-title {
   white-space: nowrap;
 }
 
-body.shelf-immersive-active .shelf-room-map-fab {
+.shelf-floating-actions button {
   border-color: rgba(240, 195, 122, 0.28);
   background:
     linear-gradient(180deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.018)),
@@ -955,8 +947,7 @@ body.shelf-immersive-active .shelf-room-map-fab {
     inset 0 1px 0 rgba(255, 255, 255, 0.055);
 }
 
-body.shelf-immersive-active .shelf-room-map-fab:hover,
-body.shelf-immersive-active .shelf-room-map-fab:focus-visible {
+.shelf-floating-actions button:is(:hover, :focus-visible) {
   border-color: rgba(240, 195, 122, 0.66);
   background:
     linear-gradient(180deg, rgba(240, 195, 122, 0.12), rgba(255, 255, 255, 0.024)),
