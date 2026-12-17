@@ -531,7 +531,27 @@ function isSeriesRegistryV2Active_() {
   }
 }
 
-function loadSeriesRegistryLookup_(perf, includeCatalogUsage) {
+function assertSeriesEditUuids_(edit, currentUuids) {
+  if (edit && edit.expectedUuids && currentUuids.some((row, i) =>
+    normalizeBookUuid_(row[0]) !== normalizeBookUuid_(edit.expectedUuids[i][0]))) {
+    throw new Error('Series key source identity changed before write.');
+  }
+}
+
+function loadSeriesEditLookup_(edit) {
+  if (!edit) return loadSeriesRegistryLookup_();
+  if (!edit.registry) edit.registry = loadSeriesRegistryLookup_();
+  return edit.registry;
+}
+
+// Ownership checks and counts need the full alias rows, not the search
+// projection. Neither uses the catalog classification/merge scan.
+function loadSeriesOwnershipLookup_(deferred) {
+  return deferred ? loadSeriesRegistryLookup_(undefined, undefined, { skipCatalogUsage: true })
+    : loadSeriesRegistryLookup_();
+}
+
+function loadSeriesRegistryLookup_(perf, includeCatalogUsage, options) {
   const mark = perf && createLibraryStageTimer_(perf);
   const setup = perf && createLibraryStageTimer_(perf);
   if (!isSeriesRegistryV2Active_()) return null;
@@ -701,7 +721,7 @@ function loadSeriesRegistryLookup_(perf, includeCatalogUsage) {
   if (mark) mark('registryIndexMs');
   // Web dataset resolution needs registry identity, not catalog write-validation usage.
   // Default callers retain the full usage scan for merge/edit safety checks.
-  if (includeCatalogUsage !== false) {
+  if (includeCatalogUsage !== false && !(options && options.skipCatalogUsage)) {
     const catalogUsageStartedAt = perf ? Date.now() : 0;
     try {
       lookup.catalogUsage = readSeriesRegistryCatalogUsage_(lookup, undefined, perf);
@@ -1440,13 +1460,19 @@ function reconcileSafeOrphanExtraAliasConflicts_(registry, extraAliasPlan) {
   };
 }
 
-function ensureSeriesRegistryExtraAliases_() {
+function ensureSeriesRegistryExtraAliases_(edit) {
   if (!isSeriesRegistryV2Active_()) return { added: 0, conflicts: 0 };
-  let registry = loadSeriesRegistryLookup_();
+  const reused = Boolean(edit && edit.registry);
+  let registry = loadSeriesEditLookup_(edit);
   if (!registry) return { added: 0, conflicts: 0 };
   let blockers = getSeriesRegistryIntegrityBlockers_(registry);
   if (blockers.length) throw new Error(`Series registry integrity check failed: ${blockers[0]}`);
   let plan = buildSeriesRegistryExtraAliasPlan_(registry);
+  if (edit && (plan.conflicts.length || plan.additions.length)) {
+    edit.registry = null;
+    // Re-evaluate additions and orphan transitions against a fresh snapshot.
+    if (reused) return ensureSeriesRegistryExtraAliases_();
+  }
   if (plan.conflicts.length) {
     const reconciled = reconcileSafeOrphanExtraAliasConflicts_(registry, plan);
     if (!reconciled.changed) {
@@ -1940,10 +1966,13 @@ function auditSeriesRegistryLifecycle_() {
   return Object.assign({ active: true }, summarizeSeriesRegistryLifecyclePlan_(plan));
 }
 
-function appendSeriesAliasRow_(aliasSheet, aliasKey, seriesId, source, count, timestamp) {
+function appendSeriesAliasRow_(aliasSheet, aliasKey, seriesId, source, count, timestamp, edit) {
   const key = normalizeSeriesAliasKey_(aliasKey);
   if (!key || !seriesId) return false;
-  const registry = loadSeriesRegistryLookup_();
+  const registry = loadSeriesOwnershipLookup_(edit);
+  if (edit && (!registry || !registry.masterById.has(seriesId) || getSeriesRegistryIntegrityBlockers_(registry).length)) {
+    throw new Error('Series alias owner changed before write.');
+  }
   if (!assertSeriesRegistryAliasAdditionAllowed_(key, seriesId, registry)) return false;
   appendSeriesRegistryRows_(aliasSheet, [[
     key,
@@ -2101,10 +2130,20 @@ function appendSeriesMasterRow_(
   return seriesId;
 }
 
-function ensureSeriesRegistryAlias_(rawKey, options) {
+function ensureSeriesRegistryAlias_(rawKey, options, edit) {
   const key = normalizeSeriesAliasKey_(rawKey);
   if (!key || !isSeriesRegistryV2Active_()) return null;
-  const registry = loadSeriesRegistryLookup_();
+  // Only an exact active alias can finish without a mutation. All other
+  // cases must see the latest owners, including any earlier row's writes.
+  if (edit && edit.registry) {
+    const existing = resolveSeriesRegistryKey_(key, edit.registry);
+    if (existing && existing.matchedBy === 'EXACT_ALIAS' && edit.exactKeys) {
+      edit.exactKeys.add(key);
+      return existing;
+    }
+    edit.registry = null;
+  }
+  const registry = loadSeriesOwnershipLookup_(edit);
   const blockers = getSeriesRegistryIntegrityBlockers_(registry);
   if (blockers.length) throw new Error(`Series registry integrity check failed: ${blockers[0]}`);
   const resolved = resolveSeriesRegistryKey_(key, registry);
@@ -2114,9 +2153,10 @@ function ensureSeriesRegistryAlias_(rawKey, options) {
         registry.aliasSheet,
         key,
         resolved.seriesId,
-        options && options.source || 'AUTO_SIGNATURE',
+        options && (options.signatureSource || options.source) || 'AUTO_SIGNATURE',
         options && options.count || 1,
-        new Date()
+        new Date(),
+        edit
       );
     }
     return resolved;
@@ -2150,7 +2190,8 @@ function ensureSeriesRegistryAlias_(rawKey, options) {
     seriesId,
     options && options.source || 'AUTO_NEW_KEY',
     options && options.count || 1,
-    new Date()
+    new Date(),
+    edit
   );
   return {
     seriesId,
@@ -2249,11 +2290,21 @@ function maybeFollowSeriesRegistryCanonicalAfterTitleEdit_(oldKey, newKey, displ
   return true;
 }
 
-function linkSeriesKeyAfterTitleEdit_(oldKey, newKey, displayName) {
+function linkSeriesKeyAfterTitleEdit_(oldKey, newKey, displayName, edit) {
   const oldNormalized = normalizeSeriesAliasKey_(oldKey);
   const newNormalized = normalizeSeriesAliasKey_(newKey);
   if (!newNormalized || !isSeriesRegistryV2Active_()) return null;
-  const registry = loadSeriesRegistryLookup_();
+  if (edit) edit.registry = null;
+  // With no prior key there is no previous owner to link or conflict with.
+  // Resolve the new key once, immediately before registration.
+  if (edit && !oldNormalized) {
+    return ensureSeriesRegistryAlias_(newNormalized, {
+      source: 'TITLE_EDIT_NEW',
+      signatureSource: 'TITLE_EDIT_SIGNATURE',
+      displayName
+    }, edit);
+  }
+  const registry = loadSeriesOwnershipLookup_(edit);
   const oldResolved = oldNormalized
     ? resolveSeriesRegistryKey_(oldNormalized, registry)
     : null;
@@ -2293,7 +2344,7 @@ function linkSeriesKeyAfterTitleEdit_(oldKey, newKey, displayName) {
     });
   }
   if (plan.action === 'USE_EXISTING') {
-    const linked = ensureSeriesRegistryAlias_(newNormalized, { source: 'TITLE_EDIT_SIGNATURE' });
+    const linked = ensureSeriesRegistryAlias_(newNormalized, { source: 'TITLE_EDIT_SIGNATURE' }, edit);
     if (oldResolved && linked && linked.seriesId === oldResolved.seriesId) {
       maybeFollowSeriesRegistryCanonicalAfterTitleEdit_(
         oldNormalized,
@@ -2309,7 +2360,7 @@ function linkSeriesKeyAfterTitleEdit_(oldKey, newKey, displayName) {
     return ensureSeriesRegistryAlias_(newNormalized, {
       source: 'TITLE_EDIT_NEW',
       displayName
-    });
+    }, edit);
   }
 
   appendSeriesAliasRow_(
@@ -2318,7 +2369,8 @@ function linkSeriesKeyAfterTitleEdit_(oldKey, newKey, displayName) {
     oldResolved.seriesId,
     'TITLE_EDIT',
     1,
-    new Date()
+    new Date(),
+    edit
   );
   maybeFollowSeriesRegistryCanonicalAfterTitleEdit_(
     oldNormalized,
@@ -2329,7 +2381,7 @@ function linkSeriesKeyAfterTitleEdit_(oldKey, newKey, displayName) {
   return Object.assign({}, oldResolved, { matchedBy: 'TITLE_EDIT' });
 }
 
-function syncSeriesRegistryAfterTitleEdit_(sheet, startRow, rowCount, oldKeys) {
+function syncSeriesRegistryAfterTitleEdit_(sheet, startRow, rowCount, oldKeys, edit) {
   if (!isSeriesRegistryV2Active_() || rowCount <= 0) {
     return { linked: 0, created: 0, conflicts: 0, conflictRows: [] };
   }
@@ -2350,7 +2402,8 @@ function syncSeriesRegistryAfterTitleEdit_(sheet, startRow, rowCount, oldKeys) {
     const newKey = String(currentKeys[index] ? currentKeys[index][0] || '' : '');
     const keyCell = sheet.getRange(startRow + index, CONFIG.COL.SERIES_KEY_AUTO);
     const assertCurrentIdentity = () => {
-      if (String(sheet.getRange(startRow + index, CONFIG.COL.TITLE).getDisplayValue() || '') !== currentTitles[index][0] ||
+      if ((edit && edit.expectedUuids && normalizeBookUuid_(edit.expectedUuids[index][0]) !== normalizeBookUuid_(currentUuids[index][0])) ||
+          String(sheet.getRange(startRow + index, CONFIG.COL.TITLE).getDisplayValue() || '') !== currentTitles[index][0] ||
           normalizeBookUuid_(sheet.getRange(startRow + index, CONFIG.COL.BOOK_UUID).getValue()) !== normalizeBookUuid_(currentUuids[index][0])) {
         throw new Error('Title edit identity changed during synchronization.');
       }
@@ -2360,13 +2413,14 @@ function syncSeriesRegistryAfterTitleEdit_(sheet, startRow, rowCount, oldKeys) {
     if (hasSeriesKeyManualNote_(keyCell.getNote()) ||
         String(keyCell.getDisplayValue() || '') !== newKey) continue;
     if (!newKey || normalizeSeriesAliasKey_(oldKey) === normalizeSeriesAliasKey_(newKey)) {
-      if (newKey) ensureSeriesRegistryAlias_(newKey, { source: 'TITLE_EDIT_EXISTING' });
+      if (newKey) ensureSeriesRegistryAlias_(newKey, { source: 'TITLE_EDIT_EXISTING' }, edit);
       continue;
     }
     const result = linkSeriesKeyAfterTitleEdit_(
       oldKey,
       newKey,
-      currentTitles[index] ? currentTitles[index][0] : ''
+      currentTitles[index] ? currentTitles[index][0] : '',
+      edit
     );
     if (result && result.matchedBy === 'CONFLICT') {
       // 照合中にXが編集された場合も、以前のキーへ巻き戻さない。
@@ -2542,12 +2596,28 @@ function syncSeriesRegistryFromCatalog_() {
  * 目録X列を正本として、V2マスタとaliasの蔵書数を再集計する。
  * X列の手修正、タイトル訂正、新刊追加のいずれから呼ばれても同じ状態へ収束させる。
  */
-function refreshSeriesRegistryUsageCountsFromCatalog_(catalogSheet) {
+function refreshSeriesRegistryUsageCountsFromCatalog_(catalogSheet, options) {
+  const exactKeys = options && options.exactKeys;
   if (!isSeriesRegistryV2Active_()) {
+    if (exactKeys && exactKeys.size) throw new Error('Series registry deactivated during edit.');
     return { active: false, masterCountsChanged: 0, aliasCountsChanged: 0 };
   }
   const sheet = catalogSheet || getSheet(CONFIG.SHEETS.MAIN);
-  const registry = loadSeriesRegistryLookup_();
+  // Always reload the registry and X after the edit. Counts below are based
+  // solely on current X and alias ownership, never on titles or manual notes.
+  const registry = loadSeriesOwnershipLookup_(options && options.deferredEdit);
+  // A user can edit the registry while ScriptLock is held. Never commit counts
+  // or retire the queue entry based only on the earlier shared lookup.
+  if (exactKeys && exactKeys.size) {
+    const blockers = getSeriesRegistryIntegrityBlockers_(registry);
+    if (blockers.length) throw new Error('Series registry integrity check failed: ' + blockers[0]);
+    for (const key of exactKeys) {
+      const latest = resolveSeriesRegistryKey_(key, registry);
+      if (!latest || latest.matchedBy !== 'EXACT_ALIAS') {
+        throw new Error('Series alias missing or inactive before final count. Edit retained.');
+      }
+    }
+  }
   if (!registry) {
     return { active: true, masterCountsChanged: 0, aliasCountsChanged: 0 };
   }
@@ -2612,11 +2682,11 @@ function refreshSeriesRegistryUsageCountsFromCatalog_(catalogSheet) {
  * X列の明示編集はこの行の指定として登録する。元シリーズのaliasや分類を移さず、
  * 指定キーの安全な登録と蔵書数更新だけを行う。空にした行は自動判定へ戻す。
  */
-function syncSeriesRegistryAfterManualKeyEdit_(sheet, startRow, rowCount) {
+function syncSeriesRegistryAfterManualKeyEdit_(sheet, startRow, rowCount, edit) {
   if (!isSeriesRegistryV2Active_() || rowCount <= 0) {
     return { active: false, keysRegistered: 0, masterCountsChanged: 0 };
   }
-  const registry = loadSeriesRegistryLookup_();
+  const registry = loadSeriesEditLookup_(edit);
   const blockers = getSeriesRegistryIntegrityBlockers_(registry);
   if (blockers.length) throw new Error('Series registry integrity check failed: ' + blockers[0]);
   const keyRange = sheet.getRange(startRow, CONFIG.COL.SERIES_KEY_AUTO, rowCount, 1);
@@ -2637,6 +2707,7 @@ function syncSeriesRegistryAfterManualKeyEdit_(sheet, startRow, rowCount) {
   plan.currentKeys = currentKeys;
   plan.currentTitles = titles;
   plan.currentUuids = sheet.getRange(startRow, CONFIG.COL.BOOK_UUID, rowCount, 1).getValues();
+  assertSeriesEditUuids_(edit, plan.currentUuids);
   plan.startRow = startRow;
   plan.checked = rowCount;
   plan.changedIndices = plan.values.reduce((indices, row, index) => {
@@ -2652,11 +2723,17 @@ function syncSeriesRegistryAfterManualKeyEdit_(sheet, startRow, rowCount) {
       assertSeriesRegistryAliasAdditionAllowed_(key, resolved ? resolved.seriesId : '', registry);
     }
   });
+  // An explicit clear may rewrite X, so recheck owners even for exact keys.
+  if (edit && plan.changed) edit.registry = null;
   keys.forEach(key => ensureSeriesRegistryAlias_(
     plan.values.find(row => normalizeSeriesAliasKey_(row[0]) === key)[0],
-    { source: 'MANUAL_X_ROW', count: 0 }
+    { source: 'MANUAL_X_ROW', count: 0 },
+    edit
   ));
+  if (edit) edit.registry = null;
   writeSeriesKeyAutoRepairPlan_(sheet, startRow, plan);
+  // Deferred groups are counted together by the queue after all writes.
+  if (edit) return { active: true, keysRegistered: keys.size, changed: plan.changed };
   const usage = refreshSeriesRegistryUsageCountsFromCatalog_(sheet);
   return Object.assign({ active: true, keysRegistered: keys.size, changed: plan.changed }, usage);
 }

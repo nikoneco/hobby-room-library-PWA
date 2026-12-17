@@ -151,7 +151,7 @@ function clearAllSynopsisRawAndSource_() {
  * @param {number} limit
  * @returns {Object} 実行結果
  */
-function batchFetchSynopsisRawByLimit_(limit) {
+function batchFetchSynopsisRawByLimit_(limit, slice) {
   const sheet = getSheet(CONFIG.SHEETS.MAIN);
   ensureSynopsisColumns_(sheet);
 
@@ -175,15 +175,15 @@ function batchFetchSynopsisRawByLimit_(limit) {
   let manualProtected = 0;
   let skippedChanged = 0;
 
-  for (let i = 0; i < rows.length; i++) {
+  for (const i of newBookImportRows_(rows, slice)) {
 
     // ★時間制御（ここが本質）
-    if (Date.now() - startTime > SYNOPSIS_FETCH_CONFIG.MAX_EXECUTION_MS) {
+    if (!slice && Date.now() - startTime > SYNOPSIS_FETCH_CONFIG.MAX_EXECUTION_MS) {
       console.log('⏱ タイムアウト回避で途中終了');
       break;
     }
 
-    if (processed >= batchLimit) break;
+    if (!slice && processed >= batchLimit) break;
 
     const rowNumber = i + 2;
     const row = rows[i];
@@ -199,6 +199,7 @@ function batchFetchSynopsisRawByLimit_(limit) {
       continue;
     }
 
+    if (!acceptImportCandidate_(slice, row)) break;
     processed++;
 
     let raw = '';
@@ -210,7 +211,7 @@ function batchFetchSynopsisRawByLimit_(limit) {
       nextSource = SYNOPSIS_SOURCE.SKIPPED;
     } else {
       try {
-        const result = fetchSynopsisFromSources_(isbn);
+        const result = fetchSynopsisFromSources_(isbn, !!slice);
         if (result && result.raw && result.source) {
           raw = result.raw;
           nextSource = result.source;
@@ -219,6 +220,11 @@ function batchFetchSynopsisRawByLimit_(limit) {
         }
       } catch (e) {
         console.error(`batchFetchSynopsisRaw row=${rowNumber} isbn=${isbn}:`, e);
+        if (slice) {
+          error++;
+          deferFailedImportFetch_(slice);
+          break;
+        }
         failure = e;
         nextSource = SYNOPSIS_SOURCE.ERROR;
       }
@@ -240,6 +246,7 @@ function batchFetchSynopsisRawByLimit_(limit) {
   SpreadsheetApp.flush();
 
   const result = buildSynopsisBatchResult_(processed, success, notFound, skipped, error, manualProtected, skippedChanged);
+  if (slice) return result;
   if (result.processed > 0) {
     clearLibrarySearchCache_();
   }
@@ -389,11 +396,11 @@ function normalizeSynopsisSourceValue_(value) {
  * @param {*} isbn
  * @returns {{raw: string, source: string}|null}
  */
-function fetchSynopsisFromSources_(isbn) {
+function fetchSynopsisFromSources_(isbn, automatic) {
   const safeIsbn = normalizeIsbn_(isbn);
   if (!safeIsbn) return null;
 
-  const best = chooseBestSynopsisFromAllSources_(safeIsbn);
+  const best = chooseBestSynopsisFromAllSources_(safeIsbn, automatic);
   if (!best || !best.raw || !best.source) return null;
 
   return {
@@ -407,35 +414,20 @@ function fetchSynopsisFromSources_(isbn) {
  * @param {string} safeIsbn
  * @returns {{raw: string, source: string, score: number}|null}
  */
-function chooseBestSynopsisFromAllSources_(safeIsbn) {
+function chooseBestSynopsisFromAllSources_(safeIsbn, automatic) {
   const records = [];
-
-  // Hanmotoは本文品質が高いので最優先で候補化する。
-  appendSynopsisCandidateRecords_(
-    records,
-    SYNOPSIS_SOURCE.HANMOTO,
-    () => fetchSynopsisCandidateListFromHanmoto_(safeIsbn)
-  );
-
-  // 楽天BooksはitemCaptionが取れる場合、漫画・ラノベ系の救済元として強い。
-  appendSynopsisCandidateRecords_(
-    records,
-    SYNOPSIS_SOURCE.RAKUTEN,
-    () => fetchSynopsisCandidateListFromRakutenBooks_(safeIsbn)
-  );
-
-  appendSynopsisCandidateRecords_(
-    records,
-    SYNOPSIS_SOURCE.OPENBD,
-    () => fetchSynopsisCandidateListFromOpenBD_(safeIsbn)
-  );
-
-  appendSynopsisCandidateRecords_(
-    records,
-    SYNOPSIS_SOURCE.GOOGLE,
-    () => fetchSynopsisCandidateListFromGoogleBooks_(safeIsbn)
-  );
-
+  const sources = [
+    [SYNOPSIS_SOURCE.HANMOTO, fetchSynopsisCandidateListFromHanmoto_],
+    [SYNOPSIS_SOURCE.RAKUTEN, fetchSynopsisCandidateListFromRakutenBooks_],
+    [SYNOPSIS_SOURCE.OPENBD, fetchSynopsisCandidateListFromOpenBD_],
+    [SYNOPSIS_SOURCE.GOOGLE, fetchSynopsisCandidateListFromGoogleBooks_]
+  ];
+  let answered = false;
+  for (const [source, fetchCandidates] of sources) {
+    const ok = appendSynopsisCandidateRecords_(records, source, () => fetchCandidates(safeIsbn, automatic));
+    if (ok) answered = true;
+  }
+  if (automatic && !answered) throw new Error('No synopsis provider responded successfully.');
   return chooseBestSynopsisCandidateRecord_(records);
 }
 
@@ -452,8 +444,10 @@ function appendSynopsisCandidateRecords_(records, source, producer) {
     (candidates || []).forEach(raw => {
       if (raw) records.push({ raw, source });
     });
+    return Array.isArray(candidates);
   } catch (e) {
     console.error(`appendSynopsisCandidateRecords_ ${source}:`, e);
+    return false;
   }
 }
 
@@ -600,12 +594,12 @@ function fetchSynopsisFromOpenBD_(isbn) {
  * @param {*} isbn
  * @returns {string[]}
  */
-function fetchSynopsisCandidateListFromOpenBD_(isbn) {
+function fetchSynopsisCandidateListFromOpenBD_(isbn, automatic) {
   const safeIsbn = normalizeIsbn_(isbn);
   if (!safeIsbn) return [];
 
   const url = `https://api.openbd.jp/v1/get?isbn=${encodeURIComponent(safeIsbn)}`;
-  const json = fetchJson_(url);
+  const json = fetchJson_(url, automatic);
   const item = Array.isArray(json) ? json[0] : null;
   if (!item) return [];
 
@@ -653,12 +647,12 @@ function fetchSynopsisFromHanmoto_(isbn) {
  * @param {*} isbn
  * @returns {string[]}
  */
-function fetchSynopsisCandidateListFromHanmoto_(isbn) {
+function fetchSynopsisCandidateListFromHanmoto_(isbn, automatic) {
   const safeIsbn = normalizeIsbn13ForImage_(isbn) || normalizeIsbn_(isbn);
   if (!safeIsbn) return [];
 
   const url = `https://www.hanmoto.com/bd/isbn/${encodeURIComponent(safeIsbn)}`;
-  const html = fetchText_(url);
+  const html = fetchText_(url, automatic);
   if (!html) return [];
 
   const candidates = [];
@@ -697,12 +691,12 @@ function fetchSynopsisFromRakutenBooks_(isbn) {
  * @param {*} isbn
  * @returns {string[]}
  */
-function fetchSynopsisCandidateListFromRakutenBooks_(isbn) {
+function fetchSynopsisCandidateListFromRakutenBooks_(isbn, automatic) {
   const safeIsbn = normalizeIsbn_(isbn);
   if (!safeIsbn) return [];
 
   const credentials = getRakutenBooksApiCredentials_();
-  if (!credentials) return [];
+  if (!credentials) return automatic ? null : [];
 
   const url = buildRakutenBooksSearchUrl_(safeIsbn, credentials);
   const json = fetchRakutenBooksJson_(url);
@@ -906,12 +900,12 @@ function fetchSynopsisFromGoogleBooks_(isbn) {
  * @param {*} isbn
  * @returns {string[]}
  */
-function fetchSynopsisCandidateListFromGoogleBooks_(isbn) {
+function fetchSynopsisCandidateListFromGoogleBooks_(isbn, automatic) {
   const safeIsbn = normalizeIsbn_(isbn);
   if (!safeIsbn) return [];
 
   const url = `https://www.googleapis.com/books/v1/volumes?q=ISBN:${encodeURIComponent(safeIsbn)}&maxResults=3&langRestrict=ja`;
-  const json = fetchJson_(url);
+  const json = fetchJson_(url, automatic);
   const items = json && Array.isArray(json.items) ? json.items : [];
   if (!items.length) return [];
 
@@ -1028,9 +1022,10 @@ function fetchUrlWithRetry_(url, options, retryCount, retryHttp429) {
  * @param {string} url
  * @returns {*|null}
  */
-function fetchJson_(url) {
+function fetchJson_(url, automatic) {
   const res = fetchUrlWithRetry_(url, buildFetchOptions_());
   const code = res.getResponseCode();
+  checkImportProviderStatus_(code, automatic);
   if (code < 200 || code >= 300) return null;
 
   const text = res.getContentText('UTF-8');
@@ -1044,9 +1039,10 @@ function fetchJson_(url) {
  * @param {string} url
  * @returns {string|null}
  */
-function fetchText_(url) {
+function fetchText_(url, automatic) {
   const res = fetchUrlWithRetry_(url, buildFetchOptions_());
   const code = res.getResponseCode();
+  checkImportProviderStatus_(code, automatic);
   if (code < 200 || code >= 300) return null;
 
   return res.getContentText('UTF-8') || null;

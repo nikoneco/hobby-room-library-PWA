@@ -85,6 +85,7 @@ function inspectLibraryEditQueue_() {
       request ? `新刊　${importStopped ? '上限到達' : '処理待ち・実行中'}（試行 ${request.attempts}/${limit} 回）` : '新刊　保留なし',
       '自分の次回実行予約　' + (retryTriggers === null ? '確認できません' : retryTriggers ? 'あり' : 'なし')
     ];
+    if (request && request.stage !== undefined) lines.push(describeImportProgress_(request));
     if (request && (importStopped || !retryTriggers)) lines.push('新刊が処理されない場合は「新刊登録後処理」をもう一度選んでください。');
     if (stopped || (retryable && !retryTriggers)) lines.push('通常編集の保留が続く場合は実行ログを確認し、「自動同期を復旧」を選んでください。');
     spreadsheet.toast(lines.join('\n'), '図書館の自動同期', 20);
@@ -410,7 +411,12 @@ function readLibraryEditQueue_() {
 function handleInstalledLibraryEdit_(e) {
   const spreadsheet = e.range.getSheet().getParent();
   rememberLibraryEditSource_(spreadsheet);
-  captureLibraryEdit_(e);
+  const change = captureLibraryEdit_(e);
+  // ISBN scans still invalidate the search revision above. Only skip the
+  // worker when there is no new record AND nothing older to wake up.
+  if (change && !change.captured && !hasPendingNewBookImport_() && !readLibraryEditQueue_().length) {
+    return { processed: 0, pending: 0 };
+  }
   // Schedule before attempting work so an execution timeout cannot strand the
   // durable queue. Successful work leaves at most this single empty follow-up.
   ensureLibraryEditRetry_();
@@ -480,6 +486,26 @@ function readLibraryEditCatalog_(sheet) {
     key: values[CONFIG.COL.SERIES_KEY_AUTO - CONFIG.COL.TITLE]
   }));
   return rows;
+}
+
+function readLibraryEditUnitCatalog_(sheet, records, profile) {
+  const anchors = records.reduce((n, r) => n + r.data.rows.length, 0);
+  if (!anchors) {
+    profile.catalog = 'none';
+    return [];
+  }
+  // A proposed allocation is not a binding. Keep title, ISBN and X available
+  // for every unresolved capture, even when the same unit has resolved ones.
+  if (!records.every(r => r.data.rows.every((anchor, i) =>
+    isValidBookUuid_(r.bindings[i]) || isValidBookUuid_(anchor.uuid)))) {
+    profile.catalog = 'full';
+    return readLibraryEditCatalog_(sheet);
+  }
+  profile.catalog = 'uuid';
+  const last = sheet.getLastRow();
+  if (last < 2) return [];
+  return sheet.getRange(2, CONFIG.COL.BOOK_UUID, last - 1, 1).getDisplayValues()
+    .map((row, i) => ({ row: i + 2, uuid: normalizeBookUuid_(row[0]) }));
 }
 
 // Only an unconfirmed, absent proposal may follow a new assignment to the
@@ -702,13 +728,24 @@ function processLibraryEditQueue_(spreadsheet, retryOnly) {
         if (unitsRun && Date.now() - started >= LIBRARY_EDIT_CONFIG_.RUN_BUDGET_MS) break;
         unitsRun++;
         selected = unit;
+        const unitStart = Date.now();
+        const profile = { operation: 'libraryEditUnit', kinds: selected.map(r => r.data.kind),
+          retry: !!retryOnly, ok: false, editStages: {} };
+        let checkpoint = unitStart;
+        function mark(name) {
+          const now = Date.now();
+          profile[name] = now - checkpoint;
+          checkpoint = now;
+        }
         try {
           // Checkpoint a scheduled attempt before heavy work. GAS termination at
           // its execution limit does not run catch/finally, so retries must still
           // have a durable bound when a service call never returns.
           if (retryOnly) bumpLibraryEditAttempts_(selected);
           const sheet = getSheet(CONFIG.SHEETS.MAIN);
-          const catalog = readLibraryEditCatalog_(sheet);
+          mark('prepareMs');
+          const catalog = readLibraryEditUnitCatalog_(sheet, selected, profile);
+          mark('catalogMs');
           const resolved = new Map();
           const work = new Map();
           // Resolve every identity before derived writes. Coalesce repeated edits
@@ -737,6 +774,8 @@ function processLibraryEditQueue_(spreadsheet, retryOnly) {
             if (group && group.kind === item.kind && group.items[group.items.length - 1].row + 1 === item.row) group.items.push(item);
             else groups.push({ kind: item.kind, items: [item] });
           });
+          mark('resolveMs');
+          const exactKeys = new Set();
           groups.forEach(group => {
             group.items.forEach(item => {
               if (normalizeBookUuid_(sheet.getRange(item.row, CONFIG.COL.BOOK_UUID).getValue()) !== item.uuid) {
@@ -746,26 +785,40 @@ function processLibraryEditQueue_(spreadsheet, retryOnly) {
             const column = group.kind === 'manual' ? CONFIG.COL.SERIES_KEY_AUTO :
               group.kind === 'title' ? CONFIG.COL.TITLE : CONFIG.COL.BOOK_UUID;
             onEditBody_({ range: sheet.getRange(group.items[0].row, column, group.items.length, 1),
-              libraryDeferred: true, libraryOldSeriesKeys: group.items.map(item => [item.oldKey || '']) });
+              libraryDeferred: true, libraryStageTimes: profile.editStages, libraryExactKeys: exactKeys,
+              libraryExpectedUuids: group.items.map(item => [item.uuid]),
+              libraryOldSeriesKeys: group.items.map(item => [item.oldKey || '']) });
           });
           const master = selected.some(record => record.data.kind === 'master');
           const alias = selected.some(record => record.data.kind === 'alias');
           if (master || alias) {
             const edited = getSheet(master ? SERIES_REGISTRY_CONFIG_.MASTER_SHEET : SERIES_REGISTRY_CONFIG_.ALIAS_SHEET);
-            onEditBody_({ range: edited.getRange(2, 1), libraryDeferred: true });
+            onEditBody_({ range: edited.getRange(2, 1), libraryDeferred: true,
+              libraryStageTimes: profile.editStages, libraryExactKeys: exactKeys });
           }
-          if (items.length && isSeriesRegistryV2Active_()) refreshSeriesRegistryUsageCountsFromCatalog_(sheet);
+          mark('editMs');
+          if (items.length && (exactKeys.size || isSeriesRegistryV2Active_())) {
+            refreshSeriesRegistryUsageCountsFromCatalog_(sheet, { deferredEdit: true, exactKeys });
+          }
+          mark('usageMs');
           SpreadsheetApp.flush();
+          mark('flushMs');
           clearLibrarySearchCache_();
+          mark('cacheMs');
           // Delete exactly the successful snapshot, preserving independently added
           // event keys even when they concern the same UUID.
           const properties = PropertiesService.getScriptProperties();
           selected.forEach(record => record.keys.forEach(key => properties.deleteProperty(key)));
           processed += selected.length;
+          mark('ackMs');
+          profile.ok = true;
         } catch (error) {
           if (!retryOnly) bumpLibraryEditAttempts_(selected);
           firstError = firstError || error;
           console.error('library edit retained:', selected.map(record => record.key).join(','), String(error));
+        } finally {
+          profile.ms = Date.now() - unitStart;
+          console.log(JSON.stringify(profile));
         }
       }
       if (firstError && !processed) throw firstError;

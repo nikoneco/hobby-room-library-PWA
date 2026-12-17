@@ -4,6 +4,7 @@ const NEW_BOOK_IMPORT_CONFIG = {
   DEFAULT_LIMIT: 20,
   TEST_LIMIT: 5,
   LOCK_WAIT_MS: 10000,
+  SLICE_MS: 45000,
   PENDING_PROPERTY: 'newBookImport.pending.v1',
   MAX_QUEUED_ATTEMPTS: 3,
   YOMIGANA_CURSOR_PREFIX: 'newBookImport.yomiganaNextRow.'
@@ -17,7 +18,7 @@ function enrichNewBooksAfterImport() {
   const ui = SpreadsheetApp.getUi();
   const response = ui.alert(
     '新刊登録後処理',
-    '本の登録作業が完了していることを確認してください。\n\n新刊処理を最大20冊分実行し、残っているあらすじのNOT_FOUNDを最大50件Koboで再確認します。',
+    '入力モードを終了し、本の登録が完了していることを確認してください。\n\n目録全体のシリーズとUUIDを整え、未補完の読み・あらすじ・Kobo再検索・書影を順に処理します。\n外部取得は1回に最大20件。残りは自動で続けます。保留中なら同じ処理を再開します。',
     ui.ButtonSet.OK_CANCEL
   );
 
@@ -30,37 +31,42 @@ function enrichNewBooksAfterImport() {
   return enrichNewBooksAfterImport_();
 }
 
+const IMPORT_STAGES_ = ['series', 'bookUuids', 'yomigana', 'synopsis', 'synopsisKobo', 'fallbackImage'];
+const IMPORT_LABELS_ = ['シリーズ', 'UUID', '読み', 'あらすじ', 'Kobo', '書影'];
+
 function enrichNewBooksAfterImport_() {
   const spreadsheet = getLibrarySpreadsheet_();
   rememberLibraryEditSource_(spreadsheet);
-  const pending = readPendingNewBookImport_();
-  if (pending) {
-    if (pending.source !== spreadsheet.getId()) {
-      throw new Error('New-book import retry does not match the saved bound spreadsheet.');
+  // Publish one durable request even when an edit already owns ScriptLock.
+  // DocumentLock serializes only the short create-if-absent section.
+  const lock = LockService.getDocumentLock();
+  if (!lock.tryLock(10000)) throw new Error('新刊の予約が混み合っています。もう一度選択してください。');
+  let request;
+  try {
+    request = readPendingNewBookImport_();
+    if (!request) {
+      request = {
+        id: Utilities.getUuid(), source: spreadsheet.getId(), limit: NEW_BOOK_IMPORT_CONFIG.DEFAULT_LIMIT,
+        attempts: 0, stage: 0, after: '', totals: {}, slices: 0
+      };
+      saveNewBookRequest_(request);
     }
-    // A fresh, confirmed button click can resume a request whose automatic
-    // attempts were exhausted. Ordinary duplicate clicks keep the same job.
-    if (pending.attempts >= NEW_BOOK_IMPORT_CONFIG.MAX_QUEUED_ATTEMPTS) {
-      pending.attempts = 0;
-      PropertiesService.getScriptProperties().setProperty(NEW_BOOK_IMPORT_CONFIG.PENDING_PROPERTY, JSON.stringify(pending));
-    }
-    ensureLibraryEditRetry_();
-    return processPendingNewBookImport_(spreadsheet);
-  }
+    if (request.source !== spreadsheet.getId()) throw new Error('New-book import retry does not match the saved bound spreadsheet.');
+  } finally { lock.releaseLock(); }
 
-  const result = enrichNewBooksAfterImportByLimit_(NEW_BOOK_IMPORT_CONFIG.DEFAULT_LIMIT);
-  if (!result.busy) return result;
-
-  // Do not wait out a multi-minute edit retry in a Sheets button execution.
-  // Reuse its one-shot worker, which will run this request before more edits.
-  if (!readPendingNewBookImport_()) {
-    PropertiesService.getScriptProperties().setProperty(NEW_BOOK_IMPORT_CONFIG.PENDING_PROPERTY, JSON.stringify({
-      id: Utilities.getUuid(), source: spreadsheet.getId(),
-      limit: NEW_BOOK_IMPORT_CONFIG.DEFAULT_LIMIT, attempts: 0
-    }));
-  }
+  // Install the watchdog before running the first slice, including a direct
+  // button click. Never reset an active worker's checkpoint outside ScriptLock.
   ensureLibraryEditRetry_();
-  return notifyQueuedNewBookImport_(spreadsheet);
+  return processPendingNewBookImport_(spreadsheet, request.id);
+}
+
+function saveNewBookRequest_(request) {
+  PropertiesService.getScriptProperties().setProperty(NEW_BOOK_IMPORT_CONFIG.PENDING_PROPERTY, JSON.stringify(request));
+}
+
+function describeImportProgress_(request) {
+  if (!request || request.stage === undefined) return '';
+  return '次の工程　' + IMPORT_LABELS_[request.stage] + '（' + request.slices + ' 回処理済み）';
 }
 
 function enrichNewBooksAfterImportTest5_() {
@@ -73,7 +79,10 @@ function readPendingNewBookImport_() {
   const request = JSON.parse(json);
   if (!request || !request.id || !request.source || !Number.isInteger(request.limit) ||
       request.limit < 1 || request.limit > NEW_BOOK_IMPORT_CONFIG.DEFAULT_LIMIT ||
-      !Number.isInteger(request.attempts) || request.attempts < 0) {
+      !Number.isInteger(request.attempts) || request.attempts < 0 ||
+      (request.stage !== undefined && (!Number.isInteger(request.stage) || !IMPORT_STAGES_[request.stage] ||
+       !(request.after === '' || isValidBookUuid_(request.after)) || !request.totals ||
+       !Number.isInteger(request.slices) || request.slices < 0))) {
     throw new Error('Invalid pending new-book import request.');
   }
   return request;
@@ -103,13 +112,16 @@ function notifyQueuedNewBookImport_(spreadsheet) {
   return { queued, pending: true, busy: true };
 }
 
-function processPendingNewBookImport_(spreadsheet) {
+function processPendingNewBookImport_(spreadsheet, confirmedId) {
   const request = readPendingNewBookImport_();
-  if (!request) return { pending: false };
+  if (!request || (confirmedId && request.id !== confirmedId)) {
+    if (confirmedId) spreadsheet.toast('指定した新刊処理は終了しています。', '図書館', 8);
+    return { pending: false, queued: false };
+  }
   if (request.source !== spreadsheet.getId()) {
     throw new Error('New-book import retry does not match the saved bound spreadsheet.');
   }
-  if (request.attempts >= NEW_BOOK_IMPORT_CONFIG.MAX_QUEUED_ATTEMPTS) {
+  if (!confirmedId && request.attempts >= NEW_BOOK_IMPORT_CONFIG.MAX_QUEUED_ATTEMPTS) {
     return { failed: true, attempts: request.attempts };
   }
   const properties = PropertiesService.getScriptProperties();
@@ -119,11 +131,17 @@ function processPendingNewBookImport_(spreadsheet) {
       // Checkpoint only after acquiring ScriptLock. Busy workers must not spend
       // attempts, while forced GAS termination must still have a durable bound.
       const current = readPendingNewBookImport_();
-      if (!current || current.id !== request.id ||
-          current.attempts >= NEW_BOOK_IMPORT_CONFIG.MAX_QUEUED_ATTEMPTS) return false;
+      if (!current || current.id !== request.id || current.source !== spreadsheet.getId() ||
+          current.slices !== request.slices) return false;
+      if (current.attempts >= NEW_BOOK_IMPORT_CONFIG.MAX_QUEUED_ATTEMPTS) {
+        if (!confirmedId) return false;
+        current.attempts = 0;
+        saveNewBookRequest_(current);
+        ensureLibraryEditRetry_();
+      }
       current.attempts += 1;
-      properties.setProperty(NEW_BOOK_IMPORT_CONFIG.PENDING_PROPERTY, JSON.stringify(current));
-      return true;
+      saveNewBookRequest_(current);
+      return current;
     }, () => {
       // Consume before releasing ScriptLock so a waiting worker cannot start
       // the same request in the gap between the final write and queue cleanup.
@@ -142,6 +160,18 @@ function processPendingNewBookImport_(spreadsheet) {
     throw error;
   }
   if (result.busy) return notifyQueuedNewBookImport_(spreadsheet);
+  if (result.stopped) {
+    spreadsheet.toast('新刊の取得が3回続けて失敗したため中断しました。実行ログを確認し、「新刊登録後処理」から再開してください。', '図書館', 20);
+  } else if (result.more) {
+    ensureLibraryEditRetry_();
+    const active = readPendingNewBookImport_();
+    if (active && active.id === request.id) {
+      const queued = libraryRetryTriggerCount_() > 0;
+      spreadsheet.toast(describeImportProgress_(active) + (queued ? '\n残りは自動で続けます。'
+        : '\n予約を確認できません。「新刊登録後処理」から再開できます。'), '新刊登録後処理', 12);
+      result.queued = queued;
+    }
+  }
   return result;
 }
 
@@ -155,7 +185,8 @@ function enrichNewBooksAfterImportByLimit_(limit, beforeRun, onComplete) {
   let retryBudgetStarted = false;
   let mayHaveWrites = false;
   try {
-    if (beforeRun && beforeRun() === false) return { stale: true };
+    const request = beforeRun && beforeRun();
+    if (request === false) return { stale: true };
     beginRakutenBooks429RetryBudget_();
     retryBudgetStarted = true;
     const batchLimit = Math.max(1, Number(limit || NEW_BOOK_IMPORT_CONFIG.DEFAULT_LIMIT));
@@ -169,6 +200,21 @@ function enrichNewBooksAfterImportByLimit_(limit, beforeRun, onComplete) {
     mayHaveWrites = true;
     ensureSynopsisColumns_(sheet);
     ensureFallbackImageColumns_(sheet);
+
+    // Requests confirmed before the upgrade keep their original one-batch
+    // scope, as does the editor-only test function.
+    if (request && request.stage !== undefined) {
+      const slice = runNewBookImportSlice_(sheet, request);
+      SpreadsheetApp.flush();
+      clearLibrarySearchCache_();
+      mayHaveWrites = false;
+      if (slice.more) saveNewBookRequest_(request);
+      else {
+        onComplete();
+        notifyNewBookCompletion_(request);
+      }
+      return slice;
+    }
 
     const yomigana = fillMissingYomiganaForImport_(sheet, batchLimit);
     const series = refreshSeriesKeyAutoForImport_(sheet);
@@ -225,7 +271,120 @@ function enrichNewBooksAfterImportByLimit_(limit, beforeRun, onComplete) {
   }
 }
 
-function fillMissingYomiganaForImport_(sheet, limit) {
+// A slice owns ScriptLock. Persist only counters, a phase and a stable UUID.
+// A sort can change every row number between triggers. Never use a saved row
+// number to decide which books to skip, or where to write a fetched value.
+function newBookImportRows_(rows, slice, startIndex) {
+  if (!slice) return rows.map((_, i) => (i + (startIndex || 0)) % rows.length);
+  const ids = rows.map(row => normalizeBookUuid_(row[CONFIG.COL.BOOK_UUID - 1]));
+  const seen = new Set();
+  const order = [];
+  ids.forEach((uuid, i) => {
+    // Rows still being entered have no stable identity. Leave them for the
+    // next confirmed import. Never apply an ambiguous result to either copy.
+    if (!isValidBookUuid_(uuid)) return;
+    if (seen.has(uuid)) throw new Error('蔵書UUIDが重複しています。目録を確認してください。');
+    seen.add(uuid);
+    if (uuid > slice.after) order.push(i);
+  });
+  return order.sort((a, b) => ids[a] < ids[b] ? -1 : 1);
+}
+
+function acceptImportCandidate_(slice, row) {
+  if (!slice) return true;
+  if (slice.remaining <= 0 || (slice.started && Date.now() >= slice.deadline)) {
+    slice.more = true;
+    return false;
+  }
+  slice.started = true;
+  slice.remaining--;
+  slice.previous = slice.after;
+  slice.after = normalizeBookUuid_(row[CONFIG.COL.BOOK_UUID - 1]);
+  return true;
+}
+
+// Fetch failures during automatic runs leave the target blank/retryable.
+// Resume before the failed book; a transient outage must not skip the rest.
+function checkImportProviderStatus_(code, automatic) {
+  if (automatic && code !== 404 && (code < 200 || code >= 300)) {
+    throw new Error('Book provider HTTP ' + code);
+  }
+}
+
+function deferFailedImportFetch_(slice) {
+  if (!slice) return;
+  slice.more = slice.failed = true;
+  slice.after = slice.previous;
+}
+
+function runNewBookImportSlice_(sheet, request) {
+  const started = Date.now();
+  const slice = { deadline: started + NEW_BOOK_IMPORT_CONFIG.SLICE_MS, started: false,
+    remaining: request.limit, after: request.after, more: false };
+  const result = { limit: request.limit };
+  const stages = {
+    series: () => refreshSeriesKeyAutoForImport_(sheet),
+    bookUuids: () => repairBookUuidsAll_(sheet),
+    yomigana: () => fillMissingYomiganaForImport_(sheet, request.limit, slice),
+    synopsis: () => batchFetchSynopsisRawByLimit_(request.limit, slice),
+    synopsisKobo: () => retryNotFoundSynopsisFromRakutenKoboByLimit_(request.limit, slice),
+    fallbackImage: () => batchFillFallbackImageUrlsByLimit_(request.limit, { retryFailed: false, slice })
+  };
+  while (request.stage < IMPORT_STAGES_.length) {
+    const name = IMPORT_STAGES_[request.stage];
+    const at = Date.now();
+    const stats = stages[name]();
+    // Exclude the full UUID repair plan, registry internals and book data.
+    const counts = {};
+    const totals = request.totals[name] || (request.totals[name] = {});
+    for (const key of ['processed', 'changed', 'success', 'skippedChanged', 'error', 'notFound']) {
+      if (!Number.isFinite(stats[key])) continue;
+      counts[key] = stats[key];
+      // Keep attempted requests in the log, only count finished work in the toast.
+      const failed = slice.failed && (key === 'error' || key === 'processed') ? 1 : 0;
+      totals[key] = (totals[key] || 0) + Math.max(0, stats[key] - failed);
+    }
+    result[name] = counts;
+    console.log(JSON.stringify({ operation: 'newBookImportStage', stage: name, ms: Date.now() - at, counts }));
+    if (slice.more) {
+      // Only consecutive failures at the same position spend the retry limit.
+      if (slice.failed && request.after !== slice.after) request.attempts = 1;
+      request.after = slice.after;
+      break;
+    }
+    request.stage++;
+    request.after = slice.after = '';
+    if (!slice.remaining || Date.now() >= slice.deadline) break;
+    if (request.stage < IMPORT_STAGES_.length) {
+      // Preserve completed phases if Apps Script terminates in the next one.
+      SpreadsheetApp.flush();
+      request.attempts = 1;
+      saveNewBookRequest_(request);
+    }
+  }
+  if (!slice.failed) request.attempts = 0;
+  request.slices++;
+  result.more = request.stage < IMPORT_STAGES_.length;
+  result.stopped = request.attempts >= NEW_BOOK_IMPORT_CONFIG.MAX_QUEUED_ATTEMPTS;
+  console.log(JSON.stringify({ operation: 'newBookImportSlice', ms: Date.now() - started, slices: request.slices,
+    next: IMPORT_STAGES_[request.stage] || 'done', candidates: request.limit - slice.remaining }));
+  return result;
+}
+
+function notifyNewBookCompletion_(request) {
+  const totals = request.totals;
+  const sum = key => IMPORT_STAGES_.reduce((n, name) => n + (totals[name][key] || 0), 0);
+  const errors = sum('error');
+  const skipped = sum('skippedChanged');
+  const summary = IMPORT_STAGES_.map((name, i) =>
+    IMPORT_LABELS_[i] + ' ' + (totals[name][i < 3 ? 'changed' : 'processed'] || 0)).join(' / ');
+  getLibrarySpreadsheet_().toast(summary +
+    (skipped ? '\n編集・移動を検知して見送り ' + skipped + ' 件' : '') +
+    (errors ? '\n取得エラー ' + errors + ' 件。実行ログを確認し、必要に応じて「新刊登録後処理」を再実行してください。' : ''),
+    '新刊登録後処理（' + request.slices + ' 回で終了）', 20);
+}
+
+function fillMissingYomiganaForImport_(sheet, limit, slice) {
   const sh = sheet || getSheet(CONFIG.SHEETS.MAIN);
   const lastRow = getLastDataRow(sh, CONFIG.COL.TITLE);
 
@@ -255,10 +414,8 @@ function fillMissingYomiganaForImport_(sheet, limit) {
   let error = 0;
 
   // Scan at most one full cycle; unresolved rows cannot monopolize every run.
-  for (let offset = 0; offset < rows.length; offset++) {
-    if (processed >= batchLimit) break;
-
-    const i = (startIndex + offset) % rows.length;
+  for (const i of newBookImportRows_(rows, slice, startIndex)) {
+    if (!slice && processed >= batchLimit) break;
     const row = rows[i];
     const rowNumber = i + 2;
     const title = String(row[CONFIG.COL.TITLE - 1] || '').trim();
@@ -280,9 +437,10 @@ function fillMissingYomiganaForImport_(sheet, limit) {
       continue;
     }
 
+    if (!acceptImportCandidate_(slice, row)) break;
     processed++;
     // Checkpoint before external I/O so even an interrupted execution advances.
-    properties.setProperty(cursorKey, String(rowNumber + 1));
+    if (!slice) properties.setProperty(cursorKey, String(rowNumber + 1));
     try {
       const yomi = fetchYomiganaFromRakutenBooksByIsbn_(isbn);
 
@@ -298,6 +456,7 @@ function fillMissingYomiganaForImport_(sheet, limit) {
     } catch (e) {
       console.error(`fillMissingYomiganaForImport row=${rowNumber} isbn=${isbn}:`, e);
       error++;
+      deferFailedImportFetch_(slice);
       break;
     }
 

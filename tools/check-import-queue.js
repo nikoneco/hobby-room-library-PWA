@@ -27,6 +27,7 @@ function fixture() {
       flush: () => state.stages.push('flush') },
     Utilities: { getUuid: () => 'request-' + ++state.id },
     LockService: {
+      getDocumentLock: () => ({ tryLock: () => true, releaseLock() {} }),
       getScriptLock: () => ({
         tryLock: () => { if (state.busy) return false; state.busy = true; state.acquired++; return true; },
         releaseLock: () => { state.busy = false; state.released++; }
@@ -59,6 +60,7 @@ function fixture() {
     repairBookUuidsAll_: stage('uuid', { changed: 0 }),
     batchFetchSynopsisRawByLimit_: stage('synopsis', { processed: 0 }),
     retryNotFoundSynopsisFromRakutenKobo_: stage('kobo', { processed: 0, error: 0 }),
+    retryNotFoundSynopsisFromRakutenKoboByLimit_: stage('kobo', { processed: 0, error: 0 }),
     batchFillFallbackImageUrlsByLimit_: stage('image', { processed: 0 }),
     bumpLibraryDatasetRevision_: stage('revision', 'import-start'),
     clearLibrarySearchCache_: stage('cache')
@@ -185,7 +187,7 @@ for (const queued of [false, true]) {
     assert.match(f.state.toasts.at(-1), /取得エラー 1 件.*新刊登録後処理/);
     assert.doesNotMatch(f.state.toasts.at(-1), /再試行待ち|予約/);
     assert.equal(f.context.inspectLibraryEditQueue_().importPending, false);
-    if (queued) f.retry();
+    f.retry();
     assert.equal(f.triggers.length, 0);
   });
 }
@@ -289,10 +291,15 @@ test('a request already consumed while waiting for the lock cannot run twice', (
   assert.equal(f.state.released, 1);
 });
 
-test('an uncontended button call completes immediately and installs no trigger', () => {
+test('an uncontended button call arms a watchdog before the first write, then its empty successor stops', () => {
   const f = fixture();
   f.state.busy = false;
+  f.context.ensureSynopsisColumns_ = () => {
+    assert.equal(f.triggers.length, 1);
+    assert.equal(JSON.parse(f.properties.get(pendingKey)).attempts, 1);
+  };
   assert.equal(f.context.enrichNewBooksAfterImport_().limit, 20);
+  f.retry();
   assert.equal(f.triggers.length, 0);
   assert.equal(f.properties.has(pendingKey), false);
 });
@@ -323,4 +330,33 @@ test('the public button still requires Sheets confirmation before queueing any w
   assert.deepEqual(f.state.stages, []);
 });
 
+test('a failed later phase resumes without repeating completed catalog work', () => {
+  const f = fixture();
+  f.state.busy = false;
+  const real = f.context.batchFetchSynopsisRawByLimit_;
+  f.context.batchFetchSynopsisRawByLimit_ = () => { throw Error('interrupted'); };
+  assert.throws(() => f.context.enrichNewBooksAfterImport_(), /interrupted/);
+  assert.equal(f.context.readPendingNewBookImport_().stage, 3);
+  f.context.batchFetchSynopsisRawByLimit_ = real;
+  assert.equal(f.retry().more, false);
+  for (const stage of ['series', 'uuid', 'yomi', 'synopsis', 'kobo', 'image']) {
+    assert.equal(f.state.stages.filter(s => s === stage).length, 1);
+  }
+});
+
+test('legacy one-shot requests retain the confirmed scope and a different user click cannot overwrite a pending job', () => {
+  const f = fixture();
+  f.properties.set(pendingKey, JSON.stringify({ id: 'old', source: f.spreadsheet.getId(), limit: 5, attempts: 0 }));
+  f.state.busy = false;
+  let limit;
+  f.context.batchFetchSynopsisRawByLimit_ = n => { limit = n; return { processed: n }; };
+  assert.equal(f.context.enrichNewBooksAfterImport_().limit, 5);
+  assert.equal(limit, 5);
+  assert.equal(f.properties.has(pendingKey), false);
+  f.context.LockService.getDocumentLock = () => ({ tryLock: () => false });
+  assert.throws(() => f.context.enrichNewBooksAfterImport_(), /予約/);
+  assert.equal(f.properties.has(pendingKey), false);
+});
+
 console.log(`Import queue checks passed (${cases} cases).`);
+require('./check-import-continuation.js');

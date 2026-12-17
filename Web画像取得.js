@@ -116,6 +116,7 @@ function batchFillFallbackImageUrlsByLimit_(limit, options) {
   }
 
   const opt = options || {};
+  const slice = opt.slice;
   const retryFailed = Boolean(opt.retryFailed);
   const batchLimit = Math.max(1, Number(limit || FALLBACK_IMAGE_FETCH_CONFIG.BATCH_SIZE));
   const startTime = Date.now();
@@ -135,13 +136,13 @@ function batchFillFallbackImageUrlsByLimit_(limit, options) {
   let error = 0;
   let changed = 0;
 
-  for (let i = 0; i < rows.length; i++) {
-    if (Date.now() - startTime > FALLBACK_IMAGE_FETCH_CONFIG.MAX_EXECUTION_MS) {
+  for (const i of newBookImportRows_(rows, slice)) {
+    if (!slice && Date.now() - startTime > FALLBACK_IMAGE_FETCH_CONFIG.MAX_EXECUTION_MS) {
       console.log('⏱ Fallback画像補完: タイムアウト回避で途中終了');
       break;
     }
 
-    if (processed >= batchLimit) break;
+    if (!slice && processed >= batchLimit) break;
 
     const rowNumber = i + 2;
     const row = rows[i];
@@ -169,6 +170,8 @@ function batchFillFallbackImageUrlsByLimit_(limit, options) {
     if (currentUrl && !source) {
       if (!normalizeFallbackImageUrlForBatch_(currentUrl)) {
         skippedManual++;
+      } else if (!acceptImportCandidate_(slice, row)) {
+        break;
       } else if (!canWriteImportRow_(sheet, rowNumber, row, CONFIG.COL.FALLBACK_IMAGE_URL, 2)) {
         skippedChanged++;
       } else {
@@ -197,6 +200,7 @@ function batchFillFallbackImageUrlsByLimit_(limit, options) {
       continue;
     }
 
+    if (!acceptImportCandidate_(slice, row)) break;
     processed++;
 
     let url = '';
@@ -206,7 +210,7 @@ function batchFillFallbackImageUrlsByLimit_(limit, options) {
       nextSource = FALLBACK_IMAGE_SOURCE.SKIPPED;
     } else {
       try {
-        const result = resolveBestFallbackImageUrlByIsbn_(isbn);
+        const result = resolveBestFallbackImageUrlByIsbn_(isbn, !!slice);
         if (result && result.url && result.source) {
           url = result.url;
           nextSource = result.source;
@@ -215,6 +219,11 @@ function batchFillFallbackImageUrlsByLimit_(limit, options) {
         }
       } catch (e) {
         console.error(`batchFillFallbackImageUrls row=${rowNumber} title=${title} isbn=${isbn}:`, e);
+        if (slice) {
+          error++;
+          deferFailedImportFetch_(slice);
+          break;
+        }
         failure = e;
         nextSource = FALLBACK_IMAGE_SOURCE.ERROR;
       }
@@ -235,7 +244,7 @@ function batchFillFallbackImageUrlsByLimit_(limit, options) {
 
   SpreadsheetApp.flush();
 
-  if (changed > 0) {
+  if (!slice && changed > 0) {
     clearLibrarySearchCache_();
   }
 
@@ -252,7 +261,7 @@ function batchFillFallbackImageUrlsByLimit_(limit, options) {
     skippedChanged
   );
 
-  SpreadsheetApp.getActive().toast(
+  if (!slice) SpreadsheetApp.getActive().toast(
     `Fallback画像補完: 処理${result.processed} / 成功${result.success} / 未発見${result.notFound} / 変更${result.changed}`
   );
 
@@ -374,42 +383,33 @@ function normalizeGoogleFallbackCoverUrlForWeb_(value) {
   return url;
 }
 
-function resolveBestFallbackImageUrlByIsbn_(isbn) {
+function resolveBestFallbackImageUrlByIsbn_(isbn, automatic) {
   const safeIsbn = normalizeIsbn13ForImage_(isbn);
   if (!safeIsbn) return null;
-
-  const openBdUrl = fetchFallbackImageUrlFromOpenBd_(safeIsbn);
-  if (openBdUrl) {
-    return {
-      url: openBdUrl,
-      source: FALLBACK_IMAGE_SOURCE.OPENBD
-    };
+  let answered = false;
+  for (const [source, fetchUrl] of [
+    [FALLBACK_IMAGE_SOURCE.OPENBD, fetchFallbackImageUrlFromOpenBd_],
+    [FALLBACK_IMAGE_SOURCE.RAKUTEN, fetchFallbackImageUrlFromRakutenBooks_],
+    [FALLBACK_IMAGE_SOURCE.GOOGLE, fetchFallbackImageUrlFromGoogleBooks_]
+  ]) {
+    try {
+      const url = fetchUrl(safeIsbn, automatic);
+      if (url) return { url, source };
+      if (url !== null) answered = true;
+    } catch (error) {
+      if (!automatic) throw error;
+      console.warn('Cover provider unavailable:', source);
+    }
   }
-
-  const rakutenUrl = fetchFallbackImageUrlFromRakutenBooks_(safeIsbn);
-  if (rakutenUrl) {
-    return {
-      url: rakutenUrl,
-      source: FALLBACK_IMAGE_SOURCE.RAKUTEN
-    };
-  }
-
-  const googleUrl = fetchFallbackImageUrlFromGoogleBooks_(safeIsbn);
-  if (googleUrl) {
-    return {
-      url: googleUrl,
-      source: FALLBACK_IMAGE_SOURCE.GOOGLE
-    };
-  }
-
+  if (automatic && !answered) throw new Error('No cover provider responded successfully.');
   return null;
 }
 
-function fetchFallbackImageUrlFromOpenBd_(safeIsbn) {
+function fetchFallbackImageUrlFromOpenBd_(safeIsbn, automatic) {
   const url = FALLBACK_IMAGE_FETCH_CONFIG.OPENBD_API_URL
     + '?isbn=' + encodeURIComponent(safeIsbn);
 
-  const json = fetchFallbackImageJson_(url, buildFallbackImageFetchOptions_());
+  const json = fetchFallbackImageJson_(url, buildFallbackImageFetchOptions_(), automatic);
   const item = Array.isArray(json) ? json[0] : null;
   if (!item) return '';
 
@@ -420,9 +420,9 @@ function fetchFallbackImageUrlFromOpenBd_(safeIsbn) {
   return normalizeFallbackImageUrlForBatch_(cover);
 }
 
-function fetchFallbackImageUrlFromRakutenBooks_(safeIsbn) {
+function fetchFallbackImageUrlFromRakutenBooks_(safeIsbn, automatic) {
   const credentials = getFallbackImageRakutenBooksCredentials_();
-  if (!credentials) return '';
+  if (!credentials) return automatic ? null : '';
 
   const url = FALLBACK_IMAGE_FETCH_CONFIG.RAKUTEN_BOOKS_API_URL
     + '?format=json'
@@ -430,7 +430,7 @@ function fetchFallbackImageUrlFromRakutenBooks_(safeIsbn) {
     + '&applicationId=' + encodeURIComponent(credentials.appId)
     + '&accessKey=' + encodeURIComponent(credentials.accessKey);
 
-  const json = fetchFallbackImageJson_(url, buildFallbackImageRakutenFetchOptions_());
+  const json = fetchFallbackImageJson_(url, buildFallbackImageRakutenFetchOptions_(), automatic);
   const items = json && Array.isArray(json.Items) ? json.Items : [];
   if (!items.length) return '';
 
@@ -457,12 +457,12 @@ function fetchFallbackImageUrlFromRakutenBooks_(safeIsbn) {
   return '';
 }
 
-function fetchFallbackImageUrlFromGoogleBooks_(safeIsbn) {
+function fetchFallbackImageUrlFromGoogleBooks_(safeIsbn, automatic) {
   const url = FALLBACK_IMAGE_FETCH_CONFIG.GOOGLE_BOOKS_API_URL
     + '?q=' + encodeURIComponent('isbn:' + safeIsbn)
     + '&maxResults=5';
 
-  const json = fetchFallbackImageJson_(url, buildFallbackImageFetchOptions_());
+  const json = fetchFallbackImageJson_(url, buildFallbackImageFetchOptions_(), automatic);
   const items = json && Array.isArray(json.items) ? json.items : [];
   if (!items.length) return '';
 
@@ -509,9 +509,10 @@ function getFallbackImageRakutenBooksCredentials_() {
   return { appId, accessKey };
 }
 
-function fetchFallbackImageJson_(url, options) {
+function fetchFallbackImageJson_(url, options, automatic) {
   const res = fetchFallbackImageUrlWithRetry_(url, options || buildFallbackImageFetchOptions_());
   const code = res.getResponseCode();
+  checkImportProviderStatus_(code, automatic);
 
   if (code < 200 || code >= 300) {
     return null;

@@ -74,10 +74,22 @@ function onEditBody_(e) {
   }
 
   let seriesKeyRefreshError = null;
+  // One deferred group only. Never carry a registry snapshot into another
+  // onEditBody_ invocation or the final usage-count refresh.
+  const edit = e.libraryDeferred && e.libraryExactKeys
+    ? { registry: null, expectedUuids: e.libraryExpectedUuids, exactKeys: e.libraryExactKeys } : null;
+  const times = e.libraryStageTimes;
+  let at = times && Date.now();
+  const mark = key => {
+    if (!times) return;
+    const now = Date.now();
+    times[key] = (times[key] || 0) + now - at;
+    at = now;
+  };
   if (touchesSeriesRegistryMaster) {
     try {
-      preflightSeriesKeyAutoClassification_(getSheet(MAIN));
-      ensureSeriesRegistryExtraAliases_();
+      preflightSeriesKeyAutoClassification_(getSheet(MAIN), edit);
+      ensureSeriesRegistryExtraAliases_(edit);
       refreshSeriesKeyAutoAfterDerivedChange_(getSheet(MAIN));
       syncSeriesRegistryFromCatalog_();
     } catch (error) {
@@ -86,8 +98,8 @@ function onEditBody_(e) {
     }
   } else if (touchesSeriesRegistryAlias) {
     try {
-      preflightSeriesKeyAutoClassification_(getSheet(MAIN));
-      ensureSeriesRegistryExtraAliases_();
+      preflightSeriesKeyAutoClassification_(getSheet(MAIN), edit);
+      ensureSeriesRegistryExtraAliases_(edit);
       refreshSeriesKeyAutoAfterDerivedChange_(getSheet(MAIN));
     } catch (error) {
       seriesKeyRefreshError = error;
@@ -99,7 +111,7 @@ function onEditBody_(e) {
       const seriesKeyStartRow = Math.max(row, 2);
       const seriesKeyRowCount = rowEnd - seriesKeyStartRow + 1;
       if (seriesRegistryActive) {
-        syncSeriesRegistryAfterManualKeyEdit_(sh, seriesKeyStartRow, seriesKeyRowCount);
+        syncSeriesRegistryAfterManualKeyEdit_(sh, seriesKeyStartRow, seriesKeyRowCount, edit);
       } else {
         updateSeriesKeyAutoForEditedRange_(sh, e.range);
       }
@@ -112,24 +124,36 @@ function onEditBody_(e) {
       updateSeriesKeyAutoForEditedRange_(sh, e.range);
     } else {
       try {
-        preflightSeriesKeyAutoRange_(sh, seriesEditStartRow, seriesEditRowCount);
+        const initialPlan = preflightSeriesKeyAutoRange_(sh, seriesEditStartRow, seriesEditRowCount, edit);
+        if (edit) {
+          assertSeriesEditUuids_(edit, initialPlan.currentUuids);
+          edit.expectedUuids = initialPlan.currentUuids;
+        }
         preflightSeriesRegistryTitleKeyLinks_(
           sh,
           seriesEditStartRow,
           seriesEditRowCount,
-          oldSeriesKeys
+          oldSeriesKeys,
+          edit,
+          edit && initialPlan
         );
-        ensureSeriesRegistryExtraAliases_();
-        updateSeriesKeyAutoForEditedRange_(sh, e.range);
+        mark('preflightMs');
+        ensureSeriesRegistryExtraAliases_(edit);
+        mark('aliasesMs');
+        updateSeriesKeyAutoForEditedRange_(sh, e.range, edit, oldSeriesKeys);
+        mark('keyMs');
         const registrySyncResult = syncSeriesRegistryAfterTitleEdit_(
           sh,
           seriesEditStartRow,
           seriesEditRowCount,
-          oldSeriesKeys
+          oldSeriesKeys,
+          edit
         );
-        ensureSeriesRegistryExtraAliases_();
+        mark('linkMs');
+        ensureSeriesRegistryExtraAliases_(edit);
+        mark('aliasesMs');
         if (!registrySyncResult.conflicts) {
-          updateSeriesKeyAutoForEditedRange_(sh, e.range);
+          updateSeriesKeyAutoForEditedRange_(sh, e.range, edit);
         } else {
           const conflictRows = new Set(registrySyncResult.conflictRows || []);
           for (let index = 0; index < seriesEditRowCount; index++) {
@@ -149,6 +173,7 @@ function onEditBody_(e) {
     }
   }
 
+  mark(touchesMainSeriesKey ? 'manualMs' : touchesMainTitle ? 'keyMs' : 'registryMs');
   if (
     sheetName === MAIN &&
     row >= 2 &&
@@ -160,9 +185,11 @@ function onEditBody_(e) {
   ) {
     ensureBookUuidsForEditedRange_(sh, e.range);
   }
+  mark('uuidMs');
 
   // 派生列の更新後に破棄し、更新途中のデータが新キャッシュへ戻る窓を狭める。
   if (shouldClearSearchCache) clearLibrarySearchCache_();
+  mark('cacheMs');
   if (seriesKeyRefreshError) throw seriesKeyRefreshError;
 }
 
@@ -396,8 +423,8 @@ function extractSeriesLookupKeyFromTitle_(title) {
   return normalized.split(' ')[0];
 }
 
-function loadSeriesRegistryExtraLookup_() {
-  const registry = loadSeriesRegistryLookup_();
+function loadSeriesRegistryExtraLookup_(edit) {
+  const registry = loadSeriesEditLookup_(edit);
   if (!registry) {
     throw new Error('series_master_v2 / series_alias_v2 registry is not active');
   }
@@ -671,7 +698,7 @@ function buildSeriesKeyAutoSheetPlan_(sheet, startRow, rowCount, extraLookup) {
   return plan;
 }
 
-function preflightSeriesKeyAutoClassification_(sheet) {
+function preflightSeriesKeyAutoClassification_(sheet, edit) {
   const sh = sheet || getSheet(CONFIG.SHEETS.MAIN);
   const lastRow = getLastDataRow(sh, CONFIG.COL.TITLE);
   if (lastRow < 2) return { checked: 0, changed: 0 };
@@ -679,25 +706,25 @@ function preflightSeriesKeyAutoClassification_(sheet) {
     sh,
     2,
     lastRow - 1,
-    loadSeriesRegistryExtraLookup_()
+    loadSeriesRegistryExtraLookup_(edit)
   );
 }
 
-function preflightSeriesKeyAutoRange_(sheet, startRow, rowCount) {
+function preflightSeriesKeyAutoRange_(sheet, startRow, rowCount, edit) {
   if (rowCount <= 0) return { checked: 0, changed: 0 };
   return buildSeriesKeyAutoSheetPlan_(
     sheet,
     startRow,
     rowCount,
-    loadSeriesRegistryExtraLookup_()
+    loadSeriesRegistryExtraLookup_(edit)
   );
 }
 
-function preflightSeriesRegistryTitleKeyLinks_(sheet, startRow, rowCount, oldKeys) {
+function preflightSeriesRegistryTitleKeyLinks_(sheet, startRow, rowCount, oldKeys, edit, currentPlan) {
   if (!isSeriesRegistryV2Active_() || rowCount <= 0) return { checked: 0 };
-  const registry = loadSeriesRegistryLookup_();
+  const registry = loadSeriesEditLookup_(edit);
   if (!registry) throw new Error('Series registry is unavailable for title-edit preflight.');
-  const automaticPlan = buildSeriesKeyAutoSheetPlan_(
+  const automaticPlan = currentPlan || buildSeriesKeyAutoSheetPlan_(
     sheet,
     startRow,
     rowCount,
@@ -821,11 +848,27 @@ function updateSeriesKeyAutoForRow_(sheet, row) {
  * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet
  * @param {GoogleAppsScript.Spreadsheet.Range} editedRange
  */
-function updateSeriesKeyAutoForEditedRange_(sheet, editedRange) {
+function updateSeriesKeyAutoForEditedRange_(sheet, editedRange, edit, oldKeys) {
   const startRow = Math.max(editedRange.getRow(), 2);
   const endRow = editedRange.getRow() + editedRange.getNumRows() - 1;
   const rowCount = endRow - startRow + 1;
   if (rowCount <= 0) return { checked: 0, changed: 0 };
+  if (edit) {
+    const reused = Boolean(edit.registry);
+    let plan = preflightSeriesKeyAutoRange_(sheet, startRow, rowCount, edit);
+    if (reused && plan.changed) {
+      // A shared classification may prove a no-op, never authorize a write.
+      edit.registry = null;
+      plan = preflightSeriesKeyAutoRange_(sheet, startRow, rowCount, edit);
+    }
+    assertSeriesEditUuids_(edit, plan.currentUuids);
+    if (plan.changed) {
+      if (oldKeys) preflightSeriesRegistryTitleKeyLinks_(sheet, startRow, rowCount, oldKeys, edit, plan);
+      edit.registry = null;
+    }
+    plan.updatedRanges = writeSeriesKeyAutoRepairPlan_(sheet, startRow, plan);
+    return plan;
+  }
   return repairSeriesKeyAutoRange_(
     sheet,
     startRow,

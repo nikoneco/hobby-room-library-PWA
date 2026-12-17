@@ -2363,7 +2363,234 @@ function testInstalledEditAfterRecoveryIdleReadKeepsRetryScheduling() {
   assert.equal(fixture.triggers.length, 0);
 }
 
+function trackSeriesReads(fixture) {
+  const counts = { registry: 0, catalog: 0, refresh: 0 };
+  for (const [name, key] of [
+    ['loadSeriesRegistryLookup_', 'registry'],
+    ['readSeriesRegistryCatalogUsage_', 'catalog'],
+    ['refreshSeriesRegistryUsageCountsFromCatalog_', 'refresh']
+  ]) {
+    const original = fixture.context[name];
+    fixture.context[name] = (...args) => {
+      counts[key]++;
+      return original(...args);
+    };
+  }
+  return counts;
+}
+
+function testDeferredRegistryReadBudgetsAndFinalCounts() {
+  for (const [title, key, column, expectedKey, registry, catalog] of [
+    ['known 2', 'known', 9, 'known', 2, 1],
+    ['brand new 2', '', 9, 'brand new', 6, 3],
+    ['known 2', 'known', 24, 'known', 2, 1],
+    ['known 2', 'manual group', 24, 'manual group', 4, 1]
+  ]) {
+    const fixture = makeFixture({
+      masters: [makeMaster('published', { canonical: 'known', count: 99 })],
+      aliases: [makeAlias('known', 'published', { count: 99 })],
+      books: [makeBook(title, key, { uuid: editUuid(1) })]
+    });
+    const reads = trackSeriesReads(fixture);
+    triggerLibraryEdit(fixture, { range: fixture.catalogSheet.getRange(2, column) });
+    assert.deepEqual(reads, { registry, catalog, refresh: 1 }, title + '/' + column);
+    assert.equal(fixture.catalogSheet.rows[1][23], expectedKey);
+    assert.equal(fixture.context.hasSeriesKeyManualNote_(fixture.catalogSheet.getRange(2, 24).getNote()), column === 24);
+    const expectedId = rowsWithoutHeaders(fixture.aliasSheet).find(row => row[0] === expectedKey)[1];
+    assert.equal(expectedId === 'published', expectedKey === 'known');
+    for (const row of rowsWithoutHeaders(fixture.masterSheet)) assert.equal(row[7], Number(row[0] === expectedId));
+    for (const row of rowsWithoutHeaders(fixture.aliasSheet)) assert.equal(row[4], Number(row[0] === expectedKey));
+  }
+}
+
+function testDeferredCountsReadLatestKeysAndSeparateOrdinaryCalls() {
+  const fixture = makeFixture({
+    masters: [makeMaster('a'), makeMaster('b')],
+    aliases: [makeAlias('a', 'a'), makeAlias('b', 'b')],
+    books: [makeBook('a', 'a', { uuid: editUuid(1) })]
+  });
+  const { context, catalogSheet, masterSheet, aliasSheet } = fixture;
+  const original = context.refreshSeriesRegistryUsageCountsFromCatalog_;
+  context.refreshSeriesRegistryUsageCountsFromCatalog_ = (...args) => {
+    catalogSheet.rows[1][23] = 'b';
+    aliasSheet.rows[2][1] = 'a';
+    return original(...args);
+  };
+  triggerManualXEdit(fixture, 2);
+  assert.deepEqual(rowsWithoutHeaders(masterSheet).map(row => row[7]), [1, 0]);
+  assert.deepEqual(rowsWithoutHeaders(aliasSheet).map(row => row[4]), [0, 1]);
+  context.refreshSeriesRegistryUsageCountsFromCatalog_ = original;
+  aliasSheet.rows[2][1] = 'b';
+  const reads = trackSeriesReads(fixture);
+  const result = context.syncSeriesRegistryAfterManualKeyEdit_(catalogSheet, 2, 1);
+  assert.deepEqual(reads, { registry: 3, catalog: 3, refresh: 1 });
+  assert.equal(result.masterCountsChanged, 2);
+  assert.deepEqual(rowsWithoutHeaders(masterSheet).map(row => row[7]), [0, 1]);
+}
+
+function testDeferredTitleRechecksOwnersAndIdentityBeforeWritingX() {
+  for (const change of ['inactive', 'sort']) {
+    const fixture = makeFixture({
+      masters: [makeMaster('old'), makeMaster('retired', { status: 'INACTIVE' })],
+      aliases: [makeAlias('old', 'old')],
+      books: [makeBook('new 1', 'old', { uuid: editUuid(1) }), makeBook('other', 'other', { uuid: editUuid(2) })]
+    });
+    const { context, catalogSheet, aliasSheet } = fixture;
+    const original = context.ensureSeriesRegistryExtraAliases_;
+    context.ensureSeriesRegistryExtraAliases_ = (...args) => {
+      const result = original(...args);
+      if (change === 'inactive') aliasSheet.rows.push(makeAlias('new', 'retired'));
+      else [catalogSheet.rows[1], catalogSheet.rows[2]] = [catalogSheet.rows[2], catalogSheet.rows[1]];
+      return result;
+    };
+    assert.throws(() => triggerLibraryEdit(fixture, { range: catalogSheet.getRange(2, 9) }),
+      change === 'inactive' ? /inactive or different master/ : /identity changed/);
+    assert.equal(snapshotWrites(fixture), 0);
+    assert.equal(context.readLibraryEditQueue_().length, 1);
+  }
+}
+
+function testDeferredAliasAppendRejectsConcurrentOwnerChange() {
+  const fixture = makeFixture({
+    masters: [makeMaster('old'), makeMaster('other')],
+    aliases: [makeAlias('old', 'old')],
+    books: [makeBook('new 1', 'old', { uuid: editUuid(1) })]
+  });
+  const { context, catalogSheet, aliasSheet } = fixture;
+  const original = context.appendSeriesAliasRow_;
+  context.appendSeriesAliasRow_ = (...args) => {
+    aliasSheet.rows.push(makeAlias('new', 'other'));
+    return original(...args);
+  };
+  assert.throws(() => triggerLibraryEdit(fixture, { range: catalogSheet.getRange(2, 9) }),
+    /inactive or different master/);
+  assert.equal(aliasSheet.writes, 0);
+  assert.equal(context.readLibraryEditQueue_().length, 1);
+}
+
+function testDeferredManualClearRechecksExistingAlias() {
+  const fixture = makeFixture({
+    masters: [makeMaster('known')],
+    aliases: [makeAlias('known', 'known')],
+    books: [makeBook('known 2', '', { uuid: editUuid(1) })]
+  });
+  const { context, catalogSheet, masterSheet } = fixture;
+  const original = context.ensureSeriesRegistryAlias_;
+  context.ensureSeriesRegistryAlias_ = (...args) => {
+    masterSheet.rows[1][8] = 'INACTIVE';
+    return original(...args);
+  };
+  assert.throws(() => triggerManualXEdit(fixture, 2), /inactive or ambiguous/);
+  assert.equal(catalogSheet.rows[1][23], '');
+  assert.equal(context.readLibraryEditQueue_().length, 1);
+}
+
+function testDeferredGroupsNeverShareRegistrySnapshots() {
+  const fixture = makeFixture({
+    books: [makeBook('abcd 1', '', { uuid: editUuid(1) }), makeBook('ab cd 2', '', { uuid: editUuid(2) })]
+  });
+  const { context, catalogSheet, masterSheet, aliasSheet } = fixture;
+  const snapshots = [];
+  const original = context.preflightSeriesKeyAutoRange_;
+  context.preflightSeriesKeyAutoRange_ = (...args) => {
+    const result = original(...args);
+    if (!snapshots[args[1]]) snapshots[args[1]] = args[3].registry;
+    return result;
+  };
+  triggerLibraryEdit(fixture, { range: catalogSheet.getRange(2, 9, 2) });
+  assert.notEqual(snapshots[2], snapshots[3]);
+  assert.deepEqual(snapshots.slice(2).map(registry => registry.masterById.size).sort(), [0, 1]);
+  assert.deepEqual(rowsWithoutHeaders(masterSheet).map(row => row[7]), [2]);
+  assert.deepEqual(rowsWithoutHeaders(aliasSheet).map(row => [row[2], row[4]]),
+    [['TITLE_EDIT_NEW', 1], ['TITLE_EDIT_SIGNATURE', 1]]);
+}
+
+function testSharedExactAliasesRevalidatedBeforeCounts() {
+  for (const col of [9, 24]) for (const change of ['inactive', 'ambiguous', 'removed']) {
+    const f = makeFixture({
+      masters: [makeMaster('a', { count: 1 }), makeMaster('b')],
+      aliases: [makeAlias('known', 'a', { count: 1 })],
+      books: [makeBook('known 2', 'known', { uuid: editUuid(5) })]
+    });
+    const original = f.context.ensureSeriesRegistryAlias_;
+    f.context.ensureSeriesRegistryAlias_ = (...args) => {
+      if (change === 'inactive') f.masterSheet.rows[1][8] = 'INACTIVE';
+      if (change === 'ambiguous') f.aliasSheet.rows.push(makeAlias('known', 'b'));
+      if (change === 'removed') f.aliasSheet.rows.splice(1, 1);
+      return original(...args);
+    };
+    assert.throws(() => triggerLibraryEdit(f, { range: f.catalogSheet.getRange(2, col) }),
+      /integrity check failed|missing or inactive/);
+    assert.equal(f.context.readLibraryEditQueue_().length, 1);
+    assert.equal(f.masterSheet.rows[1][7], 1);
+    assert.equal(f.masterSheet.writes, 0);
+  }
+}
+
+function testIdleScansAndExistingWork() {
+  const f = makeFixture({ books: [makeBook('known 1', 'known', { uuid: editUuid(1) })] });
+  const { context: c, catalogSheet } = f;
+  let clears = 0;
+  let scans = 0;
+  const read = c.readLibraryEditQueue_;
+  c.readLibraryEditQueue_ = () => { scans++; return read(); };
+  c.clearLibrarySearchCache_ = () => { clears++; };
+  const isbn = () => triggerLibraryEdit(f, { range: catalogSheet.getRange(2, 19) });
+  for (let i = 0; i < 50; i++) isbn();
+  assert.equal(clears, 100, 'both triggers still invalidate the revision');
+  assert.equal(scans, 50);
+  assert.equal(f.lockCounts().acquired, 0);
+  assert.equal(f.triggers.length, 0);
+  f.setLockAvailable(false);
+  triggerLibraryEdit(f, { range: catalogSheet.getRange(2, 22) });
+  f.setLockAvailable(true);
+  assert.equal(isbn().processed, 1, 'an older pending edit still gets a chance to run');
+  assert.equal(read().length, 0);
+  f.properties.set('newBookImport.pending.v1', JSON.stringify({
+    source: f.spreadsheet.getId(), id: 'prior', limit: 20, attempts: 0
+  }));
+  assert.equal(isbn().importPending, true);
+}
+
+function testCatalogReadWidthAndProfile() {
+  for (const bound of [true, false]) {
+    const f = makeFixture({
+      masters: [makeMaster('a', { canonical: 'known' })],
+      aliases: [makeAlias('known', 'a')],
+      books: [makeBook('known 1', 'known', { uuid: bound ? editUuid(4) : '' })]
+    });
+    const { context: c, catalogSheet } = f;
+    const profiles = [];
+    c.console.log = value => {
+      if (String(value).startsWith('{"operation":"libraryEditUnit"')) profiles.push(JSON.parse(value));
+    };
+    const read = c.readLibraryEditCatalog_;
+    let fullReads = 0;
+    c.readLibraryEditCatalog_ = sheet => { fullReads++; return read(sheet); };
+    assert.equal(triggerLibraryEdit(f, { range: catalogSheet.getRange(2, 9) }).processed, 1);
+    assert.equal(fullReads, bound ? 0 : 1);
+    assert.equal(profiles.length, 1);
+    const profile = profiles[0];
+    assert.equal(profile.ok, true);
+    assert.equal(profile.catalog, bound ? 'uuid' : 'full');
+    for (const name of ['prepare', 'catalog', 'resolve', 'edit', 'usage', 'flush', 'cache', 'ack']) {
+      assert.ok(profile[name + 'Ms'] >= 0);
+    }
+    for (const name of ['preflight', 'link', 'key', 'aliases', 'uuid', 'cache']) assert.ok(profile.editStages[name + 'Ms'] >= 0);
+    assert.ok(!JSON.stringify(profile).includes('known'));
+  }
+}
+
 const tests = [
+  testSharedExactAliasesRevalidatedBeforeCounts,
+  testIdleScansAndExistingWork,
+  testCatalogReadWidthAndProfile,
+  testDeferredGroupsNeverShareRegistrySnapshots,
+  testDeferredManualClearRechecksExistingAlias,
+  testDeferredRegistryReadBudgetsAndFinalCounts,
+  testDeferredCountsReadLatestKeysAndSeparateOrdinaryCalls,
+  testDeferredTitleRechecksOwnersAndIdentityBeforeWritingX,
+  testDeferredAliasAppendRejectsConcurrentOwnerChange,
   testRecoveryCannotOverwriteKeyOfInactiveOrUnresolvedOwner,
   testRecoveryRegistryOrEmptyQueueCannotRehomeCuratedExtraSeries,
   testRecoveryUuidOnlyEventCannotReplaceCuratedSeriesOwner,

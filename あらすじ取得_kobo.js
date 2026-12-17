@@ -23,7 +23,7 @@ function retryNotFoundSynopsisFromRakutenKoboTest10_() {
  * @param {number} limit
  * @returns {Object}
  */
-function retryNotFoundSynopsisFromRakutenKoboByLimit_(limit) {
+function retryNotFoundSynopsisFromRakutenKoboByLimit_(limit, slice) {
   const sheet = getSheet(CONFIG.SHEETS.MAIN);
   ensureSynopsisColumns_(sheet);
 
@@ -49,13 +49,13 @@ function retryNotFoundSynopsisFromRakutenKoboByLimit_(limit) {
   let skippedChanged = 0;
   let error = 0;
 
-  for (let i = 0; i < rows.length; i++) {
-    if (Date.now() - startTime > SYNOPSIS_FETCH_CONFIG.MAX_EXECUTION_MS) {
+  for (const i of newBookImportRows_(rows, slice)) {
+    if (!slice && Date.now() - startTime > SYNOPSIS_FETCH_CONFIG.MAX_EXECUTION_MS) {
       console.log('⏱ Kobo救済: タイムアウト回避で途中終了');
       break;
     }
 
-    if (processed >= batchLimit) break;
+    if (!slice && processed >= batchLimit) break;
 
     const rowNumber = i + 2;
     const row = rows[i];
@@ -74,6 +74,7 @@ function retryNotFoundSynopsisFromRakutenKoboByLimit_(limit) {
       continue;
     }
 
+    if (!acceptImportCandidate_(slice, row)) break;
     processed++;
 
     try {
@@ -92,6 +93,7 @@ function retryNotFoundSynopsisFromRakutenKoboByLimit_(limit) {
       // Keep the pending source and existing synopsis intact. A failed search
       // is not evidence of absence, and ERROR is outside this retry selector.
       error++;
+      deferFailedImportFetch_(slice);
       break;
     }
 
@@ -101,6 +103,7 @@ function retryNotFoundSynopsisFromRakutenKoboByLimit_(limit) {
   SpreadsheetApp.flush();
 
   const result = buildKoboRetryBatchResult_(processed, success, notFoundDone, skipped, error, skippedChanged);
+  if (slice) return result;
   if (result.processed > 0) {
     clearLibrarySearchCache_();
   }
