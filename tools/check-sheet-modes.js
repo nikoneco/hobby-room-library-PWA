@@ -30,6 +30,29 @@ assert.deepEqual(plain(context.buildLibraryInputFinishPlan_(sourceRows, sourceFo
   runs: [{ row: 4, count: 1 }], incompleteRows: [2, 3]
 });
 
+// Loading output formulas must not be frozen. Literal titles, unused templates
+// and J's optional cover calculation must not block either action.
+const loadingRows = [row('Loading...', '1'), row('読み込み中…', '2'), row('Loading', '3'),
+  row('手入力', '4'), row('書名', '5'), row('書名', '6'), row('', '')];
+const loadingFormulas = loadingRows.map(() => Array(18).fill(''));
+loadingFormulas[0][7] = loadingFormulas[1][7] = '=E2';
+loadingRows[3][0] = '#LOADING!'; loadingFormulas[3][0] = '=HONNO_BOOK_XML(S5)';
+loadingRows[4][8] = 'Loading...'; loadingFormulas[4][8] = '=IMAGE("cover")';
+loadingRows[5][10] = '読み込んでいます。'; loadingFormulas[5][10] = '=B7';
+loadingRows[6][0] = '#ERROR!'; loadingFormulas[6][0] = '=HONNO_BOOK_XML(S8)';
+assert.deepEqual(plain(context.buildLibraryInputFinishPlan_(loadingRows, loadingFormulas)),
+  { runs: [], incompleteRows: [2, 3, 5, 7] });
+const realTitle = row('Loading', '9784065451397');
+realTitle[0] = '出版社';
+realTitle[3] = 'Loading'; // E2 is the resolved title from the B:H spill.
+const titleFormulas = ['=HONNO_BOOK_XML(S2)'];
+titleFormulas[7] = '=E2';
+assert.deepEqual(plain(context.buildLibraryInputFinishPlan_([realTitle], [titleFormulas])),
+  { runs: [{ row: 2, count: 1 }], incompleteRows: [] });
+realTitle[0] = '読み込み中…';
+assert.deepEqual(plain(context.buildLibraryInputFinishPlan_([realTitle], [titleFormulas])),
+  { runs: [], incompleteRows: [2] });
+
 // A failed request may be retried once. Sparse XML still yields seven columns.
 let fetchCount = 0;
 let retryWaits = 0;

@@ -153,7 +153,8 @@ function readLibraryInputFinishPlan_(sheet) {
 function buildLibraryInputFinishPlan_(displayRows, formulaRows) {
   const runs = [];
   const incompleteRows = [];
-  const errorValue = /^#(?:N\/A|REF!|VALUE!|ERROR!|DIV\/0!|NUM!|NAME\?|SPILL!|CALC!)/;
+  const errorValue = /^#(?:N\/A|REF!|VALUE!|ERROR!|DIV\/0!|NUM!|NAME\?|SPILL!|CALC!|LOADING!)/;
+  const loading = /^(?:Loading|読み込み中|読み込んでいます)[.…。\s]*$/i;
   displayRows.forEach((values, index) => {
     const isbn = String(values[CONFIG.COL.ISBN - 2] || '').trim();
     if (!isbn) return; // Leave unused input templates intact.
@@ -165,9 +166,16 @@ function buildLibraryInputFinishPlan_(displayRows, formulaRows) {
     const outputColumns = [CONFIG.COL.TITLE, CONFIG.COL.AUTHOR, CONFIG.COL.PUBLISHER, 13, 14, 15, 16, 17, 18];
     const source = String(values[0] || '').trim();
     const sourcePending = /\bHONNO_BOOK_XML\s*\(/i.test(formulas[0] || '') &&
-      (errorValue.test(source) || /^(?:Loading|読み込み中|読み込んでいます)[.…\s]*$/i.test(source));
+      (errorValue.test(source) || loading.test(source));
     if (!title || errorValue.test(title) || sourcePending ||
-        (pending && outputColumns.some(col => errorValue.test(String(values[col - 2] || ''))))) {
+        (pending && outputColumns.some(col => {
+          const value = String(values[col - 2] || '').trim();
+          if (errorValue.test(value)) return true;
+          if (!formulas[col - 2] || !loading.test(value)) return false;
+          // A fetched title may literally be "Loading". HONNO_BOOK_XML spills
+          // into B:H, so a matching source value is real metadata.
+          return !values.slice(0, 7).some((raw, i) => !formulas[i] && String(raw || '').trim() === value);
+        }))) {
       incompleteRows.push(index + 2);
       return;
     }

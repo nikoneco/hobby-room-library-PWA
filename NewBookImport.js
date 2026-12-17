@@ -18,7 +18,8 @@ function enrichNewBooksAfterImport() {
   const ui = SpreadsheetApp.getUi();
   const response = ui.alert(
     '新刊登録後処理',
-    '入力モードを終了し、本の登録が完了していることを確認してください。\n\n目録全体のシリーズとUUIDを整え、未補完の読み・あらすじ・Kobo再検索・書影を順に処理します。\n外部取得は1回に最大20件。残りは自動で続けます。保留中なら同じ処理を再開します。',
+    '書誌情報の取得と手直しは済みましたか？\nISBN入力モードのまま「OK」を押し、後処理の完了通知が出てから「入力モード終了」を選んでください。\n\n' +
+    '目録全体のシリーズとUUIDを整え、読み・あらすじ・Kobo再検索・書影を順に補完します。外部取得は1回に最大20件で、残りは自動で続けます。保留中なら同じ処理を再開します。',
     ui.ButtonSet.OK_CANCEL
   );
 
@@ -27,8 +28,38 @@ function enrichNewBooksAfterImport() {
     return { cancelled: true };
   }
 
+  // Re-read after the confirmation dialog. Do not create a request, spend a
+  // retry or hold a lock while the warning is displayed.
+  const { incompleteRows } = readLibraryInputFinishPlan_(getSheet(CONFIG.SHEETS.MAIN));
+  if (incompleteRows.length) {
+    ui.alert(
+      '書誌情報の取得が未完了です（' + incompleteRows.length + '冊）',
+      '目録の該当行　' + formatIncompleteBookRows_(incompleteRows) + '\n\n' +
+      '今回は後処理を開始していません。読み込み中なら完了を待ち、空欄やエラーが残る場合はISBNと書名を確認してください。\n' +
+      '書誌情報がそろったら、もう一度「新刊登録後処理」を押してください。',
+      ui.ButtonSet.OK
+    );
+    return { started: false, incompleteRows };
+  }
   SpreadsheetApp.getActive().toast('新刊登録後処理を開始します。');
   return enrichNewBooksAfterImport_();
+}
+
+// The input scan returns row numbers in ascending order. Keep even a large
+// barcode batch readable, e.g. 2527～2576行 instead of fifty separate numbers.
+function formatIncompleteBookRows_(rows) {
+  const ranges = [];
+  for (let i = 0; i < rows.length;) {
+    if (ranges.length === 20) {
+      ranges.push('ほか' + (rows.length - i) + '冊');
+      break;
+    }
+    const first = rows[i++];
+    while (i < rows.length && rows[i] === rows[i - 1] + 1) i++;
+    const last = rows[i - 1];
+    ranges.push((first === last ? first : first + '～' + last) + '行');
+  }
+  return ranges.join('、');
 }
 
 const IMPORT_STAGES_ = ['series', 'bookUuids', 'yomigana', 'synopsis', 'synopsisKobo', 'fallbackImage'];

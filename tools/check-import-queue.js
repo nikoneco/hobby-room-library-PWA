@@ -4,7 +4,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const root = path.resolve(__dirname, '..');
-const source = ['config.js', 'LibraryEdits.js', 'NewBookImport.js']
+const source = ['config.js', 'LibraryEdits.js', 'SheetModes.js', 'NewBookImport.js']
   .map(file => fs.readFileSync(path.join(root, file), 'utf8')).join('\n');
 const pendingKey = 'newBookImport.pending.v1';
 const editKey = 'library.edit.pending.v1.fixture';
@@ -328,6 +328,85 @@ test('the public button still requires Sheets confirmation before queueing any w
   assert.equal(f.properties.size, 0);
   assert.equal(f.triggers.length, 0);
   assert.deepEqual(f.state.stages, []);
+});
+
+function inputDialog(f, size) {
+  const alerts = [];
+  const values = Array.from({ length: size }, (_, i) => {
+    const row = Array(18).fill('');
+    row[7] = '書名' + i;
+    row[17] = String(9784000000000 + i);
+    return row;
+  });
+  const formulas = values.map(() => ['=HONNO_BOOK_XML(S2)']);
+  f.context.getSheet = () => ({
+    getMaxRows: () => size + 1,
+    getRange: (...args) => {
+      assert.deepEqual(args, [2, 2, size, 18]);
+      return { getDisplayValues: () => values, getFormulas: () => formulas };
+    }
+  });
+  f.context.SpreadsheetApp.getUi = () => ({
+    ButtonSet: { OK_CANCEL: 'confirm', OK: 'notice' }, Button: { OK: 'ok' },
+    alert(title, body, buttons) { alerts.push({ title, body, buttons }); return 'ok'; }
+  });
+  return { alerts, values, formulas };
+}
+
+test('incomplete ISBN rows block a confirmed button click without any side effects, then allow a fresh click', () => {
+  const f = fixture();
+  f.state.busy = false;
+  const { alerts, values, formulas } = inputDialog(f, 6);
+  values[0][7] = '';                     // I: missing title
+  values[1][0] = '読み込んでいます…';     // B: lookup still running despite the title
+  values[2][10] = '#REF!';               // L: derived publisher failed
+  values[3][7] = values[3][17] = '';     // unused template
+  values[4][0] = '#ERROR!';
+  values[5][8] = '#N/A';                 // J: cover is not mandatory
+  formulas[5] = [];
+  const blocked = f.context.enrichNewBooksAfterImport();
+  assert.equal(blocked.started, false);
+  assert.deepEqual([...blocked.incompleteRows], [2, 3, 4, 6]);
+  assert.equal(alerts[0].buttons, 'confirm');
+  assert.match(alerts[0].body, /ISBN入力モードのまま.*完了通知.*入力モード終了/);
+  assert.equal(alerts[1].buttons, 'notice');
+  assert.match(alerts[1].title, /未完了.*4冊/);
+  assert.match(alerts[1].body, /2～4行、6行[\s\S]*もう一度「新刊登録後処理」/);
+  assert.equal(f.properties.size, 0);
+  assert.equal(f.triggers.length, 0);
+  assert.equal(f.state.acquired, 0);
+  assert.deepEqual(f.state.stages, []);
+  assert.deepEqual(f.state.toasts, []);
+  values[0][7] = '確定した書名';
+  values[1][0] = values[2][10] = values[4][0] = '出版社';
+  assert.equal(f.context.enrichNewBooksAfterImport().more, false);
+  assert.equal(alerts.length, 3);
+  assert.ok(f.state.stages.includes('uuid'));
+});
+
+test('50 pending titles give one compact warning and preserve existing work', () => {
+  const f = fixture();
+  f.addEdit();
+  f.context.enrichNewBooksAfterImport_();
+  const before = [...f.properties];
+  const timers = f.triggers.slice();
+  const { alerts, values } = inputDialog(f, 50);
+  values.forEach(row => { row[7] = ''; });
+  assert.equal(f.context.enrichNewBooksAfterImport().started, false);
+  assert.match(alerts[1].title, /50冊/);
+  assert.match(alerts[1].body, /2～51行/);
+  assert.deepEqual([...f.properties], before);
+  assert.deepEqual(f.triggers, timers);
+  assert.equal(f.context.formatIncompleteBookRows_(Array.from({ length: 23 }, (_, i) => i * 2 + 2)).split('、').at(-1), 'ほか3冊');
+});
+
+test('a failed preflight read cannot reserve an import', () => {
+  const f = fixture();
+  inputDialog(f, 1);
+  f.context.getSheet = () => { throw Error('unavailable'); };
+  assert.throws(() => f.context.enrichNewBooksAfterImport(), /unavailable/);
+  assert.equal(f.triggers.length, 0);
+  assert.equal(f.properties.size, 0);
 });
 
 test('a failed later phase resumes without repeating completed catalog work', () => {
