@@ -2519,6 +2519,11 @@ body.pwa-shell .shelf-room-map-canvas.room-in-3d {
 .room-in-3d > button.room-camera-view::before {display:none}
 .room-in-3d > button.room-camera-view:focus-visible {outline:2px solid #fff4d9;outline-offset:2px}
 .shelf-room-map-canvas > button.room-camera-view[hidden] {display:none}
+@media (prefers-reduced-motion: reduce) {
+  /* The global 0.01ms transition must not delay restoring focus on close. */
+  body.pwa-shell .shelf-floating-actions,
+  body.pwa-shell .shelf-room-map-fab {transition-property:none}
+}
 .room-in-3d > .room-map-doujin {
   left:55%!important; top:84%!important; width:0!important; height:0!important;
 }

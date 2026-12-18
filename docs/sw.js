@@ -1,6 +1,6 @@
-const CACHE_NAME = "shumi-library-pwa-9c7f9603c714";
+const CACHE_NAME = "shumi-library-pwa-0c78b85ca568";
 const CACHE_PREFIX = 'shumi-library-pwa-';
-const SHELL_REVISION = "f0d748e55d";
+const SHELL_REVISION = "3e55a2a40c";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -15,7 +15,7 @@ const APP_SHELL = [
   "./assets/css/style.responsive.2e04482fbc.css",
   "./assets/css/style.night-library.0dfece537e.css",
   "./assets/css/tokens.3be63e18df.css",
-  "./assets/css/pwa.a653d3f382.css",
+  "./assets/css/pwa.4f3dfb8f01.css",
   "./assets/librarian-presence.jpg",
   "./assets/room-map.webp",
   "./assets/room-map-librarian.webp",
