@@ -906,7 +906,8 @@ function setRoomMapDestination_(content, targetId, description, librarianPositio
     button.setAttribute('aria-pressed', String(Boolean(targetId && button.dataset.shelfTarget === targetId)));
   });
   const move = content.querySelector('.room-map-move');
-  if ((move.dataset.shelfTarget || '') !== (targetId || '')) {
+  if ((move.dataset.shelfTarget || '') !== (targetId || '') &&
+      !window.LibraryRoom?.select(content, targetId)) {
     showRoomMapLibrarian_(content, targetId, librarianPosition);
   }
   move.dataset.shelfTarget = targetId || '';
@@ -1001,6 +1002,7 @@ function createShelfRoomMapContent_(groups, options) {
     if (!onMap) return;
 
     const marker = createButton('room-map-shelf');
+    marker.dataset.roomKey = config.key;
     // Keep one sequential tab stop per shelf, in the directory.
     marker.tabIndex = -1;
     decorateRoomMapMarker_(marker, config);
@@ -1067,8 +1069,13 @@ function renderShelfRoomMap_(groups) {
     summaryLabel.textContent = details.open
       ? '趣味部屋マップを閉じる'
       : '趣味部屋マップを開く';
-    if (details.open) syncRoomMapMatches_(content);
-    else setRoomMapDestination_(content);
+    if (details.open) {
+      syncRoomMapMatches_(content);
+      window.LibraryRoom?.directory(content);
+    } else {
+      window.LibraryRoom?.close(content);
+      setRoomMapDestination_(content);
+    }
   });
 
   details.appendChild(content);
@@ -1091,6 +1098,7 @@ let shelfRoomMapOpener_ = null;
 
 function unmountShelfRoomMapPortal_() {
   shelfRoomMapOpener_ = null;
+  window.LibraryRoom?.closeDirectory();
   document.querySelectorAll('.shelf-room-map-overlay:not(.shelf-room-map-book-location)').forEach(el => {
     if (el && el.parentNode) {
       const content = el.querySelector('.shelf-room-map-content');
@@ -1246,9 +1254,10 @@ function openBookLocationShelfMap_(book, opener) {
   const config = getBookLocationShelfMapConfig_(position);
   if (!config) return false;
 
+  const level = /^[0-9０-９]+$/.test(position.levelKey) ? position.levelLabel : position.levelKey;
   const description = position.levelKey === '__unknown__'
     ? position.sectionLabel
-    : `${position.sectionLabel}・${position.levelLabel}`;
+    : `${position.sectionLabel}・${level}`;
   const bookId = String(book?.bookId || '').trim();
   const destination = describeRoomMapPosition_(config, position);
   const dialog = renderShelfRoomMapOverlay_(null, { config, description, destination, bookId });
@@ -1262,6 +1271,7 @@ function openBookLocationShelfMap_(book, opener) {
   dialog.querySelector('.shelf-room-map-modal-close').autofocus = true;
   document.body.appendChild(dialog);
   dialog.showModal();
+  if (window.LibraryRoom?.book(dialog, book, config, position)) return true;
   showRoomMapLibrarian_(dialog, config.key, config.librarian);
   return true;
 }
@@ -1272,6 +1282,7 @@ function closeBookLocationShelfMap_() {
   const opener = bookLocationShelfMapOpener_;
   bookLocationShelfMap_ = null;
   bookLocationShelfMapOpener_ = null;
+  window.LibraryRoom?.close(dialog);
   clearRoomMapGuide_(dialog);
   dialog.close();
   dialog.remove();
@@ -1288,6 +1299,7 @@ function openShelfRoomMapOverlay_(opener) {
   overlay.querySelector('.shelf-room-map-viewport').scrollTop = 0;
   overlay.classList.add('open');
   document.body.classList.add('shelf-room-map-modal-open');
+  window.LibraryRoom?.directory(overlay.querySelector('.shelf-room-map-content'));
 
   const closeButton = overlay.querySelector('.shelf-room-map-modal-close');
   if (closeButton && typeof closeButton.focus === 'function') {
@@ -1302,6 +1314,7 @@ function closeShelfRoomMapOverlay_() {
   if (!overlay || overlay.hidden) return;
   overlay.classList.remove('open');
   overlay.hidden = true;
+  window.LibraryRoom?.close(overlay.querySelector('.shelf-room-map-content'));
   setRoomMapDestination_(overlay.querySelector('.shelf-room-map-content'));
   document.body.classList.remove('shelf-room-map-modal-open');
   if (shelfRoomMapOpener_ && shelfRoomMapOpener_.isConnected) {

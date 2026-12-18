@@ -1,6 +1,6 @@
-const CACHE_NAME = "shumi-library-pwa-35f4423bbe61";
+const CACHE_NAME = "shumi-library-pwa-8775ba103e02";
 const CACHE_PREFIX = 'shumi-library-pwa-';
-const SHELL_REVISION = "977d10c796";
+const SHELL_REVISION = "ffb77a32f5";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -15,19 +15,19 @@ const APP_SHELL = [
   "./assets/css/style.responsive.2e04482fbc.css",
   "./assets/css/style.night-library.0dfece537e.css",
   "./assets/css/tokens.3be63e18df.css",
-  "./assets/css/pwa.79fed4c720.css",
+  "./assets/css/pwa.ee99efbb6a.css",
   "./assets/librarian-presence.jpg",
   "./assets/room-map.webp",
   "./assets/room-map-librarian.webp",
   "./assets/room-map-walk.webp",
   "./assets/js/gas-run-shim.7807e54257.js",
   "./assets/js/pwa-client.js",
-  "./assets/js/pwa-client.bbee24893b.js",
+  "./assets/js/pwa-client.301f1cfcf1.js",
   "./assets/js/script.state.be1f377967.js",
   "./assets/js/script.images.4629c3075c.js",
   "./assets/js/script.search.568a9037bd.js",
   "./assets/js/script.render.0642c34961.js",
-  "./assets/js/script.shelf.74f7b66d02.js",
+  "./assets/js/script.shelf.3314e777a9.js",
   "./assets/js/script.modal.aee59c39b3.js",
   "./assets/js/script.boot.032fd118ff.js",
   "./assets/icons/icon-lantern-192.png",
@@ -52,6 +52,9 @@ function isAppShellUrl_(url) {
 }
 
 function isImmutableAssetUrl_(url) {
+  if (url.pathname.startsWith(APP_BASE.pathname + 'assets/room/')) {
+    return /\/(shelves|librarian)\.[0-9a-f]{10}\.bin$/.test(url.pathname);
+  }
   return (url.pathname.startsWith(APP_BASE.pathname + 'assets/css/') ||
     url.pathname.startsWith(APP_BASE.pathname + 'assets/js/')) &&
     /\.[0-9a-f]{10}\.(css|js)$/.test(url.pathname);
@@ -59,9 +62,10 @@ function isImmutableAssetUrl_(url) {
 
 async function validImmutableResponse_(url, response) {
   if (!response || !response.ok) return false;
-  const match = url.pathname.match(/\.([0-9a-f]{10})\.(css|js)$/);
+  const match = url.pathname.match(/\.([0-9a-f]{10})\.(css|js|bin)$/);
   const mime = response.headers.get('content-type') || '';
-  if (!match || (match[2] === 'css' ? !mime.includes('text/css') : !/javascript|ecmascript/.test(mime))) return false;
+  if (!match || (match[2] === 'css' && !mime.includes('text/css')) ||
+      (match[2] === 'js' && !/javascript|ecmascript/.test(mime))) return false;
   const digest = await crypto.subtle.digest('SHA-256', await response.clone().arrayBuffer());
   const hash = Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, '0')).join('');
   return hash.startsWith(match[1]);

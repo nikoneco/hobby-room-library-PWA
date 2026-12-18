@@ -16,6 +16,9 @@ function isAppShellUrl_(url) {
 }
 
 function isImmutableAssetUrl_(url) {
+  if (url.pathname.startsWith(APP_BASE.pathname + 'assets/room/')) {
+    return /\/(shelves|librarian)\.[0-9a-f]{10}\.bin$/.test(url.pathname);
+  }
   return (url.pathname.startsWith(APP_BASE.pathname + 'assets/css/') ||
     url.pathname.startsWith(APP_BASE.pathname + 'assets/js/')) &&
     /\.[0-9a-f]{10}\.(css|js)$/.test(url.pathname);
@@ -23,9 +26,10 @@ function isImmutableAssetUrl_(url) {
 
 async function validImmutableResponse_(url, response) {
   if (!response || !response.ok) return false;
-  const match = url.pathname.match(/\.([0-9a-f]{10})\.(css|js)$/);
+  const match = url.pathname.match(/\.([0-9a-f]{10})\.(css|js|bin)$/);
   const mime = response.headers.get('content-type') || '';
-  if (!match || (match[2] === 'css' ? !mime.includes('text/css') : !/javascript|ecmascript/.test(mime))) return false;
+  if (!match || (match[2] === 'css' && !mime.includes('text/css')) ||
+      (match[2] === 'js' && !/javascript|ecmascript/.test(mime))) return false;
   const digest = await crypto.subtle.digest('SHA-256', await response.clone().arrayBuffer());
   const hash = Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, '0')).join('');
   return hash.startsWith(match[1]);

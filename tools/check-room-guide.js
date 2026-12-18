@@ -314,4 +314,5 @@ function checkMapRetargeting() {
 }
 
 checkMapRetargeting();
+require('./room-guide/check-motion');
 console.log('room guide checks ok: shelf-to-shelf routes, retargeting, motion, cleanup, fallback and ID navigation');

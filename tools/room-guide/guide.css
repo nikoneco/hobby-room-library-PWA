@@ -1,0 +1,105 @@
+/* Scope overrides to the book detail, never the bookshelf directory. */
+.shelf-room-map-book-location .book-world[hidden],
+.shelf-room-map-book-location .book-world [hidden],
+.shelf-room-map-book-location .shelf-room-map-viewport[hidden] { display:none!important }
+.shelf-room-map-book-location .shelf-room-map-modal-title-block { min-width:0; flex:1 1 auto }
+.shelf-room-map-book-location button.book-change-map,
+.shelf-room-map-book-location .book-shots button {
+  appearance:none; font:inherit; font-size:14px; line-height:1.4; font-weight:600;
+  box-sizing:border-box; min-height:42px; margin:0; padding:6px 13px;
+  cursor:pointer; box-shadow:none; text-transform:none; color:var(--map-ink);
+  border:1px solid var(--map-line); border-radius:9px; background:var(--map-surface);
+  white-space:nowrap; flex-shrink:0;
+}
+dialog.shelf-room-map-book-location.is-3d {
+  --cream:#f9eedb; --line:#e1cc9c42; --gold:#f1cf87; --sage:#b8cdca;
+  background:rgba(1,9,15,.71); backdrop-filter:blur(9px);
+}
+dialog.is-3d .shelf-room-map-modal-panel {
+  width:min(874px,100%); height:min(850px,calc(100dvh - 64px)); max-height:100%;
+  background:#101f25; color:var(--cream); border-color:#b79158a6;
+  border-radius:18px; max-width:100%; padding:0; isolation:isolate;
+}
+dialog.is-3d .shelf-room-map-modal-header {
+  gap:12px; padding:17px 21px 15px; border-bottom:1px solid var(--line); background:#12242a;
+}
+dialog.is-3d .shelf-room-map-modal-title {
+  font-family:"Yu Mincho","Hiragino Mincho ProN",serif; font-weight:700; color:var(--cream);
+  font-size:clamp(19px,2.3vw,27px); letter-spacing:.035em; text-wrap:balance;
+}
+dialog.is-3d .shelf-room-map-modal-title span {display:inline-block;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+dialog.is-3d .shelf-room-map-modal-title {display:flex;flex-wrap:wrap;column-gap:1em}
+dialog.is-3d .shelf-room-map-modal-meta {
+  margin:5px 0 0; font-size:14px; font-weight:500; color:var(--sage);
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+dialog.is-3d .book-world {display:flex; flex-direction:column; flex:1 1 auto; min-height:0}
+dialog.is-3d .book-stage {
+  position:relative; min-height:0; flex:1; overflow:hidden;
+  background:radial-gradient(ellipse at 47% 35%,#385455 0%,#21383a 47%,#0d1d24 87%);
+}
+dialog.is-3d .book-stage canvas {display:block; position:absolute; width:100%;height:100%;inset:0}
+dialog.is-3d .book-signal {
+  position:absolute; top:15px; left:16px; border:1px solid #dfc88861; background:#0b1d25ed;
+  padding:6px 11px; border-radius:6px; color:var(--cream); font-size:13px;
+  display:flex; align-items:center; gap:9px; font-variant-numeric:tabular-nums;
+}
+dialog.is-3d .book-signal::before {content:"";width:8px;height:8px;transform:rotate(45deg);background:var(--gold)}
+dialog.is-3d .book-shots {display:flex;align-items:center;gap:4px;padding:7px 16px; border-block:1px solid var(--line)}
+dialog.is-3d button.book-change-map,
+dialog.is-3d .book-shots button,
+dialog.is-3d button.shelf-room-map-modal-close {
+  display:inline-flex;justify-content:center;align-items:center; color:var(--cream);
+  background:transparent; border:1px solid var(--line); font-size:14px; box-shadow:none;
+}
+dialog.is-3d .shelf-room-map-modal-close svg {height:21px;width:21px}
+dialog.is-3d .book-shots button {border-color:transparent;color:var(--sage);min-width:4.2em}
+dialog.is-3d .book-shots [data-shot="again"] {margin-inline-start:auto;gap:6px}
+dialog.is-3d .book-shots svg {width:17px;height:17px;stroke:currentColor;stroke-width:1.7;fill:none;stroke-linecap:round;stroke-linejoin:round}
+dialog.is-3d .book-shots button[aria-pressed="true"],dialog.is-3d .book-shots button:hover,
+dialog.is-3d button.book-change-map:hover,dialog.is-3d button.shelf-room-map-modal-close:hover {
+  background:#ebc98318; border-color:#f2d1906e;color:var(--gold);
+}
+dialog.is-3d .room-map-actions {
+  flex:0 0 auto;display:flex;align-items:center;justify-content:flex-start;
+  gap:14px;padding:13px 20px; border:0; margin:0; background:#12242a;
+}
+dialog.is-3d .room-map-guide-caption {color:var(--cream);margin:0;text-align:left;font-size:15px;flex:1;max-width:none;line-height:1.5}
+dialog.is-3d .book-guide-face {width:52px;height:52px;object-fit:cover;border:1px solid #ffdb8b80;border-radius:50%;background:#263c42;flex-shrink:0}
+dialog.is-3d button.room-map-move {color:#192729;background:#eccb88;border:none;border-radius:9px;box-shadow:none;min-height:44px;white-space:nowrap;padding:0 18px;font-size:14px;width:auto;flex:none}
+dialog.is-3d button.room-map-move:hover {background:#fbdfa6}
+dialog.is-3d button:focus-visible {outline:2px solid var(--gold);outline-offset:1px}
+@media(max-width:600px){
+  dialog.shelf-room-map-book-location.is-3d {padding: max(7px,env(safe-area-inset-top)) 7px max(7px,env(safe-area-inset-bottom))}
+  dialog.is-3d .shelf-room-map-modal-panel {height:min(780px,100%);border-radius:14px}
+  dialog.is-3d .shelf-room-map-modal-header {padding:12px 10px 12px 13px;gap:7px}
+  dialog.is-3d .shelf-room-map-modal-title {font-size:clamp(15px,4.1vw,17px);letter-spacing:0;word-break:keep-all}
+  dialog.is-3d .shelf-room-map-modal-meta {font-size:12px}
+  dialog.is-3d .book-shots {gap:2px;padding:6px}
+  dialog.is-3d .book-shots button,dialog.is-3d button.book-change-map {font-size:13px;padding:6px 8px;min-height:44px}
+  dialog.is-3d .book-shots button {flex:1}
+  dialog.is-3d .book-shots button[data-shot="again"] {gap:3px;flex:1.1}
+  dialog.is-3d .book-signal {left:9px;top:9px;padding:5px 8px;font-size:12px}
+  dialog.is-3d .room-map-actions {gap:8px;padding:11px 10px;flex-direction:row}
+  dialog.is-3d .room-map-guide-caption {font-size:13px}
+  dialog.is-3d .book-guide-face {width:41px;height:41px}
+  dialog.is-3d button.room-map-move {font-size:13px;padding:0 10px}
+}
+@media(max-width:355px){
+  dialog.is-3d .book-shots button {min-width:auto;font-size:12px;padding:5px}
+  dialog.is-3d .book-shots button[data-shot="again"] svg {display:none}
+  dialog.is-3d .shelf-room-map-modal-title {column-gap:.5em}
+}
+@media(max-height:520px) and (orientation:landscape) {
+  dialog.shelf-room-map-book-location.is-3d {padding:4px}
+  dialog.is-3d .shelf-room-map-modal-panel {height:100%; display:grid;grid-template-columns:1fr min(35%,270px);grid-template-rows:auto 1fr}
+  dialog.is-3d .shelf-room-map-modal-header {grid-column:2;grid-row:1;padding:9px;gap:5px;flex-wrap:wrap}
+  dialog.is-3d .shelf-room-map-modal-title-block {flex:1 1 100%}
+  dialog.is-3d .shelf-room-map-modal-title {font-size:16px}
+  dialog.is-3d .book-world {grid-column:1;grid-row:1/3}
+  dialog.is-3d .book-shots {padding:4px;gap:2px}
+  dialog.is-3d .book-shots button {font-size:12px;padding:4px 7px}
+  dialog.is-3d .room-map-actions {grid-column:2;grid-row:2;flex-direction:column;align-items:start;padding:10px;gap:7px;overflow:auto}
+  dialog.is-3d .room-map-guide-caption {font-size:13px}
+  dialog.is-3d .book-guide-face {display:none}
+}

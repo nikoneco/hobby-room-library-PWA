@@ -303,6 +303,38 @@ async function checkInvalidNetworkAsset(worker) {
   }
 }
 
+async function checkRoomAssets(worker) {
+  const client = fs.readFileSync(path.join(docs, 'assets/js/pwa-client.js'), 'utf8');
+  for (const basename of ['room-guide', 'shelves', 'librarian']) {
+    const js = basename === 'room-guide';
+    const file = new RegExp('assets/' + (js ? 'js' : 'room') + '/' + basename +
+      '\\.[0-9a-f]{10}\\.' + (js ? 'js' : 'bin')).exec(client)?.[0];
+    assert.ok(file, 'missing room resource ' + basename);
+    assert.ok(!worker.requests.some(r => r.url === appUrl(file)), 'map downloads must not block installation');
+    const bytes = fs.readFileSync(path.join(docs, file));
+    if (!js) {
+      const unpacked = require('node:zlib').gunzipSync(bytes);
+      if (basename === 'librarian') {
+        const model = JSON.parse(unpacked);
+        assert.ok(model.blocks.some(b => b.lids) && model.portrait.startsWith('data:image/webp;base64,'));
+      } else {
+        assert.equal(unpacked.toString('ascii', 0, 4), 'glTF');
+        assert.equal(unpacked.readUInt32LE(8), unpacked.length);
+      }
+      worker.serve(file, assetResponse(file, bytes.subarray(0, 200)));
+      assert.equal((await worker.request(file)).type, 'error', 'reject a truncated 3D model');
+      assert.equal(await readCached(worker, worker.cacheName, file), undefined);
+      worker.serve(file, assetResponse(file, bytes));
+    }
+    const load = async () => Buffer.from(await (await worker.request(file)).arrayBuffer());
+    assert.deepEqual(await load(), bytes);
+    const count = worker.requests.length;
+    worker.serve(file, Error('Offline'));
+    assert.deepEqual(await load(), bytes);
+    assert.equal(worker.requests.length, count, 'reuse a verified map without another network request');
+  }
+}
+
 async function checkCacheQuotaFailure(worker) {
   const relative = 'assets/over-quota-fixture.webp';
   worker.exhaustQuota();
@@ -390,6 +422,7 @@ module.exports = async function checkPwaShellCache() {
   await checkShellSnapshot(worker, index, currentCss);
   await checkHistoricalAssets(worker);
   await checkRuntimeAsset(worker);
+  await checkRoomAssets(worker);
   await checkActivationAndCleanup(worker);
   await checkEvictedIndex(worker, index, currentCss);
   await checkInvalidNetworkAsset(worker);

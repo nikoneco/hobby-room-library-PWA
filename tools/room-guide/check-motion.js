@@ -1,0 +1,128 @@
+// node tools/room-guide/check-motion.js [<Library-Map-v05> [Luna-Motion.glb]]
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const path=require('node:path');
+const R=require('./rig');
+const M=require('./motion');
+const D=require('./directions');
+const near=(a,b,eps=1e-6)=>assert(Math.abs(a-b)<eps,a+' differs from '+b);
+const fromPreview = require.main === module && process.argv[2];
+const map = fromPreview ? JSON.parse(fs.readFileSync(path.join(fromPreview,'room-map.json'),'utf8')) : require('./map.json');
+const keys=['1','2','3','4','5','6','7','8','PC横'];
+let destinations=0,frames=0;
+function checkPose(plan) {
+  const at=plan.sample(plan.apex);
+  near(at.eyes,1);near(at.joy,1);near(at.hop,.109);
+  assert(at.feet.every(f=>!f.support));
+  assert(plan.sample(plan.walkEnd+.06).eyes>.99);
+  assert(plan.sample(plan.walkEnd+.06).joy===0);
+  const end=plan.sample(plan.end);
+  near(end.hop,0);near(end.eyes,0);near(end.progress,1);
+  assert(end.feet.every(f=>f.support));
+  let previous;
+  for(let f=0;f<=Math.ceil(plan.end*120);f++){
+    const t=f/120,p=plan.sample(t);
+    assert.equal(p.palette.length,12*R.bones.length);
+    assert(p.palette.every(Number.isFinite));
+    assert(p.eyes>=0&&p.eyes<=1.000001&&p.joy<=p.eyes);
+    if(previous) {
+      assert(p.progress>=previous.progress-1e-8);
+      for(const [i,foot] of p.feet.entries()){
+        const last=previous.feet[i];
+        const dx=R.len(R.sub(last.ankle,foot.ankle));
+        if(foot.support&&last.support)near(dx,0);
+        assert(dx<.03,'discontinuous step at '+t);
+      }
+    }
+    for(const [i,foot] of p.feet.entries()){
+      near(R.len(R.sub(p.get(i?'Shoe.L':'Shoe.R').p,foot.ankle)),0);
+    }
+    previous=p;frames++;
+  }
+  assert.deepEqual(plan.sample(plan.apex).palette,at.palette,'scrubbing changed the pose');
+}
+assert.equal(R.bones.length,29);
+const clip=M.plan();
+checkPose(clip);
+for(const key of keys){
+  const shelf=map.shelves[key];
+  let plan;
+  for(const level of shelf.levels){
+    const target=D.locate(map,{type:key==='PC横'?'pcside':'normal',groupSort:key,
+      sectionSort:level.key[0]==='下'?2:1,levelKey:level.key.slice(-1)});
+    assert.equal(target.level,level);
+    if(!plan){
+      plan=M.plan(target.path,target.yaw,.225);
+      checkPose(plan);
+    }
+    near(R.len(R.sub(plan.sample(plan.end).center,target.path.at(-1))),0);
+    for(const aspect of [.43,.64,1,1.6,2.4]){
+      const high=D.performance(target,plan,plan.apex,aspect);
+      near(high.camera.yaw,target.yaw);near(high.actor,1);near(high.light,0);
+      const mat=D.projection(high.camera,aspect);
+      for(const {p:[x,y,z]} of high.pose.world){
+        assert(Math.abs(x*mat[0]+y*mat[4]+z*mat[8]+mat[12])<1);
+        assert(Math.abs(x*mat[1]+y*mat[5]+z*mat[9]+mat[13])<1);
+      }
+      const final=D.performance(target,plan,plan.land+2.04,aspect);
+      near(final.light,1);near(final.actor,0);
+      const destination=D.view(target,'row',aspect);
+      for(const name in destination)near(final.camera[name],destination[name]);
+    }
+    destinations++;
+  }
+}
+assert.equal(destinations,57);
+for (const levelKey of ['手前','2列目の奥','99','__unknown__']) {
+  const target = D.locate(map, {type:'pcside',levelKey});
+  assert.equal(target.level,null);
+  assert.equal(target.title,levelKey==='__unknown__' ? '段未登録' : '登録位置　'+levelKey);
+}
+const targets=keys.map(groupSort=>D.locate(map,{type:groupSort==='PC横'?'pcside':'normal',groupSort}));
+for(const a of targets){
+  const origin=M.plan(a.path,-.31,.3);
+  for(const b of targets){
+    if(a===b)continue;
+    for(const time of [origin.walkEnd*.65,origin.end]){
+      const p=origin.sample(time);
+      const next=D.redirect(b,p.center,targets);
+      assert.equal(next.key,b.key);
+      assert.deepEqual(next.path[0],p.center);
+      assert.deepEqual(next.path.at(-1),b.path.at(-1));
+      assert.ok(next.distance<=a.distance+b.distance+.01);
+      const plan=M.plan(next.path,-.31,.3,p.yaw);
+      const initial=plan.sample(0);
+      near(Math.cos(initial.yaw-p.yaw),1);
+      assert.ok(initial.palette.every(Number.isFinite));
+      near(R.len(R.sub(plan.sample(plan.end).center,b.path.at(-1))),0);
+    }
+  }
+}
+console.log('OK: 144 walking and stationary changes of destination.');
+console.log('OK:',frames,'poses, 9 routes, 57 rows, 5 aspect ratios, planted feet, gaze, jump, final camera.');
+// Check the exported clip independently of the browser skinning path.
+if(fromPreview && process.argv[3]){
+  const glb=fs.readFileSync(process.argv[3]);
+  assert.equal(glb.readUInt32LE(8),glb.length);
+  const len=glb.readUInt32LE(12);
+  const doc=JSON.parse(glb.toString('utf8',20,20+len));
+  const anim=doc.animations[0];
+  assert.equal(doc.skins[0].joints.length,R.bones.length);
+  const cel=anim.channels.filter(c=>c.target.path==='weights');
+  assert.equal(cel.length,8);
+  const states=cel.map(c=>{
+    const s=anim.samplers[c.sampler],a=doc.accessors[s.output];
+    assert.equal(s.interpolation,'STEP');
+    assert.equal(a.componentType,5126);
+    assert.equal(a.count,Math.ceil(clip.end*60)+1);
+    return new Float32Array(glb.buffer,glb.byteOffset+28+len+doc.bufferViews[a.bufferView].byteOffset,a.count);
+  });
+  for(let f=0;f<states[0].length;f++){
+    const p=clip.sample(f/60);
+    const visible=states.flatMap((values,i)=>values[f]?[doc.nodes[cel[i].target.node].name]:[]);
+    assert.equal(visible.length,p.eyes<.13?0:1);
+    if(visible.length)assert(visible[0].startsWith(p.joy?'Smile':'Blink'));
+    if(p.joy>.99)assert.deepEqual(visible,['Smile 4']);
+  }
+  console.log('OK: portable glTF clip, all',states[0].length,'frames and eight eyelid states.');
+}

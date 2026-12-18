@@ -201,7 +201,7 @@ function buildStaticIndex() {
       <label class="pwa-settings-row pwa-settings-toggle-row">
         <span>
           <span class="pwa-settings-row-title">司書の気配</span>
-          <span class="pwa-settings-row-note">おまかせや気分で本を開くと、司書がひとこと添えます</span>
+          <span class="pwa-settings-row-note">おまかせや気分で選んだ本にひとこと添え、立体図では棚まで案内します</span>
         </span>
         <input id="pwaLibrarianPresence" type="checkbox">
         <span class="pwa-mini-switch" aria-hidden="true"></span>
@@ -644,16 +644,46 @@ function writeLanternIcon(source, filePath, size) {
   writeRgbaPng(filePath, size, size, out);
 }
 
+// Only the loader and map controls are part of the shell. The room, optional
+// librarian, and WebGL module have their own immutable, on-demand URLs.
+function writeRoomGuide() {
+  const source = name => readUtf8('tools/room-guide/' + name);
+  const files = {};
+  const assets = path.join(docsDir, 'assets', 'room');
+  for (const part of ['shelves', 'librarian']) {
+    const matches = fs.readdirSync(assets).filter(name => name.startsWith(part + '.') && name.endsWith('.bin'));
+    if (matches.length !== 1) throw Error('Expected one room asset for ' + part);
+    const digest = crypto.createHash('sha256').update(fs.readFileSync(path.join(assets, matches[0]))).digest('hex');
+    if (matches[0] !== part + '.' + digest.slice(0,10) + '.bin') throw Error('Room asset hash mismatch');
+    files[part] = './assets/room/' + matches[0];
+  }
+  const code = ['rig','motion','directions','renderer','guide','directory']
+    .map(name => source(name + '.js')).join('\n;\n') +
+    '\nconst map = ' + JSON.stringify(JSON.parse(source('map.json'))) + ';\n' +
+    'export {map, LibraryRoomGuide as guide, directory};\n';
+  const filename = buildHashedAssetName('room-guide.js',code);
+  for (const old of fs.readdirSync(jsDir)) {
+    if (/^room-guide\.[0-9a-f]{10}\.js$/.test(old) && old !== filename) fs.unlinkSync(path.join(jsDir,old));
+  }
+  fs.writeFileSync(path.join(jsDir,filename),code);
+  files.code = './assets/js/' + filename;
+  return {
+    script: source('loader.js').replace('__ROOM_FILES__', JSON.stringify(files)),
+    css: source('guide.css') + '\n' + source('directory.css')
+  };
+}
+
 function main() {
   [docsDir, cssDir, jsDir, iconDir].forEach(ensureDir);
   prepareStaticAssetNames();
   writeStaticAssets();
-  fs.writeFileSync(path.join(cssDir, 'pwa.css'), readPage('pwa.css'));
+  const room = writeRoomGuide();
+  fs.writeFileSync(path.join(cssDir, 'pwa.css'), readPage('pwa.css') + '\n' + room.css);
   pwaCssAssetName = writeVersionedAsset(cssDir, 'pwa.css');
   tokensAssetName = writeVersionedAsset(cssDir, 'tokens.css');
   fs.writeFileSync(path.join(jsDir, 'gas-run-shim.js'), gasRunShimSource(gasEndpoint));
   gasRunShimAssetName = writeVersionedAsset(jsDir, 'gas-run-shim.js');
-  fs.writeFileSync(path.join(jsDir, 'pwa-client.js'), readPage('pwa-client.js'));
+  fs.writeFileSync(path.join(jsDir, 'pwa-client.js'), readPage('pwa-client.js') + '\n;' + room.script);
   pwaClientAssetName = writeVersionedAsset(jsDir, 'pwa-client.js');
   writeIcons();
   fs.writeFileSync(path.join(docsDir, 'index.html'), buildStaticIndex(), 'utf8');

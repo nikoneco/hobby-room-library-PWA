@@ -1,0 +1,53 @@
+.shelf-room-map-modal-header .room-load,
+.shelf-room-map-modal-header .room-view-switch,
+.shelf-room-map-content :is(.room-load,.room-view-switch) {
+  flex:none; appearance:none; min-height:42px; padding:7px 12px; margin:0 0 0 auto;
+  line-height:1.4; font-family:inherit; font-size:14px; font-weight:600;
+  border:1px solid var(--map-line); border-radius:9px; box-shadow:none;
+  background:var(--map-surface); color:var(--map-ink); cursor:pointer; white-space:nowrap;
+}
+.shelf-room-map-modal-header:has(.room-load,.room-view-switch) .shelf-room-map-modal-title-block {min-width:0}
+.room-map-directory > :is(.room-load,.room-view-switch) {float:right; margin-bottom:6px}
+.room-map-directory .room-map-directory-grid {clear:both}
+.shelf-room-map-modal-header .room-load::before {
+  content:""; display:inline-block; vertical-align:.1em; width:.5em; height:.5em;
+  margin-right:.6em; background:currentColor; transform:rotate(45deg);
+}
+body.pwa-shell .shelf-room-map-canvas.room-in-3d {
+  aspect-ratio:1.16;
+  background:radial-gradient(ellipse at 50% 42%,#415861,#20363c 65%,#11232c);
+  container-type:inline-size;
+}
+.room-in-3d > canvas {position:absolute; inset:0; width:100%; height:100%; pointer-events:none}
+.room-in-3d > .room-map-doujin {
+  left:55%!important; top:84%!important; width:0!important; height:0!important;
+}
+.room-in-3d > .room-map-doujin span,
+.room-in-3d > .room-map-entrance {
+  color:#fff0d5; background:#0e1e25db; border:1px solid #f5d99955;
+}
+.room-in-3d > .room-map-entrance {left:29%; bottom:5%}
+.shelf-room-map-canvas.room-in-3d button.room-map-shelf[data-room-key] {
+  left:var(--pin-u)!important; top:var(--pin-v)!important; translate:-50% -50%;
+  width:clamp(21px,7.1cqw,43px)!important; height:clamp(21px,7.1cqw,43px)!important;
+  background:none; border:0; box-shadow:none; border-radius:50%;
+  --map-pin-x:50%; --map-pin-y:50%;
+}
+.room-in-3d button.room-map-shelf::before {display:none}
+.room-in-3d button.room-map-shelf .room-map-pin {
+  min-width:clamp(19px,6cqw,31px); height:clamp(19px,6cqw,31px);
+  padding:0 4px; font-size:clamp(11px,3.3cqw,15px);
+  background:#162932; color:#ffebbe; border:1px solid #f3ce8c;
+  box-shadow:0 2px 6px #07121ecf; line-height:1;
+}
+.room-in-3d button.room-map-shelf:disabled .room-map-pin {color:#ced1cb; border-color:#8e938f}
+.room-in-3d button.room-map-shelf:not(:disabled):is([aria-pressed=true],.is-linked,:hover,.has-find-matches) .room-map-pin {
+  color:#16232a; background:#f3d392; border-color:#fff5df;
+}
+.room-in-3d button.room-map-shelf[aria-pressed=true] .room-map-pin {
+  outline:2px solid #ffdf9b; outline-offset:2px; z-index:2;
+}
+@media(max-width:420px) {
+  .shelf-room-map-modal-header:has(.room-view-switch,.room-load) {gap:7px;padding-inline:10px}
+  .shelf-room-map-modal-header :is(.room-view-switch,.room-load) {font-size:12px; padding:6px 8px}
+}
