@@ -79,6 +79,32 @@ for (const levelKey of ['手前','2列目の奥','99','__unknown__']) {
   assert.equal(target.title,levelKey==='__unknown__' ? '段未登録' : '登録位置　'+levelKey);
 }
 const targets=keys.map(groupSort=>D.locate(map,{type:groupSort==='PC横'?'pcside':'normal',groupSort}));
+// The shelf directory has its own projected pins and no row selected.
+// Both paths must leave that exact overview and finish on the same shelf.
+for (const shelf of targets) {
+  const walk = M.plan(shelf.path,shelf.yaw,.225);
+  for (const aspect of [1,1.16,1.6]) {
+    const overview = D.mapOverview(aspect);
+    const front = D.view(shelf,'shelf',aspect);
+    const guided = time => D.performance(shelf,walk,time,aspect,overview);
+    const solo = t => D.flight(shelf,t,aspect,overview);
+    for (const key of Object.keys(front)) {
+      near(guided(0).camera[key],overview[key]);
+      near(solo(0).camera[key],overview[key]);
+      near(guided(walk.land+1.34).camera[key],front[key]);
+      near(solo(1).camera[key],front[key]);
+    }
+    const arrival = guided(walk.apex);
+    near(arrival.actor,1);
+    near(arrival.camera.yaw,shelf.yaw);
+    near(arrival.camera.x,arrival.pose.center[0]);
+    near(arrival.camera.z,arrival.pose.center[2]);
+    near(guided(walk.land+1.34).light,1);
+    assert.ok(solo(.7).camera.span < overview.span);
+    assert.ok(solo(.7).camera.span > front.span);
+  }
+}
+console.log('OK: directory overview, moving camera, jump and front view with and without the guide.');
 for(const a of targets){
   const origin=M.plan(a.path,-.31,.3);
   for(const b of targets){

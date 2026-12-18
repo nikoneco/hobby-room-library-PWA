@@ -128,8 +128,8 @@ function setRoomMapDestination_(content, targetId, description, librarianPositio
     button.setAttribute('aria-pressed', String(Boolean(targetId && button.dataset.shelfTarget === targetId)));
   });
   const move = content.querySelector('.room-map-move');
-  if ((move.dataset.shelfTarget || '') !== (targetId || '') &&
-      !window.LibraryRoom?.select(content, targetId)) {
+  if (!window.LibraryRoom?.select(content, targetId) &&
+      (move.dataset.shelfTarget || '') !== (targetId || '')) {
     showRoomMapLibrarian_(content, targetId, librarianPosition);
   }
   move.dataset.shelfTarget = targetId || '';

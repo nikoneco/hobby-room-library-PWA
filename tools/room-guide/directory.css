@@ -19,6 +19,19 @@ body.pwa-shell .shelf-room-map-canvas.room-in-3d {
   container-type:inline-size;
 }
 .room-in-3d > canvas {position:absolute; inset:0; width:100%; height:100%; pointer-events:none}
+.room-in-3d.room-camera-near > :is(.room-map-doujin,.room-map-entrance,.room-map-shelf) {
+  visibility:hidden; pointer-events:none;
+}
+.room-in-3d > button.room-camera-view:not([hidden]) {
+  position:absolute; top:9px; left:9px; z-index:4; display:block;
+  min-height:40px; padding:7px 12px; margin:0;
+  font-family:inherit; font-size:14px; font-weight:600; line-height:1.3;
+  color:#ffebbe; background:#10232bf0; cursor:pointer;
+  border:1px solid #e7c88ca3; border-radius:9px; box-shadow:0 2px 5px #00101754;
+}
+.room-in-3d > button.room-camera-view::before {display:none}
+.room-in-3d > button.room-camera-view:focus-visible {outline:2px solid #fff4d9;outline-offset:2px}
+.shelf-room-map-canvas > button.room-camera-view[hidden] {display:none}
 .room-in-3d > .room-map-doujin {
   left:55%!important; top:84%!important; width:0!important; height:0!important;
 }

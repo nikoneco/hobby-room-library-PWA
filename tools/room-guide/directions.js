@@ -146,8 +146,12 @@ const LibraryDirections = (() => {
     return cam;
   }
 
-  function flight(target, t, aspect) {
-    const origin = view(target,'origin',aspect), room = view(target,'room',aspect);
+  function mapOverview(aspect) {
+    return {x:0, y:.99, z:0, pitch:.83, yaw:-.31, span:Math.max(4.98,5.36/aspect), cut:0};
+  }
+
+  function flight(target, t, aspect, origin = view(target,'origin',aspect)) {
+    const room = view(target,'room',aspect);
     const via = tween(origin,room,phase(t,.01,.53));
     const camera = tween(via,view(target,'shelf',aspect),phase(t,.32,.82));
     camera.cut = phase(t,.48,.74);
@@ -157,10 +161,9 @@ const LibraryDirections = (() => {
 
   // Hold the lens on the guide from the first turning step until the hem
   // settles. Only then pull focus from the guide to the shelf and row.
-  function performance(target,plan,time,aspect) {
+  function performance(target,plan,time,aspect,origin = view(target,'origin',aspect)) {
     const pose=plan.sample(time);
     const [x,,z]=pose.center;
-    const origin=view(target,'origin',aspect);
     const room=view(target,'room',aspect);
     const approach=phase(time,.10,plan.walkEnd*.83);
     const aerial=tween(origin,room,approach);
@@ -194,6 +197,6 @@ const LibraryDirections = (() => {
       -centerX*u, -centerY*v, 0, 1
     ]);
   }
-  return { locate, redirect, along, view, tween, flight, performance, projection, phase, ease, clamp, mix };
+  return { locate, redirect, along, view, mapOverview, tween, flight, performance, projection, phase, ease, clamp, mix };
 })();
 if (typeof module !== 'undefined') module.exports = LibraryDirections;
