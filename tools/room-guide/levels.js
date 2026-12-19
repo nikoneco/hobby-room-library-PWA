@@ -115,7 +115,7 @@ function roomLevels(host, frame, map, schedule) {
       button.append(cover,make('span','room-level-caption',title));
       button.onclick = () => {
         button.focus({preventScroll:true});
-        showPopup(row.books[index],index,row.books);
+        showPopup(row.books[index],index,row.books,null,{liftSource:button});
       };
       list.append(button);
       setupBookImageElement_(img,book,{track:false, loading:'lazy'});

@@ -359,6 +359,39 @@ function checkLevelDirectory() {
   assert.equal(total,57);
 }
 checkLevelDirectory();
+// A room row owns its own array. The shared lift must use the actual
+// clicked cover, even if the detail loader has since replaced the record.
+{
+  const map = require('./room-guide/map.json');
+  const D = require('./room-guide/directions');
+  const target = D.locate(map,{type:'normal',groupSort:4});
+  const books = ['A','B','C'].map(title => ({title,shelf:'④-上',location:'2'}));
+  const [group] = context.groupBooksByShelf_(books);
+  const host = createElement('div'), frame = createElement('div'), directory = createElement('div');
+  directory.className = 'room-map-directory';
+  host.append(frame,directory);
+  frame.parentElement = host;
+  let opened;
+  const source = require('node:fs').readFileSync(require.resolve('./room-guide/levels'),'utf8');
+  const levels = require('node:vm').runInNewContext(source+'\nroomLevels',{
+    document, LibraryDirections:D, getShelfBookVolumeLabel_:context.getShelfBookVolumeLabel_,
+    setupBookImageElement_(){}, showPopup(...args) { opened=args; }
+  })(host,frame,map,()=>{});
+  levels.layout(target,group,D.projection(D.view(target,'shelf',1),1),344,344);
+  frame.querySelectorAll('.room-level-target').find(el=>el.dataset.level==='上2').onclick();
+  const buttons = directory.querySelectorAll('.room-level-book');
+  buttons[1].onclick();
+  assert.equal(opened[0],books[1]);
+  assert.equal(opened[1],1);
+  assert.deepEqual([...opened[2]],books);
+  assert.equal(opened[4].liftSource,buttons[1]);
+  assert(opened[4].liftSource.querySelector('.room-level-image'));
+  const updated = {...books[2],detailLoaded:true};
+  opened[2][2]=updated;
+  buttons[2].onclick();
+  assert.equal(opened[0],updated);
+  assert.equal(opened[4].liftSource,buttons[2]);
+}
 require('./room-guide/check-motion');
 require('./room-guide/check-pointing');
 console.log('room guide checks ok: shelf-to-shelf routes, retargeting, motion, cleanup, fallback and ID navigation');
