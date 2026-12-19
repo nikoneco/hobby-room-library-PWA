@@ -132,19 +132,82 @@ if(fromPreview && process.argv[3]){
   assert.equal(glb.readUInt32LE(8),glb.length);
   const len=glb.readUInt32LE(12);
   const doc=JSON.parse(glb.toString('utf8',20,20+len));
+  if(doc.asset.generator==='Moonlight | Luna v13')checkLunaExport(doc,glb,28+len);
+  else checkLegacyClip(doc,glb,28+len);
+}
+
+// The v13 export uses sparse STEP scales to select one face at a time.
+// The only weights channel animates the fringe, not the eyelids.
+function checkLunaExport(doc,glb,bin){
+  const ids=doc.skins[0].joints;
+  assert.deepEqual(ids.map(id=>doc.nodes[id].name).sort(),R.bones.map(b=>b.name).sort());
+  const distal=doc.nodes[ids.find(id=>doc.nodes[id].name==='Index2.L')];
+  const marker=distal.children.map(id=>doc.nodes[id]).find(n=>n.name==='IndexTip.L');
+  assert.deepEqual(marker.translation,[0,0,-.0142]);
+  function floats(index,type){
+    const a=doc.accessors[index],v=doc.bufferViews[a.bufferView];
+    assert(!v.byteStride && !a.sparse && !v.buffer);
+    assert.equal(a.type,type);assert.equal(a.componentType,5126);
+    const offset=glb.byteOffset+bin+(v.byteOffset||0)+(a.byteOffset||0);
+    return new Float32Array(glb.buffer,offset,a.count*({SCALAR:1,VEC3:3,VEC4:4}[type]));
+  }
+  const clips={Okaeri:241,Journey:305,PointHigh:211,PointMid:211,PointLow:211};
+  for(const [name,count] of Object.entries(clips)){
+    const clip=doc.animations.find(a=>a.name===name);
+    assert(clip,'Missing '+name);
+    const channels=path=>clip.channels.filter(c=>c.target.path===path);
+    const track=c=>clip.samplers[c.sampler];
+    const node=c=>doc.nodes[c.target.node].name;
+    assert.deepEqual(channels('weights').map(node),['Fringe']);
+    const fringe=track(channels('weights')[0]);
+    assert.equal(floats(fringe.input,'SCALAR').length,count);
+    assert.equal(floats(fringe.output,'SCALAR').length,count);
+    const active=new Uint8Array(count), faces=channels('scale').filter(c=>node(c).startsWith('Gaze | '));
+    assert.equal(faces.length,72);
+    for(const c of faces){
+      const {input,output,interpolation}=track(c);
+      assert.equal(interpolation,'STEP');
+      const times=floats(input,'SCALAR'), values=floats(output,'VEC3');
+      assert.equal(values.length,3*times.length);
+      for(let f=0,i=0;f<count;f++){
+        while(i+1<times.length && times[i+1]*60<=f+1e-4)i++;
+        if(values[i*3]>.5)active[f]++;
+      }
+    }
+    assert(active.every(n=>n===1),name+' must show exactly one face on every frame');
+    if(!name.startsWith('Point'))continue;
+    for(const bone of R.bones.slice(29)){
+      const c=channels('rotation').find(c=>node(c)===bone.name);
+      assert(c,name+' lacks '+bone.name);
+      const times=floats(track(c).input,'SCALAR'), q=floats(track(c).output,'VEC4');
+      assert.equal(times.length,count);assert.equal(q.length,count*4);
+      for(let f=0;f<count;f++){
+        near(times[f]*60,f,1e-4);
+        near(Math.hypot(...q.subarray(f*4,f*4+4)),1,1e-5);
+      }
+    }
+  }
+  console.log('OK: Luna v13 GLB, five clips, face visibility, 17 arm joints and IndexTip.L.');
+}
+
+function checkLegacyClip(doc,glb,bin){
   const anim=doc.animations[0];
-  assert.equal(doc.skins[0].joints.length,R.bones.length);
+  assert.equal(doc.skins[0].joints.length,29);
+  // v07 predates the quicker approach to a shelf. Align the landing
+  // before comparing the eyelids, keeping the original 60 Hz timing.
+  const frames=Math.ceil(clip.end*60)+1;
+  const count=anim.name==='Luna · guide and hop'?305:frames;
   const cel=anim.channels.filter(c=>c.target.path==='weights');
   assert.equal(cel.length,8);
   const states=cel.map(c=>{
     const s=anim.samplers[c.sampler],a=doc.accessors[s.output];
     assert.equal(s.interpolation,'STEP');
     assert.equal(a.componentType,5126);
-    assert.equal(a.count,Math.ceil(clip.end*60)+1);
-    return new Float32Array(glb.buffer,glb.byteOffset+28+len+doc.bufferViews[a.bufferView].byteOffset,a.count);
+    assert.equal(a.count,count);
+    return new Float32Array(glb.buffer,glb.byteOffset+bin+doc.bufferViews[a.bufferView].byteOffset,a.count);
   });
   for(let f=0;f<states[0].length;f++){
-    const p=clip.sample(f/60);
+    const p=clip.sample(Math.max(0,f-(count-frames))/60);
     const visible=states.flatMap((values,i)=>values[f]?[doc.nodes[cel[i].target.node].name]:[]);
     assert.equal(visible.length,p.eyes<.13?0:1);
     if(visible.length)assert(visible[0].startsWith(p.joy?'Smile':'Blink'));
