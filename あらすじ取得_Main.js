@@ -32,6 +32,9 @@ const SYNOPSIS_FETCH_CONFIG = {
   FETCH_RETRY_COUNT: 3,
   FETCH_RETRY_BASE_SLEEP_MS: 500,
   FETCH_429_RETRY_MAX_WAIT_MS: 10000,
+  IMPORT_BOOK_MS: 140000,
+  IMPORT_HANMOTO_SECONDS: 50,
+  IMPORT_API_SECONDS: 12,
   MAX_RAW_LENGTH: 3000,
   MAX_EXECUTION_MS: 270000,
   USER_AGENT: 'Mozilla/5.0 (compatible; ShumiRoomLibraryBot/1.0; +GoogleAppsScript)',
@@ -152,6 +155,7 @@ function clearAllSynopsisRawAndSource_() {
  * @returns {Object} 実行結果
  */
 function batchFetchSynopsisRawByLimit_(limit, slice) {
+  const stageStart = Date.now();
   const sheet = getSheet(CONFIG.SHEETS.MAIN);
   ensureSynopsisColumns_(sheet);
 
@@ -166,6 +170,10 @@ function batchFetchSynopsisRawByLimit_(limit, slice) {
   const rowCount = last - 1;
   const rows = sheet.getRange(2, 1, rowCount, CONFIG.COL.MAX).getDisplayValues();
   const formulas = sheet.getRange(2, CONFIG.COL.SUMMARY, rowCount, 2).getFormulas();
+  // fetchAll exposes only the duration of the group. Sample one serial lookup
+  // on the first actual lookup, even if an earlier slice only saw manual rows.
+  const times = { operation: 'synopsisSheetTiming', readMs: Date.now() - stageStart,
+    checkMs: 0, writeMs: 0, sleepMs: 0 };
 
   let processed = 0;
   let success = 0;
@@ -211,7 +219,8 @@ function batchFetchSynopsisRawByLimit_(limit, slice) {
       nextSource = SYNOPSIS_SOURCE.SKIPPED;
     } else {
       try {
-        const result = fetchSynopsisFromSources_(isbn, !!slice);
+        const result = fetchSynopsisFromSources_(isbn, !!slice, !!slice && !slice.synopsisSampled);
+        if (slice) slice.synopsisSampled = true;
         if (result && result.raw && result.source) {
           raw = result.raw;
           nextSource = result.source;
@@ -219,7 +228,7 @@ function batchFetchSynopsisRawByLimit_(limit, slice) {
           nextSource = SYNOPSIS_SOURCE.NOT_FOUND;
         }
       } catch (e) {
-        console.error(`batchFetchSynopsisRaw row=${rowNumber} isbn=${isbn}:`, e);
+        console.error('Synopsis lookup failed at row', rowNumber);
         if (slice) {
           error++;
           deferFailedImportFetch_(slice);
@@ -230,20 +239,30 @@ function batchFetchSynopsisRawByLimit_(limit, slice) {
       }
     }
 
-    if (!canWriteImportRow_(sheet, rowNumber, row, CONFIG.COL.SUMMARY, 2)) {
+    const checkAt = Date.now();
+    const writable = canWriteImportRow_(sheet, rowNumber, row, CONFIG.COL.SUMMARY, 2);
+    times.checkMs += Date.now() - checkAt;
+    if (!writable) {
       skippedChanged++;
     } else {
+      const writeAt = Date.now();
       writeSynopsisResult_(sheet, rowNumber, raw, nextSource, failure);
+      times.writeMs += Date.now() - writeAt;
       if (nextSource === SYNOPSIS_SOURCE.MANUAL) manualProtected++;
       else if (nextSource === SYNOPSIS_SOURCE.SKIPPED) skipped++;
       else if (nextSource === SYNOPSIS_SOURCE.ERROR) error++;
       else if (nextSource === SYNOPSIS_SOURCE.NOT_FOUND) notFound++;
       else success++;
     }
+    const sleepAt = Date.now();
     Utilities.sleep(summary || !isbn ? 50 : SYNOPSIS_FETCH_CONFIG.SLEEP_MS);
+    times.sleepMs += Date.now() - sleepAt;
   }
 
+  const flushAt = Date.now();
   SpreadsheetApp.flush();
+  times.writeMs += Date.now() - flushAt;
+  if (slice) console.log(JSON.stringify(Object.assign(times, { processed, ms: Date.now() - stageStart })));
 
   const result = buildSynopsisBatchResult_(processed, success, notFound, skipped, error, manualProtected, skippedChanged);
   if (slice) return result;
@@ -396,11 +415,11 @@ function normalizeSynopsisSourceValue_(value) {
  * @param {*} isbn
  * @returns {{raw: string, source: string}|null}
  */
-function fetchSynopsisFromSources_(isbn, automatic) {
+function fetchSynopsisFromSources_(isbn, automatic, sample) {
   const safeIsbn = normalizeIsbn_(isbn);
   if (!safeIsbn) return null;
 
-  const best = chooseBestSynopsisFromAllSources_(safeIsbn, automatic);
+  const best = chooseBestSynopsisFromAllSources_(safeIsbn, automatic, sample);
   if (!best || !best.raw || !best.source) return null;
 
   return {
@@ -414,7 +433,8 @@ function fetchSynopsisFromSources_(isbn, automatic) {
  * @param {string} safeIsbn
  * @returns {{raw: string, source: string, score: number}|null}
  */
-function chooseBestSynopsisFromAllSources_(safeIsbn, automatic) {
+function chooseBestSynopsisFromAllSources_(safeIsbn, automatic, sample) {
+  if (automatic) return chooseImportSynopsis_(safeIsbn, sample);
   const records = [];
   const sources = [
     [SYNOPSIS_SOURCE.HANMOTO, fetchSynopsisCandidateListFromHanmoto_],
@@ -422,13 +442,100 @@ function chooseBestSynopsisFromAllSources_(safeIsbn, automatic) {
     [SYNOPSIS_SOURCE.OPENBD, fetchSynopsisCandidateListFromOpenBD_],
     [SYNOPSIS_SOURCE.GOOGLE, fetchSynopsisCandidateListFromGoogleBooks_]
   ];
-  let answered = false;
   for (const [source, fetchCandidates] of sources) {
-    const ok = appendSynopsisCandidateRecords_(records, source, () => fetchCandidates(safeIsbn, automatic));
-    if (ok) answered = true;
+    appendSynopsisCandidateRecords_(records, source, () => fetchCandidates(safeIsbn, false));
   }
-  if (automatic && !answered) throw new Error('No synopsis provider responded successfully.');
   return chooseBestSynopsisCandidateRecord_(records);
+}
+
+// Parallelism is limited to different providers for ONE book. Always score in
+// the original order, independently of network completion order.
+function chooseImportSynopsis_(isbn, sample) {
+  const start = Date.now();
+  const profile = { operation: 'synopsisSources', mode: 'serial', batchMs: null, sources: {} };
+  const sources = [
+    { name: SYNOPSIS_SOURCE.HANMOTO, url: hanmotoSynopsisUrl_(normalizeIsbn13ForImage_(isbn) || isbn),
+      parse: res => hanmotoSynopsisCandidates_(readSynopsisText_(res, true)) }
+  ];
+  let credentials;
+  try { credentials = getRakutenBooksApiCredentials_(); } catch (_) { /* Other providers can still answer. */ }
+  if (credentials) {
+    sources.push({ name: SYNOPSIS_SOURCE.RAKUTEN, url: buildRakutenBooksSearchUrl_(isbn, credentials),
+      rakuten: true, parse: res => rakutenSynopsisCandidates_(readRakutenBooksResponse_(res), isbn) });
+  } else {
+    profile.sources[SYNOPSIS_SOURCE.RAKUTEN] = { skipped: true };
+  }
+  sources.push(
+    { name: SYNOPSIS_SOURCE.OPENBD, url: openBdSynopsisUrl_(isbn),
+      parse: res => openBdSynopsisCandidates_(readSynopsisJson_(res, true)) },
+    { name: SYNOPSIS_SOURCE.GOOGLE, url: googleSynopsisUrl_(isbn),
+      parse: res => googleSynopsisCandidates_(readSynopsisJson_(res, true), isbn) }
+  );
+  for (const src of sources) {
+    src.options = src.rakuten ? buildRakutenBooksFetchOptions_() : buildFetchOptions_();
+    src.seconds = src.name === SYNOPSIS_SOURCE.HANMOTO
+      ? SYNOPSIS_FETCH_CONFIG.IMPORT_HANMOTO_SECONDS : SYNOPSIS_FETCH_CONFIG.IMPORT_API_SECONDS;
+  }
+  let responses;
+  if (!sample && typeof UrlFetchApp.fetchAll === 'function') {
+    const at = Date.now();
+    try {
+      const batch = UrlFetchApp.fetchAll(sources.map(src =>
+        Object.assign({ url: src.url, timeoutSeconds: src.seconds }, src.options)));
+      if (batch.length !== sources.length || !sources.every((_, i) =>
+        batch[i] && typeof batch[i].getResponseCode === 'function')) throw new Error('Incomplete batch');
+      responses = batch;
+      profile.mode = 'parallel';
+    } catch (_) {
+      // No usable response mapping. Retry individually, never log request URLs.
+      profile.mode = 'fallback';
+    }
+    profile.batchMs = Date.now() - at;
+  }
+
+  const records = [];
+  let answered = false;
+  let exhausted = false;
+  // Reserve a turn for every provider even after a batch timeout. Retries
+  // share that provider's allowance. 50s batch + 50s HTML + 3 x 12s API.
+  const deadline = start + SYNOPSIS_FETCH_CONFIG.IMPORT_BOOK_MS;
+  for (let i = 0; i < sources.length; i++) {
+    const src = sources[i];
+    const first = responses && responses[i];
+    const metric = { http: null, fetchMs: null, parseMs: 0 };
+    profile.sources[src.name] = metric;
+    const at = Date.now();
+    let response;
+    try {
+      if (first) metric.batchHttp = first.getResponseCode();
+      response = fetchUrlWithRetry_(src.url, src.options, null, src.rakuten, {
+        first, deadline: Math.min(deadline, at + src.seconds * 1000)
+      });
+      metric.http = response.getResponseCode();
+    } catch (_) {
+      metric.failed = true;
+      if (Date.now() >= deadline - 1000) exhausted = true;
+    } finally {
+      if (!first) metric.fetchMs = Date.now() - at;
+      else if (metric.batchHttp === 429 && src.rakuten) metric.retryMs = Date.now() - at;
+    }
+    if (!response) continue;
+    const parseAt = Date.now();
+    const ok = appendSynopsisCandidateRecords_(records, src.name, () => src.parse(response));
+    metric.parseMs = Date.now() - parseAt;
+    if (ok) answered = true;
+    else metric.failed = true;
+  }
+  const rankAt = Date.now();
+  const best = chooseBestSynopsisCandidateRecord_(records);
+  profile.scoreMs = Date.now() - rankAt;
+  profile.ms = Date.now() - start;
+  profile.selected = best ? best.source : null;
+  profile.exhausted = exhausted;
+  console.log(JSON.stringify(profile));
+  if (exhausted && !best) throw new Error('No synopsis provider supplied content before the deadline.');
+  if (!answered) throw new Error('No synopsis provider responded successfully.');
+  return best;
 }
 
 /**
@@ -446,7 +553,8 @@ function appendSynopsisCandidateRecords_(records, source, producer) {
     });
     return Array.isArray(candidates);
   } catch (e) {
-    console.error(`appendSynopsisCandidateRecords_ ${source}:`, e);
+    // Transport exceptions can contain a URL with the provider's credentials.
+    console.error('Synopsis provider unavailable', source);
     return false;
   }
 }
@@ -598,8 +706,15 @@ function fetchSynopsisCandidateListFromOpenBD_(isbn, automatic) {
   const safeIsbn = normalizeIsbn_(isbn);
   if (!safeIsbn) return [];
 
-  const url = `https://api.openbd.jp/v1/get?isbn=${encodeURIComponent(safeIsbn)}`;
-  const json = fetchJson_(url, automatic);
+  const json = fetchJson_(openBdSynopsisUrl_(safeIsbn), automatic);
+  return openBdSynopsisCandidates_(json);
+}
+
+function openBdSynopsisUrl_(isbn) {
+  return `https://api.openbd.jp/v1/get?isbn=${encodeURIComponent(isbn)}`;
+}
+
+function openBdSynopsisCandidates_(json) {
   const item = Array.isArray(json) ? json[0] : null;
   if (!item) return [];
 
@@ -651,8 +766,14 @@ function fetchSynopsisCandidateListFromHanmoto_(isbn, automatic) {
   const safeIsbn = normalizeIsbn13ForImage_(isbn) || normalizeIsbn_(isbn);
   if (!safeIsbn) return [];
 
-  const url = `https://www.hanmoto.com/bd/isbn/${encodeURIComponent(safeIsbn)}`;
-  const html = fetchText_(url, automatic);
+  return hanmotoSynopsisCandidates_(fetchText_(hanmotoSynopsisUrl_(safeIsbn), automatic));
+}
+
+function hanmotoSynopsisUrl_(isbn) {
+  return `https://www.hanmoto.com/bd/isbn/${encodeURIComponent(isbn)}`;
+}
+
+function hanmotoSynopsisCandidates_(html) {
   if (!html) return [];
 
   const candidates = [];
@@ -699,7 +820,10 @@ function fetchSynopsisCandidateListFromRakutenBooks_(isbn, automatic) {
   if (!credentials) return automatic ? null : [];
 
   const url = buildRakutenBooksSearchUrl_(safeIsbn, credentials);
-  const json = fetchRakutenBooksJson_(url);
+  return rakutenSynopsisCandidates_(fetchRakutenBooksJson_(url), safeIsbn);
+}
+
+function rakutenSynopsisCandidates_(json, safeIsbn) {
   const items = json && Array.isArray(json.Items) ? json.Items : [];
   if (!items.length) return [];
 
@@ -754,6 +878,10 @@ function buildRakutenBooksSearchUrl_(safeIsbn, credentials) {
  */
 function fetchRakutenBooksJson_(url) {
   const res = fetchUrlWithRetry_(url, buildRakutenBooksFetchOptions_(), null, true);
+  return readRakutenBooksResponse_(res);
+}
+
+function readRakutenBooksResponse_(res) {
   const code = res.getResponseCode();
   const text = res.getContentText('UTF-8');
 
@@ -904,8 +1032,14 @@ function fetchSynopsisCandidateListFromGoogleBooks_(isbn, automatic) {
   const safeIsbn = normalizeIsbn_(isbn);
   if (!safeIsbn) return [];
 
-  const url = `https://www.googleapis.com/books/v1/volumes?q=ISBN:${encodeURIComponent(safeIsbn)}&maxResults=3&langRestrict=ja`;
-  const json = fetchJson_(url, automatic);
+  return googleSynopsisCandidates_(fetchJson_(googleSynopsisUrl_(safeIsbn), automatic), safeIsbn);
+}
+
+function googleSynopsisUrl_(isbn) {
+  return `https://www.googleapis.com/books/v1/volumes?q=ISBN:${encodeURIComponent(isbn)}&maxResults=3&langRestrict=ja`;
+}
+
+function googleSynopsisCandidates_(json, safeIsbn) {
   const items = json && Array.isArray(json.items) ? json.items : [];
   if (!items.length) return [];
 
@@ -964,9 +1098,10 @@ function getRetryAfterDelayMs_(response) {
  * @param {Object=} options
  * @param {number=} retryCount
  * @param {boolean=} retryHttp429
+ * @param {{first: Object, deadline: number}=} importFetch
  * @returns {GoogleAppsScript.URL_Fetch.HTTPResponse}
  */
-function fetchUrlWithRetry_(url, options, retryCount, retryHttp429) {
+function fetchUrlWithRetry_(url, options, retryCount, retryHttp429, importFetch) {
   const max = Math.max(1, Number(retryCount || SYNOPSIS_FETCH_CONFIG.FETCH_RETRY_COUNT || 3));
   const baseSleep = Math.max(0, Number(SYNOPSIS_FETCH_CONFIG.FETCH_RETRY_BASE_SLEEP_MS || 500));
   const retry429 = retryHttp429 === true;
@@ -974,15 +1109,22 @@ function fetchUrlWithRetry_(url, options, retryCount, retryHttp429) {
   const max429WaitMs = getRakutenBooks429RetryMaxWaitMs_();
 
   let total429WaitMs = 0;
-  let lastError = null;
 
   for (let i = 0; i < max; i++) {
     let response;
     try {
-      response = UrlFetchApp.fetch(url, options || {});
-    } catch (e) {
-      lastError = e;
-      if (i >= max - 1) break;
+      if (importFetch && i === 0 && importFetch.first) {
+        // A batch response is attempt 1, including Rakuten's Retry-After.
+        response = importFetch.first;
+      } else if (importFetch) {
+        const seconds = Math.floor((importFetch.deadline - Date.now()) / 1000);
+        if (seconds < 1) break;
+        response = UrlFetchApp.fetch(url, Object.assign({}, options, { timeoutSeconds: seconds }));
+      } else {
+        response = UrlFetchApp.fetch(url, options || {});
+      }
+    } catch (_) {
+      if (i >= max - 1 || (importFetch && Date.now() + baseSleep * (i + 1) + 1000 > importFetch.deadline)) break;
       Utilities.sleep(baseSleep * (i + 1));
       continue;
     }
@@ -1001,7 +1143,8 @@ function fetchUrlWithRetry_(url, options, retryCount, retryHttp429) {
 
     // Keep this invocation bounded. If Retry-After cannot be honored here,
     // return the 429 response so the existing caller records a retryable failure.
-    if (!Number.isFinite(waitMs) || waitMs > remainingWaitMs) return response;
+    if (!Number.isFinite(waitMs) || waitMs > remainingWaitMs ||
+        (importFetch && Date.now() + waitMs + 1000 > importFetch.deadline)) return response;
     if (waitMs > 0) {
       Utilities.sleep(waitMs);
       total429WaitMs += waitMs;
@@ -1014,7 +1157,8 @@ function fetchUrlWithRetry_(url, options, retryCount, retryHttp429) {
     }
   }
 
-  throw lastError || new Error('fetchUrlWithRetry_: unknown error');
+  // The original transport error may contain the entire authenticated URL.
+  throw new Error('Book provider request failed.');
 }
 
 /**
@@ -1023,15 +1167,12 @@ function fetchUrlWithRetry_(url, options, retryCount, retryHttp429) {
  * @returns {*|null}
  */
 function fetchJson_(url, automatic) {
-  const res = fetchUrlWithRetry_(url, buildFetchOptions_());
-  const code = res.getResponseCode();
-  checkImportProviderStatus_(code, automatic);
-  if (code < 200 || code >= 300) return null;
+  return readSynopsisJson_(fetchUrlWithRetry_(url, buildFetchOptions_()), automatic);
+}
 
-  const text = res.getContentText('UTF-8');
-  if (!text) return null;
-
-  return JSON.parse(text);
+function readSynopsisJson_(res, automatic) {
+  const text = readSynopsisText_(res, automatic);
+  return text ? JSON.parse(text) : null;
 }
 
 /**
@@ -1040,7 +1181,10 @@ function fetchJson_(url, automatic) {
  * @returns {string|null}
  */
 function fetchText_(url, automatic) {
-  const res = fetchUrlWithRetry_(url, buildFetchOptions_());
+  return readSynopsisText_(fetchUrlWithRetry_(url, buildFetchOptions_()), automatic);
+}
+
+function readSynopsisText_(res, automatic) {
   const code = res.getResponseCode();
   checkImportProviderStatus_(code, automatic);
   if (code < 200 || code >= 300) return null;

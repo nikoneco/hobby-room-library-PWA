@@ -423,7 +423,7 @@ function handleInstalledLibraryEdit_(e) {
   return processLibraryEditQueue_(spreadsheet);
 }
 
-function ensureLibraryEditRetry_() {
+function ensureLibraryEditRetry_(importDelayMs) {
   const importPending = hasPendingNewBookImport_();
   if (!importPending &&
       !readLibraryEditQueue_().some(record => Number(record.data.attempts || 0) < LIBRARY_EDIT_CONFIG_.MAX_RETRIES)) return false;
@@ -433,8 +433,10 @@ function ensureLibraryEditRetry_() {
     const existing = ScriptApp.getProjectTriggers().some(trigger =>
       trigger.getHandlerFunction() === LIBRARY_EDIT_CONFIG_.RETRY_HANDLER);
     if (existing) return false;
+    const delay = importPending && importDelayMs > LIBRARY_EDIT_CONFIG_.RETRY_MS
+      ? importDelayMs : LIBRARY_EDIT_CONFIG_.RETRY_MS;
     ScriptApp.newTrigger(LIBRARY_EDIT_CONFIG_.RETRY_HANDLER)
-      .timeBased().after(LIBRARY_EDIT_CONFIG_.RETRY_MS).create();
+      .timeBased().after(delay).create();
     return true;
   } catch (error) {
     if (!importPending) throw error;
@@ -452,7 +454,8 @@ function retryLibraryEdits_(e) {
     trigger.getHandlerFunction() === LIBRARY_EDIT_CONFIG_.RETRY_HANDLER &&
     String(trigger.getUniqueId()) === String(e.triggerUid)).forEach(trigger => ScriptApp.deleteTrigger(trigger));
   const records = readLibraryEditQueue_();
-  const importPending = hasPendingNewBookImport_();
+  const request = readPendingNewBookImport_();
+  const importPending = hasPendingNewBookImport_(request);
   if (!importPending && !records.some(record => Number(record.data.attempts || 0) < LIBRARY_EDIT_CONFIG_.MAX_RETRIES)) return { pending: records.length };
   const source = PropertiesService.getScriptProperties().getProperty(LIBRARY_EDIT_CONFIG_.SOURCE_PROPERTY);
   if (!source) throw new Error('Library edit source has not been configured.');
@@ -462,7 +465,9 @@ function retryLibraryEdits_(e) {
   if (!spreadsheet || spreadsheet.getId() !== source) {
     throw new Error('Library edit retry does not match the saved bound spreadsheet.');
   }
-  ensureLibraryEditRetry_();
+  // Arm the watchdog before work, including a hard timeout. Only a slow
+  // import continuation needs more than the normal one-minute head start.
+  ensureLibraryEditRetry_(importPending && newBookImportWatchdogMs_(request));
   try {
     if (importPending) return withLibraryEditSpreadsheet_(spreadsheet, () => processPendingNewBookImport_(spreadsheet));
     return processLibraryEditQueue_(spreadsheet, true);

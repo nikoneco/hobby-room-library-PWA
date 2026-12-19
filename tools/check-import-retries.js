@@ -559,4 +559,57 @@ test('fetched synopsis text keeps formula escaping', () => {
   assert.equal(f.value(0, 'SUMMARY'), "'=1+1");
 });
 
+test('provider transport errors cannot expose credentials to import diagnostics', () => {
+  for (const stage of ['yomi', 'kobo']) {
+    const f = fixture([pending()]);
+    f.state.response = url => new Error('Unavailable ' + url);
+    assert.equal(f[stage](1).error, 1);
+    assert.doesNotMatch(JSON.stringify(f.state.logs.map(parts => parts.map(String))), /fixture-app|fixture-access/);
+  }
+});
+
+test('one timing sample per synopsis pass and no stale writes across a resume', () => {
+  const ids = [1, 2, 3].map(n => '00000000-0000-4000-8000-' + String(n).padStart(12, '0'));
+  const f = fixture(ids.map(BOOK_UUID => ({ TITLE: '計測用の本', ISBN: isbn, BOOK_UUID })));
+  const { context: c, state } = f;
+  c.normalizeBookUuid_ = id => id;
+  c.isValidBookUuid_ = id => ids.includes(id);
+  const response = url => url.includes('openbd.jp') ? ok([{ summary: {
+    content: '書庫で見つけた古い本の謎を二人の少年が解いていく、夏休みの冒険の物語。'
+  } }]) : { status: 503, body: '' };
+  state.response = url => { state.now += 50; return response(url); };
+  c.Utilities.sleep = ms => { state.now += ms; };
+  let batches = 0;
+  c.UrlFetchApp.fetchAll = requests => {
+    if (++batches === 1) f.rows[1][f.col.SUMMARY - 1] = '編集中';
+    state.now += 100;
+    return requests.map(({ url }) => ({
+      getResponseCode: () => response(url).status,
+      getContentText: () => response(url).body
+    }));
+  };
+  const first = { after: '', remaining: 2, deadline: state.now + 60000, started: false };
+  const result = c.batchFetchSynopsisRawByLimit_(2, first);
+  assert.equal(result.success, 1);
+  assert.equal(result.skippedChanged, 1);
+  assert.equal(f.value(1, 'SUMMARY'), '編集中');
+  assert.equal(f.value(1, 'SUMMARY_SOURCE'), '');
+  assert.equal(first.after, ids[1]);
+  assert.equal(first.synopsisSampled, true);
+  const resumed = { after: first.after, synopsisSampled: first.synopsisSampled, remaining: 2, deadline: state.now + 60000, started: false };
+  assert.equal(c.batchFetchSynopsisRawByLimit_(2, resumed).success, 1);
+  assert.equal(state.requests.length, 4);
+  assert.equal(batches, 2);
+  const logs = state.logs.filter(([s]) => s.startsWith('{')).map(([s]) => JSON.parse(s));
+  const calls = logs.filter(r => r.operation === 'synopsisSources');
+  assert.deepEqual(calls.map(r => r.mode), ['serial', 'parallel', 'parallel']);
+  assert.equal(calls[0].sources.Hanmoto.fetchMs, 50);
+  assert.equal(calls[1].sources.Hanmoto.fetchMs, null);
+  assert.equal(calls[1].batchMs, 100);
+  assert.equal(calls[2].selected, 'OpenBD');
+  assert.deepEqual(logs.filter(r => r.operation === 'synopsisSheetTiming').map(r => r.sleepMs), [700, 350]);
+  assert.doesNotMatch(JSON.stringify(state.logs), /9784098501809|計測用の本|fixture-access|編集中/);
+});
+
 console.log(`Import retry checks passed (${cases} cases).`);
+require('./check-synopsis-fetch.js');

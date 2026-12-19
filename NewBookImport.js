@@ -4,7 +4,9 @@ const NEW_BOOK_IMPORT_CONFIG = {
   DEFAULT_LIMIT: 20,
   TEST_LIMIT: 5,
   LOCK_WAIT_MS: 10000,
-  SLICE_MS: 45000,
+  MANUAL_SLICE_MS: 45000,
+  AUTO_SLICE_MS: 120000,
+  WATCHDOG_MARGIN_MS: 5000,
   PENDING_PROPERTY: 'newBookImport.pending.v1',
   MAX_QUEUED_ATTEMPTS: 3,
   YOMIGANA_CURSOR_PREFIX: 'newBookImport.yomiganaNextRow.'
@@ -119,9 +121,21 @@ function readPendingNewBookImport_() {
   return request;
 }
 
-function hasPendingNewBookImport_() {
-  const request = readPendingNewBookImport_();
+function hasPendingNewBookImport_(request = readPendingNewBookImport_()) {
   return Boolean(request && request.attempts < NEW_BOOK_IMPORT_CONFIG.MAX_QUEUED_ATTEMPTS);
+}
+
+// The timer is armed before starting work. Estimate how many lookups fit in
+// the next slice so a fast batch or a single very slow book need not wait
+// two full minutes. Missing estimates and retry attempts use the normal delay.
+function newBookImportWatchdogMs_(request) {
+  const ms = request.meanCandidateMs;
+  if (request.attempts || !Number.isFinite(ms) || ms <= 0) return 0;
+  const budget = NEW_BOOK_IMPORT_CONFIG.AUTO_SLICE_MS;
+  const count = Math.max(1, Math.min(request.limit, Math.floor(budget / ms)));
+  // Don't add delay when the longer budget buys no additional candidates.
+  if (count <= Math.ceil(NEW_BOOK_IMPORT_CONFIG.MANUAL_SLICE_MS / ms)) return 0;
+  return Math.min(budget, Math.ceil(ms * count) + NEW_BOOK_IMPORT_CONFIG.WATCHDOG_MARGIN_MS);
 }
 
 function notifyQueuedNewBookImport_(spreadsheet) {
@@ -178,7 +192,7 @@ function processPendingNewBookImport_(spreadsheet, confirmedId) {
       // the same request in the gap between the final write and queue cleanup.
       const current = readPendingNewBookImport_();
       if (current && current.id === request.id) properties.deleteProperty(NEW_BOOK_IMPORT_CONFIG.PENDING_PROPERTY);
-    });
+    }, !confirmedId);
   } catch (error) {
     const current = readPendingNewBookImport_();
     if (current && current.id === request.id) {
@@ -206,7 +220,7 @@ function processPendingNewBookImport_(spreadsheet, confirmedId) {
   return result;
 }
 
-function enrichNewBooksAfterImportByLimit_(limit, beforeRun, onComplete) {
+function enrichNewBooksAfterImportByLimit_(limit, beforeRun, onComplete, automatic) {
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(NEW_BOOK_IMPORT_CONFIG.LOCK_WAIT_MS)) {
     console.log(JSON.stringify({ operation: 'newBookImport', busy: true }));
@@ -235,7 +249,7 @@ function enrichNewBooksAfterImportByLimit_(limit, beforeRun, onComplete) {
     // Requests confirmed before the upgrade keep their original one-batch
     // scope, as does the editor-only test function.
     if (request && request.stage !== undefined) {
-      const slice = runNewBookImportSlice_(sheet, request);
+      const slice = runNewBookImportSlice_(sheet, request, automatic);
       SpreadsheetApp.flush();
       clearLibrarySearchCache_();
       mayHaveWrites = false;
@@ -323,11 +337,17 @@ function newBookImportRows_(rows, slice, startIndex) {
 
 function acceptImportCandidate_(slice, row) {
   if (!slice) return true;
-  if (slice.remaining <= 0 || (slice.started && Date.now() >= slice.deadline)) {
+  // Leave time to finish a slow lookup before the next watchdog wakes up.
+  // This is a soft deadline: never interrupt an in-flight lookup or its write.
+  const now = Date.now();
+  const started = slice.lastStart !== null;
+  const expected = slice.automatic && started ? now - slice.lastStart : 0;
+  const left = slice.deadline - now;
+  if (slice.remaining <= 0 || (started && (left <= 0 || expected > left))) {
     slice.more = true;
     return false;
   }
-  slice.started = true;
+  slice.lastStart = now;
   slice.remaining--;
   slice.previous = slice.after;
   slice.after = normalizeBookUuid_(row[CONFIG.COL.BOOK_UUID - 1]);
@@ -348,9 +368,14 @@ function deferFailedImportFetch_(slice) {
   slice.after = slice.previous;
 }
 
-function runNewBookImportSlice_(sheet, request) {
+function runNewBookImportSlice_(sheet, request, automatic) {
   const started = Date.now();
-  const slice = { deadline: started + NEW_BOOK_IMPORT_CONFIG.SLICE_MS, started: false,
+  // beforeRun has already charged this attempt. A failed or interrupted
+  // execution gets the shorter window on retry, leaving room for slow I/O.
+  const extended = automatic && request.attempts === 1;
+  const budget = extended ? NEW_BOOK_IMPORT_CONFIG.AUTO_SLICE_MS : NEW_BOOK_IMPORT_CONFIG.MANUAL_SLICE_MS;
+  const slice = { deadline: started + budget, automatic: extended, lastStart: null,
+    synopsisSampled: request.synopsisSampled === true,
     remaining: request.limit, after: request.after, more: false };
   const result = { limit: request.limit };
   const stages = {
@@ -363,8 +388,10 @@ function runNewBookImportSlice_(sheet, request) {
   };
   while (request.stage < IMPORT_STAGES_.length) {
     const name = IMPORT_STAGES_[request.stage];
+    const remaining = slice.remaining;
     const at = Date.now();
     const stats = stages[name]();
+    if (slice.synopsisSampled) request.synopsisSampled = true;
     // Exclude the full UUID repair plan, registry internals and book data.
     const counts = {};
     const totals = request.totals[name] || (request.totals[name] = {});
@@ -376,7 +403,11 @@ function runNewBookImportSlice_(sheet, request) {
       totals[key] = (totals[key] || 0) + Math.max(0, stats[key] - failed);
     }
     result[name] = counts;
-    console.log(JSON.stringify({ operation: 'newBookImportStage', stage: name, ms: Date.now() - at, counts }));
+    const ms = Date.now() - at;
+    console.log(JSON.stringify({ operation: 'newBookImportStage', stage: name, ms, counts }));
+    // Only carry the estimate across a continuation of the same phase.
+    const candidates = remaining - slice.remaining;
+    request.meanCandidateMs = slice.more && !slice.failed && candidates ? ms / candidates : 0;
     if (slice.more) {
       // Only consecutive failures at the same position spend the retry limit.
       if (slice.failed && request.after !== slice.after) request.attempts = 1;
