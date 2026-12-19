@@ -56,9 +56,10 @@ function createWorker(source, hooks = {}) {
     network.set(appUrl(relative), responseOrError);
   }
 
-  async function fetch(request) {
+  async function fetch(request, options) {
     const url = keyOf(request);
     requests.push({ url, cache: request.cache });
+    if (hooks.fetchCover && url.startsWith('https://img.hanmoto.com/')) return hooks.fetchCover(url, options);
     const override = network.get(url);
     if (override instanceof Error) throw override;
     if (override) return override.clone();
@@ -141,6 +142,7 @@ function createWorker(source, hooks = {}) {
   };
   const sandbox = vm.createContext({
     self, caches, fetch, URL, Request, Response, TextEncoder, crypto: webcrypto,
+    AbortController, setTimeout, clearTimeout, ...hooks.globals,
     console: { ...console, warn: (...args) => warnings.push(args) }
   });
   vm.runInContext(source, sandbox, { filename: 'docs/sw.js' });
@@ -181,6 +183,60 @@ function createWorker(source, hooks = {}) {
       return dispatch('fetch', { request });
     }
   };
+}
+
+async function checkCoverCache(source) {
+  const cacheName = 'shumi-library-covers-v1';
+  const base = 'https://img.hanmoto.com/bd/img/';
+  const url = n => base + (9780000000000 + n) + '_600.jpg?shumi-cover=1';
+  const image = { mode: 'no-cors', destination: 'image' };
+  let now = Date.now();
+  const worker = createWorker(source, {
+    globals: {
+      Date: { now: () => now },
+      setTimeout(fn, ms) { assert.equal(ms, 3500); return setTimeout(fn, 40); },
+      async createImageBitmap(blob) {
+        const text = await blob.text();
+        if (text === 'broken') throw Error('decode failed');
+        return text === 'dummy' ? { width: 50, height: 71, close() {} } : { width: 600, height: 800, close() {} };
+      }
+    },
+    async fetchCover(request, options) {
+      assert.equal(options.credentials, 'omit');
+      assert.equal(options.mode, 'cors');
+      assert.equal(options.redirect, 'error');
+      assert.equal(new URL(request).search, '');
+      const id = Number(request.slice(base.length, base.length + 13)) - 9780000000000;
+      if (id === 1) return new Response(null, { status: 404 });
+      if (id === 2) throw Error('DNS failure');
+      if (id === 3) return new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(Error('timeout'))));
+      const body = ({ 4: 'dummy', 5: 'broken', 6: 'x'.repeat(256 * 1024 + 1) })[id] || String(id);
+      return new Response(body, { headers: {
+        'Content-Type': id === 7 ? 'text/html' : 'image/jpeg',
+        'Cache-Control': id === 8 ? 'private, max-age=60' : id === 9 ? 'no-store' : 'public, max-age=86400'
+      } });
+    }
+  });
+  const request = id => worker.request(url(id), image);
+  assert.equal(await worker.request(url(0).split('?')[0], image), undefined);
+  assert.equal(await worker.request(url(0).replace('img.hanmoto.com', 'other.test'), image), undefined);
+  assert.equal(await worker.request(url(0), { ...image, destination: 'script' }), undefined);
+  assert.equal(await (await request(0)).text(), '0');
+  assert.equal(await (await request(0)).text(), '0');
+  assert.equal(worker.requests.length, 1, 'reopening the image uses its own cache');
+  now += 6 * 3600 * 1000;
+  await request(0);
+  assert.equal(worker.requests.length, 2, 'a cover is checked again in at most six hours');
+  for (const id of [1, 2, 3, 7]) assert.equal((await request(id)).ok, false);
+  for (const id of [4, 5, 6, 8, 9]) assert.equal((await request(id)).ok, true);
+  const cache = await worker.caches.open(cacheName);
+  assert.deepEqual((await cache.keys()).map(key => key.url), [url(0)], 'only decodable public covers are saved');
+  await Promise.all(Array.from({ length: 121 }, (_, n) => request(10 + n)));
+  assert.equal((await cache.keys()).length, 120);
+  assert.equal(await cache.match(url(0)), undefined, 'oldest cover evicted');
+  worker.exhaustQuota();
+  assert.equal(await (await request(200)).text(), '200', 'quota errors never block display');
+  assert.equal(await cache.match(url(200)), undefined);
 }
 
 async function readCached(worker, cacheName, relative) {
@@ -428,6 +484,7 @@ module.exports = async function checkPwaShellCache() {
   await checkInvalidNetworkAsset(worker);
   await checkCacheQuotaFailure(worker);
   await checkPendingRollback(source);
+  await checkCoverCache(source);
 
   const wrongIndex = createWorker(source);
   const otherRevision = worker.revision.replace(/./, character => character === '0' ? '1' : '0');

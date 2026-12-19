@@ -1156,8 +1156,17 @@ assertEqual(groupedSearchPresentation.entries[0].title, 'フラジャイル', 's
 assertEqual(groupedSearchPresentation.entries[0].representativeBook.title, 'フラジャイル 1', 'series result uses first matching cover representative');
 {
   const originalCreateElement = sandbox.document.createElement;
-  const cover = { naturalWidth: 300, naturalHeight: 430 };
+  const originalFrame = sandbox.window.requestAnimationFrame;
+  const originalObserver = sandbox.window.MutationObserver;
+  const frames = [];
+  sandbox.window.requestAnimationFrame = callback => frames.push(callback);
+  sandbox.window.MutationObserver = class { observe() {} disconnect() {} };
+  function advanceFrame() {
+    frames.splice(0).forEach(callback => callback());
+  }
+  const cover = { complete: true, naturalWidth: 300, naturalHeight: 430 };
   const frame = sandbox.__createRenderNode();
+  Object.defineProperty(frame, 'firstElementChild', { get: () => frame.children[0] });
   const foil = { classList: createMutableClassList() };
   const side = sandbox.__createRenderNode();
   side.replaceChildren = () => { side.children = []; };
@@ -1166,7 +1175,7 @@ assertEqual(groupedSearchPresentation.entries[0].representativeBook.title, 'フ�
   sandbox.document.createElement = tag => {
     if (tag === 'canvas') return { getContext: () => ({ drawImage: image => draws.push(image) }) };
     assertEqual(tag, 'span', 'a box never creates additional cover images');
-    return { isConnected: true, style: createStyle(), querySelector: selector => parts[selector] };
+    return { isConnected: true, style: createStyle(), querySelector: selector => parts[selector], closest: () => null };
   };
   try {
     const title = '長い題名 <特別版> & 続編';
@@ -1174,6 +1183,9 @@ assertEqual(groupedSearchPresentation.entries[0].representativeBook.title, 'フ�
     assertEqual(frame.children[0], cover, 'the box keeps the existing representative image');
     assertEqual(foil.textContent, title, 'foil lettering uses unparsed text');
     box.finishCover(cover, { label: 'Hanmoto600' });
+    advanceFrame();
+    assertEqual(draws.length, 0, 'a settled cover gets a frame before the spine canvas');
+    advanceFrame();
     assertEqual(draws.length, 10, 'spine decoration is bounded even for long series');
     assert(draws.every(image => image === cover), 'spines sample only the displayed jacket');
     assertEqual(side.children.length, 1, 'the spine strip uses one canvas');
@@ -1192,11 +1204,15 @@ assertEqual(groupedSearchPresentation.entries[0].representativeBook.title, 'フ�
       const sample = sandbox.createSeriesBox_(cover, title, count);
       const previous = draws.length;
       sample.finishCover(cover, { label: 'Manual' });
+      advanceFrame();
+      advanceFrame();
       assertEqual(draws.length - previous, Math.min(count, 10), 'only visible spines are drawn');
       assertEqual(spineSize(sample.stage).join(','), spineSize(box.stage).join(','), 'constant spine thickness for ' + count + ' books');
     }
   } finally {
     sandbox.document.createElement = originalCreateElement;
+    sandbox.window.requestAnimationFrame = originalFrame;
+    sandbox.window.MutationObserver = originalObserver;
   }
 }
 assertEqual(
@@ -1619,5 +1635,6 @@ assertEqual(sandbox.getSeriesVolumeLabel_({volume:0,title:'旅行記 下'}), '�
 assertEqual(sandbox.getSeriesVolumeLabel_({volume:0,title:'番外編'}), '番外編', 'unknown volume does not invent a number');
 assert(sandbox.buildPopupBibliographyHtml_({isbn:'<unsafe>',price:'660円'}).includes('&lt;unsafe&gt;'), 'bibliography escapes source values');
 require('./check-popup-card-flip')()
+  .then(require('./check-deferred-spines'))
   .then(() => console.log('client js checks ok'))
   .catch(error => { console.error(error); process.exitCode = 1; });

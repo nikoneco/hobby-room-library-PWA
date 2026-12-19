@@ -35,6 +35,36 @@ const svg = url => decodeURIComponent(url.split(',').slice(1).join(','));
 
 {
   const { context: c, image } = harness();
+  c.window.ShumiLibraryPwa = { isPwaShell: true };
+  const b = { title: '表紙の経路', isbn: '9784757564510', fallbackImg: 'https://example.test/other.jpg' };
+  const direct = 'https://img.hanmoto.com/bd/img/9784757564510_600.jpg';
+  const legacy = direct.replace('img.hanmoto', 'hanmoto');
+  assert.equal(c.buildBookImageCandidates_(b)[0].url, direct, 'direct path before the first SW takes control');
+  c.window.navigator = { serviceWorker: { controller: {} } };
+  const managed = direct + '?shumi-cover=1';
+  const img = image();
+  c.setupBookImageElement_(img, { ...b, img: legacy });
+  assert.equal(img.src, managed);
+  img.onerror();
+  assert.equal(img.src, legacy, 'a failed direct request retries the original host');
+  img.load(50, 71);
+  assert.equal(img.src, b.fallbackImg);
+  img.onerror();
+  assert.match(img.src, /^data:image\/svg/);
+  const first = overrides => c.buildBookImageCandidates_({ ...b, ...overrides })[0];
+  assert.equal(first({ fallbackImageSource: 'Manual' }).url, b.fallbackImg);
+  assert.equal(first({ img: 'https://other.test/custom.jpeg' }).url, 'https://other.test/custom.jpeg');
+  assert.equal(first({ isSensitive: true }).detail, 'SensitiveHidden');
+  c.localStorage.getItem = () => '1';
+  assert.equal(first({ isSensitive: true }).url, legacy, 'explicitly visible sensitive covers do not opt in');
+  c.savedSearchSources_ = new WeakMap([[b, { status: 'checking' }]]);
+  assert.equal(c.buildBookImageCandidates_(b)[0].url, legacy);
+  c.localStorage.getItem = () => null;
+  assert.equal(c.buildBookImageCandidates_(b)[0].detail, 'SavedCover');
+}
+
+{
+  const { context: c, image } = harness();
   const book = { title: '詳細が遅い本', fallbackImg: 'https://example.test/My Book.jpg', fallbackImageSource: 'Manual' };
   const cover = image();
   c.setupBookImageElement_(cover, book);

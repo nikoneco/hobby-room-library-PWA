@@ -132,9 +132,86 @@ async function loadNavigation_(request) {
   return await matchCurrent_(new URL(OFFLINE_FALLBACK, self.location.href).href) || Response.error();
 }
 
+// Independent of release-specific shell caches. Only the explicitly opted-in
+// ISBN route is handled; manual covers and arbitrary third-party URLs bypass it.
+const COVER_CACHE = 'shumi-library-covers-v1';
+const COVER_LIMIT = 120;
+const COVER_BYTES = 256 * 1024;
+const COVER_TIMEOUT = 3500;
+const COVER_URL = /^https:\/\/img\.hanmoto\.com\/bd\/img\/(?:\d{13}|\d{9}[\dXx])_600\.jpg\?shumi-cover=1$/;
+let coverWrites = Promise.resolve();
+
+async function readCover_(key) {
+  const cache = await caches.open(COVER_CACHE);
+  const hit = await cache.match(key);
+  if (hit && Number(hit.headers.get('X-Cover-Expires')) > Date.now()) return hit;
+  if (hit) await cache.delete(key);
+}
+
+function coverExpiry_(headers) {
+  const policy = headers.get('cache-control') || '';
+  if (/\b(?:no-store|no-cache|private)\b/i.test(policy)) return 0;
+  const maxAge = Number(policy.match(/(?:^|,)\s*max-age=(\d+)\s*(?:,|$)/i)?.[1]);
+  const ttl = Math.min(21600, maxAge) - Number(headers.get('age') || 0);
+  return ttl > 0 ? Date.now() + ttl * 1000 : 0;
+}
+
+async function saveCover_(key, blob, expires) {
+  if (!expires || !blob.size || blob.size > COVER_BYTES || typeof createImageBitmap !== 'function') return;
+  // Validate off the display path. Never persist a decode failure or the
+  // provider's "no image" thumbnail. The page retains its own fallback chain.
+  const bitmap = await createImageBitmap(blob);
+  const usable = bitmap.width && bitmap.height && !(bitmap.width === 50 && bitmap.height === 71);
+  bitmap.close();
+  if (!usable) return;
+  // Serialize only mutation/eviction, never network or cache reads.
+  coverWrites = coverWrites.then(async () => {
+    const cache = await caches.open(COVER_CACHE);
+    const keys = await cache.keys();
+    const excess = keys.length + (keys.some(item => item.url === key) ? 0 : 1) - COVER_LIMIT;
+    for (let i = 0; i < excess; i++) await cache.delete(keys[i]);
+    await cache.put(key, new Response(blob, { headers: {
+      'Content-Type': 'image/jpeg', 'X-Cover-Expires': String(expires)
+    }}));
+  }).catch(() => {}); // Storage can be full or unavailable in a private tab.
+  return coverWrites;
+}
+
+async function loadCover_(key) {
+  const hit = await readCover_(key).catch(() => null);
+  if (hit) return { response: hit };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), COVER_TIMEOUT);
+  try {
+    const url = new URL(key);
+    url.search = '';
+    const response = await fetch(url.href, {
+      mode: 'cors', credentials: 'omit', redirect: 'error', signal: controller.signal
+    });
+    if (response.status !== 200 || !/^image\/jpeg(?:;|$)/i.test(response.headers.get('content-type') || '')) {
+      return { response: new Response(null, { status: response.status === 404 ? 404 : 502 }) };
+    }
+    const blob = await response.blob();
+    return {
+      response: new Response(blob, { headers: { 'Content-Type': 'image/jpeg' } }),
+      save: saveCover_(key, blob, coverExpiry_(response.headers)).catch(() => {})
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 self.addEventListener('fetch', event => {
   const request = event.request;
   const url = new URL(request.url);
+
+  if (request.method === 'GET' && request.destination === 'image' &&
+      request.mode === 'no-cors' && COVER_URL.test(url.href)) {
+    const result = loadCover_(url.href).catch(() => ({ response: new Response(null, { status: 502 }) }));
+    event.respondWith(result.then(item => item.response));
+    event.waitUntil(result.then(item => item.save));
+    return;
+  }
 
   if (request.method !== 'GET' || url.origin !== self.location.origin || !url.pathname.startsWith(APP_BASE.pathname)) {
     return;

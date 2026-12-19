@@ -2010,6 +2010,25 @@ function renderShelfView_(data, result) {
   return container;
 }
 
+const queuedSeriesBoxSpines_ = new Set();
+let seriesBoxSpineFramePending_ = false;
+
+function scheduleSeriesBoxSpines_() {
+  if (seriesBoxSpineFramePending_ || !queuedSeriesBoxSpines_.size) return;
+  seriesBoxSpineFramePending_ = true;
+  window.requestAnimationFrame(function() {
+    seriesBoxSpineFramePending_ = false;
+    // Cap canvas work even when many cached covers settle together.
+    let budget = Math.min(2, queuedSeriesBoxSpines_.size);
+    for (const paint of queuedSeriesBoxSpines_) {
+      queuedSeriesBoxSpines_.delete(paint);
+      if (paint()) queuedSeriesBoxSpines_.add(paint);
+      if (--budget === 0) break;
+    }
+    scheduleSeriesBoxSpines_();
+  });
+}
+
 // A cloth slipcase has a fixed front and a deeper opening for longer series.
 // All three planes share the same edges, including on affine-only renderers.
 function createSeriesBox_(img, title, ownedCount) {
@@ -2043,23 +2062,21 @@ function createSeriesBox_(img, title, ownedCount) {
       </span>
       <span class="series-box-side" aria-hidden="true"><span class="series-box-spines"></span></span>
     </span>`;
-  stage.querySelector('.series-box-frame').appendChild(img);
+  const frame = stage.querySelector('.series-box-frame');
+  frame.appendChild(img);
   const foil = stage.querySelector('.series-box-foil');
   foil.textContent = title;
   if (title.length > 11) foil.classList.add('compact');
+  const side = stage.querySelector('.series-box-spines');
+  let pendingPaint = null;
+  let coverObserver = null;
 
-  // Paint only from the existing, policy-checked cover. No per-volume requests,
-  // pixel reads, or saved copies. The spine pattern is decorative, not inventory.
-  function finishCover(cover, candidate) {
-    const side = stage.querySelector('.series-box-spines');
-    side.replaceChildren();
-    if (!stage.isConnected || !cover.naturalWidth || !cover.naturalHeight ||
-        !candidate || candidate.label === 'NO_IMAGE' || candidate.generated) return;
+  function drawSpines(cover) {
     const canvas = document.createElement('canvas');
     canvas.width = depth;
     canvas.height = 182;
     const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    if (!ctx) return false;
     const slice = Math.min(cover.naturalWidth, cover.naturalHeight * spineWidth / canvas.height);
     for (let i = 0; i < spines; i++) {
       // Stagger the jacket samples so adjacent spines don't form a squeezed face.
@@ -2067,7 +2084,77 @@ function createSeriesBox_(img, title, ownedCount) {
       ctx.drawImage(cover, x, 0, slice, cover.naturalHeight, i * spineWidth, 0, spineWidth + 0.5, canvas.height);
     }
     side.appendChild(canvas);
+    return true;
   }
+
+  // Sample the existing cover after it has been eligible to paint on its own.
+  function finishCover(cover, candidate) {
+    queuedSeriesBoxSpines_.delete(pendingPaint);
+    pendingPaint = null;
+    coverObserver?.disconnect();
+    coverObserver = null;
+    side.replaceChildren();
+    if (cover !== img || !cover.naturalWidth || !cover.naturalHeight ||
+        !candidate || candidate.label === 'NO_IMAGE' || candidate.generated) return;
+
+    const { src, srcset, currentSrc, onload } = cover;
+    const isCurrent = () => stage.isConnected && frame.firstElementChild === cover &&
+      cover.complete && cover.naturalWidth > 0 && cover.naturalHeight > 0 &&
+      cover.src === src && cover.srcset === srcset && cover.currentSrc === currentSrc && cover.onload === onload;
+    let decoded = typeof cover.decode !== 'function';
+    let coverHadFrame = false;
+    let hiddenFrames = 0;
+
+    function paint() {
+      if (!isCurrent()) {
+        pendingPaint = null;
+        return false;
+      }
+      if (!decoded) {
+        cover.decode().then(function() {
+          if (pendingPaint !== paint) return;
+          decoded = true;
+          queuedSeriesBoxSpines_.add(paint);
+          scheduleSeriesBoxSpines_();
+        }, function() {
+          if (pendingPaint === paint) pendingPaint = null;
+        });
+        return false;
+      }
+
+      // Cached images can load while the search entrance still hides the card.
+      const card = stage.closest('.search-series-card');
+      const result = stage.closest('#result');
+      const concealed = (card && Number(window.getComputedStyle(card).opacity) === 0) ||
+        (result && Number(window.getComputedStyle(result).opacity) === 0);
+      // A view left mounted but hidden must not keep an animation loop alive.
+      if (concealed && ++hiddenFrames > 90) {
+        pendingPaint = null;
+        return false;
+      }
+      if (concealed || !coverHadFrame) {
+        coverHadFrame = !concealed;
+        return true;
+      }
+
+      pendingPaint = null;
+      if (!drawSpines(cover)) return false;
+      coverObserver = new window.MutationObserver(function() {
+        if (isCurrent()) return;
+        side.replaceChildren();
+        coverObserver.disconnect();
+        coverObserver = null;
+      });
+      coverObserver.observe(cover, { attributes: true, attributeFilter: ['src', 'srcset', 'class'] });
+      coverObserver.observe(frame, { childList: true });
+      return false;
+    }
+
+    pendingPaint = paint;
+    queuedSeriesBoxSpines_.add(paint);
+    scheduleSeriesBoxSpines_();
+  }
+
   return { stage, finishCover };
 }
 

@@ -453,7 +453,20 @@ function buildBookImageCandidates_(book) {
   const hanmoto600 = normalizeImageCandidateUrl_(book && book.img) ||
     buildHanmotoImageUrlFromBook_(book, 600);
 
-  // 通常はHanmotoをブラウザで直接試す。GAS側で存在確認しない。
+  // Only the PWA's standard public ISBN cover opts in. Keep the original
+  // provider URL as the next candidate even if the direct host is unreachable.
+  if (window.ShumiLibraryPwa?.isPwaShell && hanmoto600 &&
+      hanmoto600 === buildHanmotoImageUrlFromBook_(book, 600) &&
+      !isSensitiveBook_(book) && !savedCoverSource_(book)) {
+    const direct = hanmoto600.replace('https://hanmoto.com/', 'https://img.hanmoto.com/');
+    const managed = window.navigator?.serviceWorker?.controller;
+    candidates.push({
+      url: managed ? direct + '?shumi-cover=1' : direct,
+      label: 'Hanmoto600',
+      detail: 'HanmotoDirect'
+    });
+  }
+
   candidates.push({
     url: hanmoto600, // Hanmoto 600
     label: 'Hanmoto600',
