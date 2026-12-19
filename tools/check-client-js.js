@@ -1169,30 +1169,39 @@ assertEqual(groupedSearchPresentation.entries[0].representativeBook.title, 'フ�
   Object.defineProperty(frame, 'firstElementChild', { get: () => frame.children[0] });
   const foil = { classList: createMutableClassList() };
   const side = sandbox.__createRenderNode();
+  Object.defineProperty(side, 'firstElementChild', { get: () => side.children[0] });
   side.replaceChildren = () => { side.children = []; };
   const parts = { '.series-box-frame': frame, '.series-box-foil': foil, '.series-box-spines': side };
   const draws = [];
   sandbox.document.createElement = tag => {
-    if (tag === 'canvas') return { getContext: () => ({ drawImage: image => draws.push(image) }) };
+    if (tag === 'canvas') return { getContext: () => ({ fillRect() {}, drawImage: image => draws.push(image) }) };
     assertEqual(tag, 'span', 'a box never creates additional cover images');
     return { isConnected: true, style: createStyle(), querySelector: selector => parts[selector], closest: () => null };
   };
   try {
     const title = '長い題名 <特別版> & 続編';
-    const box = sandbox.createSeriesBox_(cover, title, 123);
+    function sampleBox(count) {
+      const books = Array.from({ length: count }, (_, i) => ({
+        bookId: 'v' + i, title: title + i, seriesKeyAuto: title, seriesCount: count
+      }));
+      const group = { key: title, books, representativeBook: books[0],
+        seriesCountRevision: vm.runInContext('currentDatasetRevision', sandbox) };
+      return sandbox.createSeriesBox_(cover, title, count, group);
+    }
+    const box = sampleBox(123);
     assertEqual(frame.children[0], cover, 'the box keeps the existing representative image');
     assertEqual(foil.textContent, title, 'foil lettering uses unparsed text');
     box.finishCover(cover, { label: 'Hanmoto600' });
     advanceFrame();
     assertEqual(draws.length, 0, 'a settled cover gets a frame before the spine canvas');
     advanceFrame();
-    assertEqual(draws.length, 10, 'spine decoration is bounded even for long series');
-    assert(draws.every(image => image === cover), 'spines sample only the displayed jacket');
+    assertEqual(draws.length, 1, 'long series never repeat the one available cover');
+    assertEqual(draws[0], cover, 'the matching spine samples the displayed jacket');
     assertEqual(side.children.length, 1, 'the spine strip uses one canvas');
     box.finishCover(cover, { label: 'NO_IMAGE', detail: 'SensitiveHidden' });
     assertEqual(side.children.length, 0, 'hidden covers leave no spine artwork');
     box.finishCover(cover, { generated: true });
-    assertEqual(draws.length, 10, 'hidden and generated covers are never sampled');
+    assertEqual(draws.length, 1, 'hidden and generated covers are never sampled');
 
     // Test both the height-limited and narrow, width-limited tile layouts.
     function spineSize(stage) {
@@ -1201,12 +1210,13 @@ assertEqual(groupedSearchPresentation.entries[0].representativeBook.title, 'フ�
       return ['--case-ratio', '--case-fit'].map(name => (value(name) * fraction).toFixed(6));
     }
     for (const count of [2, 3, 5, 8, 9, 10, 11, 100]) {
-      const sample = sandbox.createSeriesBox_(cover, title, count);
+      const sample = sampleBox(count);
       const previous = draws.length;
       sample.finishCover(cover, { label: 'Manual' });
       advanceFrame();
       advanceFrame();
-      assertEqual(draws.length - previous, Math.min(count, 10), 'only visible spines are drawn');
+      assertEqual(draws.length - previous, 1, 'one distinct jacket is available');
+      assertEqual(side.children.at(-1).width, Math.min(count, 10) * 11, 'side depth is capped at ten slots');
       assertEqual(spineSize(sample.stage).join(','), spineSize(box.stage).join(','), 'constant spine thickness for ' + count + ' books');
     }
   } finally {

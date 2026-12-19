@@ -18,16 +18,135 @@ function scheduleSeriesBoxSpines_() {
   });
 }
 
+// The search result may contain just one matching volume. Only a complete,
+// current local set can tell us which book belongs in each slot. Never RPC here.
+function seriesBoxMembers_(group, count) {
+  if (!group || group.seriesCountRevision !== currentDatasetRevision ||
+      savedCoverSource_(group.representativeBook)) return [];
+  const books = group.seriesBooksRevision === currentDatasetRevision ? group.seriesBooks :
+    group.books.length === count ? group.books :
+      window.ShumiLibraryLocalIndex?.getCompleteSeriesBooks?.(group.key, currentDatasetRevision);
+  if (books?.length !== count || !isCompleteSeriesBooks_(group.key, books, count)) return [];
+  return sortSeriesBooksForDisplay_(books);
+}
+
+// A cache miss is final. Sending even a normal <img> request for the same URL
+// would trigger a download or validation in the service worker.
+const seriesSpineReaders_ = new Map();
+let seriesSpineObserver_ = null;
+let activeSpineReads_ = 0;
+
+function resetSeriesSpineReaders_() {
+  seriesSpineObserver_?.disconnect();
+  seriesSpineReaders_.clear();
+}
+
+function drainSeriesSpineReaders_() {
+  for (const [stage, read] of seriesSpineReaders_) {
+    if (activeSpineReads_ >= 2) break;
+    if (!read.visible) continue;
+    seriesSpineReaders_.delete(stage);
+    seriesSpineObserver_?.unobserve(stage);
+    if (!stage.isConnected) continue;
+    activeSpineReads_++;
+    read.run().catch(() => {}).finally(() => {
+      activeSpineReads_--;
+      drainSeriesSpineReaders_();
+    });
+  }
+}
+
+function queueSeriesSpineRead_(stage, run) {
+  if (!window.createImageBitmap || !window.IntersectionObserver) return;
+  if (!seriesSpineObserver_) {
+    seriesSpineObserver_ = new window.IntersectionObserver(entries => {
+      for (const entry of entries) {
+        const read = seriesSpineReaders_.get(entry.target);
+        if (read) read.visible = entry.isIntersecting;
+      }
+      drainSeriesSpineReaders_();
+    });
+  }
+  seriesSpineReaders_.set(stage, { run, visible: false });
+  seriesSpineObserver_.observe(stage);
+}
+
+function cachedSpineUrl_(book) {
+  if (!book || isSensitiveBook_(book) || savedCoverSource_(book)) return '';
+  const first = getBookImageLoadPlan_(book).candidates[0];
+  return first?.detail === 'HanmotoDirect' && first.url.endsWith('?shumi-cover=1') ? first.url : '';
+}
+
+async function readCachedSpine_(url, paint) {
+  const hit = await window.caches?.match(url, { cacheName: 'shumi-library-covers-v1' });
+  const expires = Number(hit?.headers.get('X-Cover-Expires'));
+  if (!(expires > Date.now()) || hit.headers.get('Content-Type') !== 'image/jpeg') return;
+  const blob = await hit.blob();
+  if (!blob.size || blob.size > 256 * 1024) return;
+  const bitmap = await window.createImageBitmap(blob);
+  try {
+    if (expires > Date.now() && !(bitmap.width === 50 && bitmap.height === 71)) paint(bitmap);
+  } finally {
+    bitmap.close();
+  }
+}
+
+// Keep at most 100 narrow, already displayed crops in this tab (about 0.8 MiB).
+// A single detached canvas also works for cross-origin covers: no pixel reads,
+// serialization, full-sized image references or extra persistent storage.
+const SERIES_SPINE_WIDTH = 11;
+const SERIES_SPINE_HEIGHT = 182;
+const SERIES_SPINE_LIMIT = 100;
+let recentSeriesSpines_ = null;
+
+function seriesSpineIdentity_(book) {
+  if (!book || savedCoverSource_(book) || isSensitiveBook_(book)) return '';
+  const id = book.bookId || (Number.isInteger(book.rowIndex) ? 'row:' + book.rowIndex : '');
+  return id ? JSON.stringify([book.seriesKeyAuto, id]) : '';
+}
+
+function rememberSeriesSpine_(book, url, source, x) {
+  const id = seriesSpineIdentity_(book);
+  if (!id) return;
+  if (recentSeriesSpines_?.revision !== currentDatasetRevision) {
+    const canvas = document.createElement('canvas');
+    canvas.width = SERIES_SPINE_LIMIT * SERIES_SPINE_WIDTH;
+    canvas.height = SERIES_SPINE_HEIGHT;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    recentSeriesSpines_ = { revision: currentDatasetRevision, canvas, ctx, slots: [], next: 0 };
+  }
+  const memory = recentSeriesSpines_;
+  let index = memory.slots.findIndex(s => s.id === id);
+  if (index < 0) index = memory.next++ % SERIES_SPINE_LIMIT;
+  const offset = index * SERIES_SPINE_WIDTH;
+  memory.ctx.clearRect(offset, 0, SERIES_SPINE_WIDTH, SERIES_SPINE_HEIGHT);
+  memory.ctx.drawImage(source, x, 0, SERIES_SPINE_WIDTH, SERIES_SPINE_HEIGHT,
+    offset, 0, SERIES_SPINE_WIDTH, SERIES_SPINE_HEIGHT);
+  memory.slots[index] = { id, url, offset, expires: Date.now() + 10 * 60 * 1000 };
+}
+
+function restoreSeriesSpine_(book, ctx, x) {
+  const memory = recentSeriesSpines_;
+  if (!memory || memory.revision !== currentDatasetRevision) return false;
+  const id = seriesSpineIdentity_(book);
+  const entry = id && memory.slots.find(s => s.id === id);
+  if (!entry || entry.expires <= Date.now() || getBookImageLoadPlan_(book).candidates[0]?.url !== entry.url) return false;
+  ctx.drawImage(memory.canvas, entry.offset, 0, SERIES_SPINE_WIDTH, SERIES_SPINE_HEIGHT,
+    x, 0, SERIES_SPINE_WIDTH, SERIES_SPINE_HEIGHT);
+  return true;
+}
+
 // A cloth slipcase has a fixed front and a deeper opening for longer series.
 // All three planes share the same edges, including on affine-only renderers.
-function createSeriesBox_(img, title, ownedCount) {
+function createSeriesBox_(img, title, ownedCount, group) {
   const colors = ['#263458', '#593854', '#55303a', '#144639', '#51412a', '#144663', '#833c27'];
   let hash = 0;
   for (const letter of title) hash = (Math.imul(hash, 31) + letter.codePointAt(0)) >>> 0;
   // Each volume adds the same projected width. Long sets show a sample of
   // spines while the card and the volume picker keep the full inventory.
   const maxSpines = 10;
-  const spineWidth = 11;
+  const spineWidth = SERIES_SPINE_WIDTH;
   const spines = Math.max(2, Math.min(maxSpines, Math.floor(ownedCount) || 2));
   const maxDepth = maxSpines * spineWidth;
   const depth = spines * spineWidth;
@@ -60,31 +179,123 @@ function createSeriesBox_(img, title, ownedCount) {
   let pendingPaint = null;
   let coverObserver = null;
 
-  function drawSpines(cover) {
+  // Keep the foil and cloth for unvisited volumes. A missing jacket should
+  // never be filled by repeating a neighbour's illustration.
+  function drawBinding(ctx, slot) {
+    const x = slot * spineWidth;
+    const seed = (hash + slot * 37) % 101;
+    const y = 40 + seed;
+    const light = seed % 3 === 0;
+    ctx.fillStyle = colors[hash % colors.length];
+    ctx.fillRect(x, 0, spineWidth, SERIES_SPINE_HEIGHT);
+    ctx.fillStyle = light ? '#ffe8bef2' : seed % 2 ? '#0003' : '#f6c79540';
+    ctx.fillRect(x, 0, spineWidth, SERIES_SPINE_HEIGHT);
+    ctx.fillStyle = light ? '#523723' : '#ffe4aa';
+    for (const line of [9, 13, y - 15, y + 15, 166, 171]) ctx.fillRect(x + 1, line, 9, 1.5);
+    ctx.fillRect(x + 5, y - 9, 1, 18);
+    ctx.fillRect(x + 3, y - 2, 5, 4);
+    ctx.fillRect(x + 2, y - 1, 7, 2);
+  }
+
+  function drawJacket(ctx, slot, jacket) {
+    const w = jacket.naturalWidth || jacket.width;
+    const h = jacket.naturalHeight || jacket.height;
+    const slice = Math.min(w, h * spineWidth / SERIES_SPINE_HEIGHT);
+    const x = (w - slice) * (0.32 + (slot * 0.137 + 0.18) % 0.36);
+    ctx.drawImage(jacket, x, 0, slice, h, slot * spineWidth, 0, spineWidth, SERIES_SPINE_HEIGHT);
+  }
+
+  const fromPanel = new Map();
+  let applyPanelCovers = null;
+  if (group) {
+    // The panel has already sorted the complete collection, including custom
+    // order and 上/下. Do not request, eagerly load or retain whole jackets.
+    group.onSpineCover = function(slot, book, image, candidate) {
+      if (slot >= spines || !stage.isConnected || group.seriesCountRevision !== currentDatasetRevision ||
+          (!applyPanelCovers && !pendingPaint && img.complete) ||
+          !candidate || candidate.label === 'NO_IMAGE' || candidate.generated ||
+          savedCoverSource_(book) || (isSensitiveBook_(book) && !isSensitiveCoverVisible_())) return;
+      fromPanel.set(slot, { book, image, candidate });
+      if (applyPanelCovers) {
+        queuedSeriesBoxSpines_.add(applyPanelCovers);
+        scheduleSeriesBoxSpines_();
+      }
+    };
+  }
+
+  function drawSpines(cover, isCurrent) {
     const canvas = document.createElement('canvas');
     canvas.width = depth;
-    canvas.height = 182;
+    canvas.height = SERIES_SPINE_HEIGHT;
     const ctx = canvas.getContext('2d');
     if (!ctx) return false;
-    const slice = Math.min(cover.naturalWidth, cover.naturalHeight * spineWidth / canvas.height);
+    const members = seriesBoxMembers_(group, ownedCount).slice(0, spines);
+    const filled = new Set();
     for (let i = 0; i < spines; i++) {
-      // Stagger the jacket samples so adjacent spines don't form a squeezed face.
-      const x = (cover.naturalWidth - slice) * ((0.5 + i * 0.618) % 1);
-      ctx.drawImage(cover, x, 0, slice, cover.naturalHeight, i * spineWidth, 0, spineWidth + 0.5, canvas.height);
+      if (members[i] && isCurrentSeriesBook_(group.representativeBook, members[i])) {
+        drawJacket(ctx, i, cover);
+        filled.add(i);
+      } else if (restoreSeriesSpine_(members[i], ctx, i * spineWidth)) {
+        filled.add(i);
+      } else {
+        drawBinding(ctx, i);
+      }
     }
     side.appendChild(canvas);
+    if (!group) return true;
+    const valid = () => isCurrent() && side.firstElementChild === canvas &&
+      group.seriesCountRevision === currentDatasetRevision && !savedCoverSource_(group.representativeBook);
+
+    applyPanelCovers = function() {
+      if (valid()) {
+        for (const [slot, { book, image, candidate }] of fromPanel) {
+          if (!image.complete || !image.naturalWidth || !image.naturalHeight ||
+              (image.naturalWidth === 50 && image.naturalHeight === 71) ||
+              image.getAttribute('src') !== candidate.url || savedCoverSource_(book) ||
+              !buildBookImageCandidates_(book).some(c => c.label !== 'NO_IMAGE' && c.url === candidate.url)) continue;
+          drawJacket(ctx, slot, image);
+          filled.add(slot);
+          rememberSeriesSpine_(book, candidate.url, canvas, slot * spineWidth);
+        }
+      }
+      fromPanel.clear();
+    };
+    applyPanelCovers();
+    if (members.length > filled.size) queueSeriesSpineRead_(stage, async function() {
+      for (const [slot, book] of members.entries()) {
+        if (!valid()) return;
+        if (filled.has(slot)) continue;
+        const url = cachedSpineUrl_(book);
+        if (!url) continue;
+        await readCachedSpine_(url, bitmap => {
+          if (!valid() || filled.has(slot) || cachedSpineUrl_(book) !== url) return;
+          drawJacket(ctx, slot, bitmap);
+        }).catch(() => {}); // A broken local entry leaves this one binding intact.
+      }
+    });
     return true;
+  }
+
+  function discardSide() {
+    queuedSeriesBoxSpines_.delete(pendingPaint);
+    pendingPaint = null;
+    queuedSeriesBoxSpines_.delete(applyPanelCovers);
+    applyPanelCovers = null;
+    seriesSpineReaders_.delete(stage);
+    seriesSpineObserver_?.unobserve(stage);
+    coverObserver?.disconnect();
+    coverObserver = null;
+    side.replaceChildren();
   }
 
   // Sample the existing cover after it has been eligible to paint on its own.
   function finishCover(cover, candidate) {
-    queuedSeriesBoxSpines_.delete(pendingPaint);
-    pendingPaint = null;
-    coverObserver?.disconnect();
-    coverObserver = null;
-    side.replaceChildren();
+    discardSide();
     if (cover !== img || !cover.naturalWidth || !cover.naturalHeight ||
-        !candidate || candidate.label === 'NO_IMAGE' || candidate.generated) return;
+        !candidate || candidate.label === 'NO_IMAGE' || candidate.generated) {
+      fromPanel.clear();
+      return;
+    }
 
     const { src, srcset, currentSrc, onload } = cover;
     const isCurrent = () => stage.isConnected && frame.firstElementChild === cover &&
@@ -96,6 +307,7 @@ function createSeriesBox_(img, title, ownedCount) {
 
     function paint() {
       if (!isCurrent()) {
+        fromPanel.clear();
         pendingPaint = null;
         return false;
       }
@@ -106,7 +318,10 @@ function createSeriesBox_(img, title, ownedCount) {
           queuedSeriesBoxSpines_.add(paint);
           scheduleSeriesBoxSpines_();
         }, function() {
-          if (pendingPaint === paint) pendingPaint = null;
+          if (pendingPaint === paint) {
+            fromPanel.clear();
+            pendingPaint = null;
+          }
         });
         return false;
       }
@@ -118,6 +333,7 @@ function createSeriesBox_(img, title, ownedCount) {
         (result && Number(window.getComputedStyle(result).opacity) === 0);
       // A view left mounted but hidden must not keep an animation loop alive.
       if (concealed && ++hiddenFrames > 90) {
+        fromPanel.clear();
         pendingPaint = null;
         return false;
       }
@@ -127,12 +343,14 @@ function createSeriesBox_(img, title, ownedCount) {
       }
 
       pendingPaint = null;
-      if (!drawSpines(cover)) return false;
+      if (!drawSpines(cover, isCurrent)) {
+        fromPanel.clear();
+        return false;
+      }
       coverObserver = new window.MutationObserver(function() {
         if (isCurrent()) return;
-        side.replaceChildren();
-        coverObserver.disconnect();
-        coverObserver = null;
+        fromPanel.clear();
+        discardSide();
       });
       coverObserver.observe(cover, { attributes: true, attributeFilter: ['src', 'srcset', 'class'] });
       coverObserver.observe(frame, { childList: true });

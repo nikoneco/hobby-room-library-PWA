@@ -14,6 +14,15 @@ function harness() {
   let frameNumber = 0;
   const result = { opacity: '1' };
   const context = vm.createContext({
+    currentDatasetRevision: 'r1',
+    savedCoverSource_: book => book.saved,
+    isSensitiveBook_: book => book.sensitive,
+    isSensitiveCoverVisible_: () => false,
+    isCurrentSeriesBook_: (a, b) => a.bookId === b.bookId,
+    isCompleteSeriesBooks_: (key, books, count) => books.length === count,
+    sortSeriesBooksForDisplay_: books => books.slice().sort((a, b) => a.order - b.order),
+    buildBookImageCandidates_: book => book.sensitive || book.saved ? [] : [book.candidate],
+    getBookImageLoadPlan_: book => ({ candidates: [book.candidate] }),
     window: {
       requestAnimationFrame(callback) { frames.push(callback); },
       getComputedStyle(element) { return element; },
@@ -25,15 +34,22 @@ function harness() {
     },
     document: {
       createElement(tag) {
-        if (tag === 'canvas') return { getContext: () => ({
-          drawImage(cover) { draws.push({ cover, src: cover.src, frameNumber }); }
-        }) };
+        if (tag === 'canvas') {
+          const canvas = { getContext: () => ({
+            fillRect() {}, clearRect() {},
+            drawImage(cover, sx, sy, sw, sh, x) {
+              if (canvas.width <= 110) draws.push({ cover, src: cover.src, frameNumber, slot: x / 11 });
+            }
+          }) };
+          return canvas;
+        }
         assert.equal(tag, 'span', 'uses the supplied image and never creates another request');
         const card = { opacity: '1' };
         const frame = { appendChild(cover) { this.firstElementChild = cover; } };
         const foil = { classList: { add() {} } };
         const side = {
           children: [],
+          get firstElementChild() { return this.children[0]; },
           replaceChildren() { this.children = []; },
           appendChild(canvas) { this.children.push(canvas); }
         };
@@ -54,8 +70,14 @@ function harness() {
       src: 'https://example.test/original.jpg', currentSrc: 'https://example.test/original.jpg',
       naturalWidth: 300, naturalHeight: 430, complete: true, ...overrides
     };
-    const { stage, finishCover } = context.createSeriesBox_(cover, '図書館', count);
+    const books = Array.from({ length: count }, (_, index) => ({
+      bookId: String(index + 1), order: index + 1,
+      candidate: { label: 'Hanmoto600', detail: 'HanmotoDirect', url: 'https://example.test/' + index + '?shumi-cover=1' }
+    }));
+    const group = { key: 'series', books, representativeBook: books[0], seriesCountRevision: 'r1' };
+    const { stage, finishCover } = context.createSeriesBox_(cover, '図書館', count, group);
     return {
+      group, books,
       cover, stage, card: stage.closest('.search-series-card'),
       frame: stage.querySelector('.series-box-frame'), side: stage.querySelector('.series-box-spines'),
       settle(candidate = manual) { finishCover(cover, candidate); }
@@ -71,7 +93,7 @@ function harness() {
     for (const observer of observers) if (observer.targets.has(target)) observer.callback();
   }
 
-  return { makeBox, advanceFrame, mutation, frames, draws, result };
+  return { makeBox, advanceFrame, mutation, frames, draws, result, context };
 }
 
 async function main() {
@@ -97,7 +119,8 @@ async function main() {
     advanceFrame();
     assert.equal(draws.length, 0, 'first visible frame contains only the cover');
     advanceFrame();
-    assert.equal(draws.length, 10, 'only ten spines on long series');
+    assert.equal(draws.length, 1, 'the first jacket is not repeated across a long series');
+    assert.equal(box.side.firstElementChild.width, 110, 'ten fixed width slots');
     assert(draws.every(draw => draw.cover === box.cover));
     assert.equal(box.side.children.length, 1, 'one canvas per box');
   }
@@ -139,11 +162,11 @@ async function main() {
     advanceFrame();
     afterSearch.settle({ label: 'NO_IMAGE', detail: 'SensitiveHidden' });
     advanceFrame();
-    assert.equal(draws.length, 4, 'hiding a cover invalidates a pending paint');
+    assert.equal(draws.length, 1, 'hiding a cover invalidates a pending paint');
     afterSearch.settle({ label: 'Generated', generated: true });
     advanceFrame();
     advanceFrame();
-    assert.equal(draws.length, 4, 'generated covers are not sampled');
+    assert.equal(draws.length, 1, 'generated covers are not sampled');
 
     afterSearch.settle();
     advanceFrame();
@@ -166,7 +189,7 @@ async function main() {
     advanceFrame();
     assert.equal(draws.length, 0, 'decoded cover can paint on an intervening frame even without fade motion');
     advanceFrame();
-    assert.equal(draws.length, 5);
+    assert.equal(draws.length, 1);
 
     box.settle();
     advanceFrame();
@@ -176,6 +199,97 @@ async function main() {
     await Promise.resolve();
     assert.equal(frames.length, 0, 'late decode cannot revive a hidden cover');
     assert.equal(box.side.children.length, 0);
+  }
+
+  {
+    const { makeBox, advanceFrame, draws } = harness();
+    const box = makeBox(14);
+    // Only #4 matched. Until the full order is known it must not appear in slot 1.
+    box.group.representativeBook = box.books[3];
+    box.group.books = [box.books[3]];
+    box.settle();
+    advanceFrame();
+    advanceFrame();
+    assert.equal(draws.length, 0);
+    const supply = slot => {
+      const book = box.books[slot];
+      const image = { ...box.cover, src: book.candidate.url, getAttribute: () => book.candidate.url };
+      box.group.onSpineCover(slot, book, image, book.candidate);
+      return image;
+    };
+    const third = supply(2);
+    const first = supply(0);
+    supply(10);
+    supply(5).naturalWidth = 0;
+    supply(6).getAttribute = () => 'changed';
+    supply(7);
+    box.books[7].sensitive = true;
+    box.books[8].saved = true;
+    supply(8);
+    advanceFrame();
+    assert.deepEqual(draws.map(d => d.slot), [2, 0], 'panel loading order never moves a spine');
+    assert.equal(draws[0].cover, third);
+    assert.equal(draws[1].cover, first);
+    supply(3);
+    box.stage.isConnected = false;
+    advanceFrame();
+    assert.equal(draws.length, 2, 'no late patch on a discarded tile');
+    const repeated = makeBox(14);
+    repeated.settle();
+    advanceFrame();
+    advanceFrame();
+    assert.deepEqual(draws.slice(2).map(d => d.slot), [0, 2], 'a re-render reuses the other viewed volume in this tab');
+    const edited = makeBox(14);
+    edited.books[2].candidate.url = 'https://example.test/new.jpg';
+    edited.settle();
+    advanceFrame();
+    advanceFrame();
+    assert.equal(draws.length, 5, 'changed candidate cannot inherit a previous spine');
+  }
+
+  {
+    const { makeBox, advanceFrame, draws, context } = harness();
+    const box = makeBox(10);
+    box.books[0].order = 4;
+    box.books[3].order = 1;
+    box.group.books = [box.books[0]];
+    context.window.ShumiLibraryLocalIndex = { getCompleteSeriesBooks: () => box.books };
+    const reads = [];
+    const closed = [];
+    let show;
+    context.window.IntersectionObserver = class {
+      constructor(fn) { show = () => fn([{ target: box.stage, isIntersecting: true }]); }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+    box.books[2].sensitive = true;
+    box.books[4].saved = true;
+    box.books[5].candidate.detail = 'Manual';
+    box.books[6].candidate.detail = 'RakutenBooks';
+    context.window.caches = { async match(url, { cacheName }) {
+      assert.equal(cacheName, 'shumi-library-covers-v1');
+      const i = box.books.findIndex(book => book.candidate.url === url);
+      reads.push(i);
+      if (i === 7) return;
+      const expires = Date.now() + (i === 8 ? -1000 : 60000);
+      return { headers: new Map([['X-Cover-Expires', String(expires)], ['Content-Type', 'image/jpeg']]),
+        blob: async () => ({ size: 50, i }) };
+    } };
+    context.window.createImageBitmap = async ({ i }) => {
+      if (i === 1) throw new Error('corrupt image');
+      if (i === 9) context.currentDatasetRevision = 'r2';
+      return { width: 300, height: 400, src: String(i), close() { closed.push(i); } };
+    };
+    box.settle();
+    advanceFrame();
+    advanceFrame();
+    assert.equal(reads.length, 0, 'offscreen boxes do not inspect cached JPEGs');
+    show();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(reads, [3, 1, 7, 8, 9], 'skip representative, hidden, saved and non-managed covers');
+    assert.deepEqual(draws.map(d => d.slot), [3, 0], 'use full order and only a valid, current cached image');
+    assert.deepEqual(closed, [3, 9], 'release decoded bitmaps even if the dataset changed');
   }
 
   console.log('deferred series spine checks ok');

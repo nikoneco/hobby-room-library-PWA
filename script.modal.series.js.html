@@ -327,6 +327,7 @@ function renderSearchResultSeriesPanel_(group, seriesBooks, returnBook) {
       cover.className = 'search-result-series-book-cover';
       cover.alt = book && book.title ? book.title : '表紙';
       setupBookImageElement_(cover, book, {
+        onSettled: group.onSpineCover && ((image, candidate) => group.onSpineCover(idx, book, image, candidate)),
         track: false,
         loading: idx < 4 ? 'eager' : 'lazy',
         fetchPriority: idx < 4 ? 'high' : 'low'

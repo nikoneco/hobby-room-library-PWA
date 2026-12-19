@@ -2,6 +2,7 @@
 let revealResultBookForReturn_ = null;
 
 function resetResultRenderQueue_() {
+  resetSeriesSpineReaders_();
   if (disconnectShelfWindow_) disconnectShelfWindow_();
   revealResultBookForReturn_ = null;
   resultRenderRunId += 1;
@@ -278,7 +279,7 @@ function createSearchResultSeriesCard_(group, viewMode, displayIndex) {
   const img = document.createElement('img');
   img.className = isList ? 'list-thumb search-series-cover' : 'book-cover search-series-cover';
   img.alt = representativeBook.title || `${title}の代表表紙`;
-  const box = isList ? null : createSeriesBox_(img, title, ownedCount);
+  const box = isList ? null : createSeriesBox_(img, title, ownedCount, group);
   setupBookImageElement_(img, representativeBook, {
     onSettled: box?.finishCover,
     track: true,
