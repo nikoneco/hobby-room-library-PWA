@@ -2271,6 +2271,73 @@ function restoreSeriesSpine_(book, ctx, x) {
   return true;
 }
 
+// Measure the actual typeface and available width. The complete title in the
+// card remains the source of truth across rotation, filtering and re-layout.
+function setSeriesFoilTitle_(foil, title) {
+  foil.textContent = title;
+  foil.className = title.length > 11 ? 'series-box-foil compact' : 'series-box-foil';
+}
+
+function fitSeriesBoxTitles_(stages) {
+  const rows = [];
+  for (const stage of stages) {
+    if (!stage.isConnected) continue;
+    const name = stage.nextElementSibling?.querySelector('.book-title');
+    if (!name) continue;
+    const foil = stage.querySelector('.series-box-foil');
+    const title = name.textContent;
+    // A colon inside a word or a time is part of the name. Only treat a
+    // space-delimited separator as a subtitle break on the decorative foil.
+    const parts = /^(.+?)\s+[:：]\s+(.+)$/u.exec(title);
+    rows.push({ foil, name, title, parts });
+    name.classList.remove('series-title-extended');
+  }
+
+  // Batch the layout reads for all boxes between formatting passes.
+  const clipped = node => node.scrollHeight > node.clientHeight + 1 || node.scrollWidth > node.clientWidth;
+  const wide = ({ foil }) => foil.scrollWidth > foil.clientWidth;
+  function fit(items) {
+    for (const { foil, title } of items) {
+      foil.parentElement.classList.remove('two-lines');
+      setSeriesFoilTitle_(foil, title);
+    }
+    const tight = items.filter(wide);
+    for (const { foil } of tight) foil.classList.add('compact', 'tight');
+    const stacked = tight.filter(wide);
+    for (const { foil, parts } of stacked) {
+      foil.parentElement.classList.add('two-lines');
+      foil.classList.add('stacked');
+      if (parts) foil.textContent = parts[1] + '\n' + parts[2];
+    }
+    return stacked;
+  }
+
+  const stacked = fit(rows);
+  // If a dedicated subtitle line is too short, allow a natural break first.
+  const reflow = stacked.filter(({ foil, parts }) => parts && clipped(foil));
+  for (const { foil, title } of reflow) foil.textContent = title;
+  const mainOnly = reflow.filter(({ foil }) => clipped(foil));
+  if (mainOnly.length) fit(mainOnly.map(({ foil, parts }) => ({ foil, title: parts[1] })));
+
+  const extended = rows.filter(({ name }) => clipped(name));
+  for (const { name } of extended) name.classList.add('series-title-extended');
+}
+
+let seriesBoxTitleObserver_ = null;
+function observeSeriesBoxTitle_(stage) {
+  if (!window.ResizeObserver) {
+    window.requestAnimationFrame(() => fitSeriesBoxTitles_([stage]));
+    return;
+  }
+  if (!seriesBoxTitleObserver_) {
+    seriesBoxTitleObserver_ = new window.ResizeObserver(entries => {
+      fitSeriesBoxTitles_(entries.map(entry => entry.target));
+    });
+  }
+  // The stage has a fixed height independent of the title underneath it.
+  seriesBoxTitleObserver_.observe(stage);
+}
+
 // A cloth slipcase has a fixed front and a deeper opening for longer series.
 // All three planes share the same edges, including on affine-only renderers.
 function createSeriesBox_(img, title, ownedCount, group) {
@@ -2306,9 +2373,7 @@ function createSeriesBox_(img, title, ownedCount, group) {
     </span>`;
   const frame = stage.querySelector('.series-box-frame');
   frame.appendChild(img);
-  const foil = stage.querySelector('.series-box-foil');
-  foil.textContent = title;
-  if (title.length > 11) foil.classList.add('compact');
+  setSeriesFoilTitle_(stage.querySelector('.series-box-foil'), title);
   const side = stage.querySelector('.series-box-spines');
   let pendingPaint = null;
   let coverObserver = null;
@@ -2524,6 +2589,7 @@ function createSeriesBox_(img, title, ownedCount, group) {
 let revealResultBookForReturn_ = null;
 
 function resetResultRenderQueue_() {
+  seriesBoxTitleObserver_?.disconnect();
   resetSeriesSpineReaders_();
   if (disconnectShelfWindow_) disconnectShelfWindow_();
   revealResultBookForReturn_ = null;
@@ -2829,6 +2895,7 @@ function createSearchResultSeriesCard_(group, viewMode, displayIndex) {
   } else {
     card.appendChild(box.stage);
     card.appendChild(content);
+    observeSeriesBoxTitle_(box.stage);
   }
 
   return card;

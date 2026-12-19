@@ -1226,6 +1226,52 @@ assertEqual(groupedSearchPresentation.entries[0].representativeBook.title, 'フ�
   }
 }
 {
+  // Simulate measured layout with two units of height per gold line.
+  function sample(title, width) {
+    const name = { textContent: title, classList: createMutableClassList(),
+      clientWidth: 10, scrollWidth: 10, clientHeight: 2, scrollHeight: Math.ceil(title.length / 10) };
+    const face = { classList: createMutableClassList() };
+    const foil = {
+      parentElement: face, clientWidth: width, clientHeight: 4,
+      set className(value) {
+        this.classList = createMutableClassList();
+        this.classList.add(...value.split(' '));
+      },
+      get scrollWidth() {
+        if (this.classList.contains('stacked')) return this.clientWidth;
+        return this.textContent.length + (this.classList.contains('tight') ? 0 : 2);
+      },
+      get scrollHeight() {
+        return this.textContent.split('\n').reduce((height, line) =>
+          height + 2 * Math.ceil(line.length / this.clientWidth), 0);
+      }
+    };
+    const stage = { isConnected: true, querySelector: () => foil, nextElementSibling: { querySelector: () => name } };
+    return { stage, foil, name, face };
+  }
+  const short = sample('星空', 8);
+  const tight = sample('春夏秋冬の物語', 8);
+  const long = sample('遠い夜空をめぐる旅の記録', 8);
+  const paired = sample('星座図鑑 : 夜の星を探す', 8);
+  const subtitle = sample('星座図鑑 : これは一行にも二行にもおさまらないとても長い副題のついた本です', 8);
+  const word = sample('Time:Keeperと夜の本棚', 6);
+  const samples = [short, tight, long, paired, subtitle, word];
+  sandbox.fitSeriesBoxTitles_(samples.map(item => item.stage));
+  assert(!short.foil.classList.contains('compact'), 'short titles retain the stars');
+  assert(tight.foil.classList.contains('tight') && !tight.face.classList.contains('two-lines'), 'tighten first');
+  assert(long.face.classList.contains('two-lines'), 'a long title uses the two-line jacket position');
+  assertEqual(paired.foil.textContent, '星座図鑑\n夜の星を探す', 'keep a subtitle that fits on its own line');
+  assertEqual(subtitle.foil.textContent, '星座図鑑', 'use the main title when the subtitle cannot fit');
+  assert(!subtitle.face.classList.contains('two-lines'), 'a short main title restores the single-line jacket position');
+  assert(subtitle.name.classList.contains('series-title-extended'), 'the full name gets a third line only if clipped');
+  assertEqual(word.foil.textContent, word.name.textContent, 'a colon in a name is not a subtitle separator');
+  subtitle.foil.clientWidth = 60;
+  subtitle.name.scrollHeight = 2;
+  sandbox.fitSeriesBoxTitles_([subtitle.stage]);
+  assertEqual(subtitle.foil.textContent, subtitle.name.textContent, 'fit from the complete name again on resize');
+  assert(!subtitle.name.classList.contains('series-title-extended'), 'remove unneeded title expansion on resize');
+}
+{
   const originalPwa = sandbox.window.ShumiLibraryPwa;
   const url = sandbox.seriesSpineThumbnailUrl_;
   const prefix = 'https://thumbnail.image.rakuten.co.jp/@0_mall/book/cabinet/';

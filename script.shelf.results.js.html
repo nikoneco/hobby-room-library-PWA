@@ -2,6 +2,7 @@
 let revealResultBookForReturn_ = null;
 
 function resetResultRenderQueue_() {
+  seriesBoxTitleObserver_?.disconnect();
   resetSeriesSpineReaders_();
   if (disconnectShelfWindow_) disconnectShelfWindow_();
   revealResultBookForReturn_ = null;
@@ -307,6 +308,7 @@ function createSearchResultSeriesCard_(group, viewMode, displayIndex) {
   } else {
     card.appendChild(box.stage);
     card.appendChild(content);
+    observeSeriesBoxTitle_(box.stage);
   }
 
   return card;

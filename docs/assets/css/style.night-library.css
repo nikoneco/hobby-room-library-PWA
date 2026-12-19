@@ -2979,6 +2979,34 @@ body.sandbox-redesign #result .card-view .series-box-frame .book-cover {
 .series-box-foil.compact { font-size: 5.6cqi; }
 .series-box-foil:not(.compact)::before,
 .series-box-foil:not(.compact)::after { content: "✦"; margin-inline: .4em; font-size: .72em; }
+.series-box-foil.tight { letter-spacing: 0; }
+/* Move the jacket up 1.35% of the face, keeping the same 79% height. */
+.series-box-front.two-lines .series-box-frame { top: 5.65%; bottom: 15.35%; }
+.series-box-foil.stacked {
+  bottom: 4.6%;
+  line-height: 1.1;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  text-overflow: clip;
+}
+body.sandbox-redesign #result .card-view .search-series-card .book-title.series-title-extended {
+  -webkit-line-clamp: 3;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  min-height: 0;
+  font-size: 1rem;
+  line-height: 1.42;
+}
+@media (max-width: 364px) {
+  body.sandbox-redesign #result .card-view .search-series-card .book-title.series-title-extended {
+    letter-spacing: -.03em;
+  }
+}
 .series-box-side {
   top: 14.12%;
   left: var(--case-face);
