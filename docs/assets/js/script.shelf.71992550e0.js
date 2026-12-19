@@ -2244,7 +2244,10 @@ function createSeriesBox_(img, title, ownedCount, group) {
     const filled = new Set();
     for (let i = 0; i < spines; i++) {
       if (members[i] && isCurrentSeriesBook_(group.representativeBook, members[i])) {
-        drawJacket(ctx, i, cover);
+        // A missing or masked front must not suppress eligible sibling volumes,
+        // nor should a disk cache override the front's own visibility decision.
+        if (cover) drawJacket(ctx, i, cover);
+        else drawBinding(ctx, i);
         filled.add(i);
       } else if (restoreSeriesSpine_(members[i], ctx, i * spineWidth)) {
         filled.add(i);
@@ -2302,17 +2305,19 @@ function createSeriesBox_(img, title, ownedCount, group) {
   // Sample the existing cover after it has been eligible to paint on its own.
   function finishCover(cover, candidate) {
     discardSide();
-    if (cover !== img || !cover.naturalWidth || !cover.naturalHeight ||
-        !candidate || candidate.label === 'NO_IMAGE' || candidate.generated) {
+    if (cover !== img || !candidate) {
       fromPanel.clear();
       return;
     }
 
+    const hasJacket = candidate.label !== 'NO_IMAGE' && !candidate.generated &&
+      cover.naturalWidth > 0 && cover.naturalHeight > 0 &&
+      !(cover.naturalWidth === 50 && cover.naturalHeight === 71);
     const { src, srcset, currentSrc, onload } = cover;
     const isCurrent = () => stage.isConnected && frame.firstElementChild === cover &&
-      cover.complete && cover.naturalWidth > 0 && cover.naturalHeight > 0 &&
+      cover.complete && (!hasJacket || (cover.naturalWidth > 0 && cover.naturalHeight > 0)) &&
       cover.src === src && cover.srcset === srcset && cover.currentSrc === currentSrc && cover.onload === onload;
-    let decoded = typeof cover.decode !== 'function';
+    let decoded = !hasJacket || typeof cover.decode !== 'function';
     let coverHadFrame = false;
     let hiddenFrames = 0;
 
@@ -2354,7 +2359,7 @@ function createSeriesBox_(img, title, ownedCount, group) {
       }
 
       pendingPaint = null;
-      if (!drawSpines(cover, isCurrent)) {
+      if (!drawSpines(hasJacket ? cover : null, isCurrent)) {
         fromPanel.clear();
         return false;
       }

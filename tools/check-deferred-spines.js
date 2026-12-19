@@ -195,10 +195,30 @@ async function main() {
     advanceFrame();
     const staleDecode = completeDecode;
     box.settle({ label: 'NO_IMAGE', detail: 'SensitiveHidden' });
+    advanceFrame();
+    advanceFrame();
     staleDecode();
     await Promise.resolve();
     assert.equal(frames.length, 0, 'late decode cannot revive a hidden cover');
-    assert.equal(box.side.children.length, 0);
+    assert.equal(draws.length, 1, 'the hidden cover contributes no artwork to the new bindings');
+  }
+
+  for (const candidate of [
+    { label: 'NO_IMAGE', generated: true },
+    { label: 'NO_IMAGE', detail: 'SensitiveHidden' }
+  ]) {
+    const { makeBox, advanceFrame, draws } = harness();
+    const box = makeBox(3, { naturalWidth: 0, naturalHeight: 0 });
+    box.books[0].sensitive = candidate.detail === 'SensitiveHidden';
+    box.settle(candidate);
+    advanceFrame();
+    advanceFrame();
+    assert.equal(draws.length, 0, 'a missing or hidden front is not sampled');
+    const second = box.books[1];
+    const img = { complete: true, naturalWidth: 300, naturalHeight: 430, getAttribute: () => second.candidate.url };
+    box.group.onSpineCover(1, second, img, second.candidate);
+    advanceFrame();
+    assert.deepEqual(draws.map(d => d.slot), [1], 'the next eligible volume still paints in its own position');
   }
 
   {
