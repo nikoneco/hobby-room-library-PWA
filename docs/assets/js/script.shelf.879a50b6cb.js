@@ -943,9 +943,12 @@ function decorateRoomMapMarker_(marker, config) {
   setRoomMapBoxStyle_(marker, config);
 }
 
+const roomMapGroups_ = new WeakMap();
+
 function createShelfRoomMapContent_(groups, options) {
   const opt = options || {};
   const content = document.createElement('div');
+  roomMapGroups_.set(content, groups);
   content.className = 'shelf-room-map-content';
   const viewport = document.createElement('div');
   viewport.className = opt.modal ? 'shelf-room-map-viewport modal' : 'shelf-room-map-viewport';
@@ -1031,8 +1034,15 @@ function createShelfRoomMapContent_(groups, options) {
   `;
   const move = actions.querySelector('.room-map-move');
   move.onclick = function() {
-    const target = document.getElementById(move.dataset.shelfTarget || '');
-    if (move.disabled || !target) return;
+    const targetId = move.dataset.shelfTarget;
+    if (move.disabled || !targetId) return;
+    if (opt.openShelf) {
+      closeShelfRoomMapOverlay_();
+      opt.openShelf(targetId);
+      return;
+    }
+    const target = document.getElementById(targetId);
+    if (!target) return;
     if (opt.modal) closeShelfRoomMapOverlay_();
     else setRoomMapDestination_(content);
     const group = groups.find((_, index) => getShelfNavTargetId_(index) === target.id);
@@ -1071,7 +1081,7 @@ function renderShelfRoomMap_(groups) {
       : '趣味部屋マップを開く';
     if (details.open) {
       syncRoomMapMatches_(content);
-      window.LibraryRoom?.directory(content);
+      window.LibraryRoom?.directory(content, groups);
     } else {
       window.LibraryRoom?.close(content);
       setRoomMapDestination_(content);
@@ -1119,7 +1129,15 @@ function mountShelfRoomMapPortal_(groups) {
   document.body.appendChild(renderShelfRoomMapOverlay_(groups));
 }
 
-function renderShelfRoomMapOverlay_(groups, location) {
+function openHomeRoomMap_(opener, groups, openShelf) {
+  unmountShelfRoomMapPortal_();
+  const overlay = renderShelfRoomMapOverlay_(groups, null, openShelf);
+  overlay.classList.add('room-map-from-home');
+  document.body.appendChild(overlay);
+  openShelfRoomMapOverlay_(opener);
+}
+
+function renderShelfRoomMapOverlay_(groups, location, openShelf) {
   const overlay = document.createElement(location ? 'dialog' : 'div');
   overlay.className = 'shelf-room-map-overlay';
   if (location) overlay.classList.add('shelf-room-map-book-location');
@@ -1187,6 +1205,7 @@ function renderShelfRoomMapOverlay_(groups, location) {
         if (bookLocationShelfMap_ !== overlay) return;
         closeBookLocationShelfMap_();
         closeBookPopupForNavigation_();
+        if (document.body.classList.contains('shelf-room-map-modal-open')) closeShelfRoomMapOverlay_();
         if (getCurrentViewMode_() === 'shelf' && locateShelfBook_(location.bookId)) return;
         showAllBookshelf(location.bookId);
       };
@@ -1207,7 +1226,7 @@ function renderShelfRoomMapOverlay_(groups, location) {
       panel.appendChild(actions);
     }
   } else {
-    panel.appendChild(createShelfRoomMapContent_(groups, { modal: true }));
+    panel.appendChild(createShelfRoomMapContent_(groups, { modal: true, openShelf }));
   }
 
   overlay.onclick = close;
@@ -1299,7 +1318,8 @@ function openShelfRoomMapOverlay_(opener) {
   overlay.querySelector('.shelf-room-map-viewport').scrollTop = 0;
   overlay.classList.add('open');
   document.body.classList.add('shelf-room-map-modal-open');
-  window.LibraryRoom?.directory(overlay.querySelector('.shelf-room-map-content'));
+  const content = overlay.querySelector('.shelf-room-map-content');
+  window.LibraryRoom?.directory(content, roomMapGroups_.get(content));
 
   const closeButton = overlay.querySelector('.shelf-room-map-modal-close');
   if (closeButton && typeof closeButton.focus === 'function') {
@@ -1316,6 +1336,7 @@ function closeShelfRoomMapOverlay_() {
   overlay.hidden = true;
   window.LibraryRoom?.close(overlay.querySelector('.shelf-room-map-content'));
   setRoomMapDestination_(overlay.querySelector('.shelf-room-map-content'));
+  if (overlay.classList.contains('room-map-from-home')) overlay.remove();
   document.body.classList.remove('shelf-room-map-modal-open');
   if (shelfRoomMapOpener_ && shelfRoomMapOpener_.isConnected) {
     shelfRoomMapOpener_.focus({ preventScroll: true });

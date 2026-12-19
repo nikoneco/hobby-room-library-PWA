@@ -36,7 +36,7 @@
     if (!sessions.size) release = setTimeout(() => {room = librarian = null}, 45000);
   }
 
-  function start(host, book) {
+  function start(host, book, groups) {
     if (!host || !window.DecompressionStream || !(window.WebGLRenderingContext || window.WebGL2RenderingContext)) return false;
     if (sessions.has(host)) return true;
     clearTimeout(release);
@@ -95,7 +95,7 @@
         view = module.guide;
         if (!view.open(host,book.book,book.config,book.position,asset)) fallback();
       } else {
-        view = module.directory(host,asset,fallback);
+        view = module.directory(host,asset,fallback,groups);
       }
     }).catch(fallback);
     return true;
@@ -103,9 +103,9 @@
 
   window.LibraryRoom = {
     book: (host,book,config,position) => start(host,{book,config,position}),
-    directory(host) {
+    directory(host, groups) {
       if (directory && directory !== host) close(directory);
-      if (start(host)) directory = host;
+      if (start(host, null, groups)) directory = host;
     },
     select: (host,id) => sessions.get(host)?.select(id),
     closeDirectory: () => close(directory),

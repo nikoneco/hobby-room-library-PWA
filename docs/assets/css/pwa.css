@@ -2556,3 +2556,124 @@ body.pwa-shell .shelf-room-map-canvas.room-in-3d {
   .shelf-room-map-modal-header:has(.room-view-switch,.room-load) {gap:7px;padding-inline:10px}
   .shelf-room-map-modal-header :is(.room-view-switch,.room-load) {font-size:12px; padding:6px 8px}
 }
+
+/* Both home actions use the space previously occupied by the shelf button. */
+body.pwa-shell #searchContainer.centered .bookshelf-cta-wrap {
+  display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:clamp(8px,2.5vw,14px);
+}
+body.pwa-shell #searchContainer.centered .bookshelf-cta-wrap .bookshelf-cta-card {
+  position:relative; display:grid; align-items:center; grid-template-areas:"icon title arrow";
+  grid-template-columns:auto minmax(0,1fr) auto; width:100%; min-width:0;
+  margin:0; padding:10px clamp(9px,3vw,18px); min-height:60px; gap:clamp(6px,2vw,12px);
+  text-align:left; border:1px solid var(--night-line-strong); border-radius:var(--night-radius-control);
+  color:var(--night-text); background:var(--night-bg-raised); box-shadow:none;
+}
+body.pwa-shell #searchContainer.centered .bookshelf-cta-card:is(:hover,:focus-visible) {
+  border-color:var(--night-accent);
+}
+body.pwa-shell #searchContainer .bookshelf-cta-card::after {display:none}
+body.pwa-shell .bookshelf-cta-card .bookshelf-cta-icon {width:25px;height:25px}
+body.pwa-shell .bookshelf-cta-card .bookshelf-cta-title {line-height:1.4;letter-spacing:0}
+@media (max-width:460px) {
+  body.pwa-shell #searchContainer.centered .bookshelf-cta-wrap .bookshelf-cta-card {
+    grid-template-columns:auto auto; grid-template-areas:"icon title"; justify-content:center; padding:9px 4px;
+  }
+  body.pwa-shell .bookshelf-cta-card .preview-cta-arrow {display:none}
+  body.pwa-shell .bookshelf-cta-card .bookshelf-cta-title {font-size:clamp(14px,4vw,16px)}
+}
+
+/* A row is a real button on the projected spines. Its label extends the
+   target into the clear space to the right, without covering other books. */
+.room-level-layer {position:absolute; inset:0; pointer-events:none; z-index:2}
+.room-level-layer button {
+  display:block; position:absolute; pointer-events:auto; cursor:pointer;
+  min-width:0; min-height:0; margin:0; padding:0; overflow:visible; border:0;
+  border-radius:2px; background:none; box-shadow:none; transform:none;
+  color:#fff1d5; font-family:inherit; text-align:left; line-height:1.15; touch-action:manipulation;
+}
+.room-level-layer button::before,.room-level-layer button::after {display:none}
+.room-level-layer button:focus-visible {outline:2px solid #fff5dc;outline-offset:-2px}
+.room-level-target .room-level-tag {
+  position:absolute; left:calc(100% + var(--tag-distance)); top:var(--tag-y);
+  height:var(--tag-height); translate:0 -50%; width:clamp(62px,21cqw,100px);
+}
+.room-level-tag {
+  display:flex; align-items:center; justify-content:space-between; gap:4px;
+  box-sizing:border-box; padding:0 clamp(5px,1.65cqw,10px); white-space:nowrap;
+  color:#fff1d5; background:#112630f5; border:1px solid #dcc08a8f;
+  border-radius:6px; font-size:clamp(11px,3.55cqw,15px); font-weight:550;
+  font-variant-numeric:tabular-nums;
+}
+.room-level-target .room-level-tag::before {
+  content:""; position:absolute; top:50%; right:100%; width:var(--line-length);
+  transform:rotate(var(--line-angle)); transform-origin:right center;
+  border-top:1px solid #f9d18ca3;
+}
+.room-level-tag b {letter-spacing:.03em}
+.room-level-tag span {font-size:.9em;color:#f0d5a5}
+.room-level-layer button:is([aria-pressed=true],:focus-visible) .room-level-tag {
+  background:#ffda90; color:#212525; border-color:#fff0ba;
+}
+.room-level-layer button[aria-pressed=true] .room-level-tag::before {border-color:#ffda90;border-width:2px}
+.room-level-layer button:is([aria-pressed=true],:focus-visible) .room-level-tag span {color:inherit}
+.room-level-layer button.room-level-other {left:6px; bottom:6px; min-height:32px}
+.room-level-other .room-level-tag {min-height:32px; font-size:clamp(11px,3.25cqw,14px)}
+@media (hover:hover) {
+  .room-level-layer button:hover .room-level-tag {border-color:#fff4d9;box-shadow:0 0 0 1px #f9d18c}
+}
+
+.room-map-directory.showing-room-books > :is(.room-map-directory-title,.room-map-directory-grid,.room-map-directory-note) {
+  display:none;
+}
+.room-level-panel {display:flex; flex-direction:column; height:clamp(270px,51dvh,485px)}
+.room-level-header {
+  display:flex; align-items:center; justify-content:space-between; gap:5px; margin-bottom:9px;
+  padding-bottom:8px; border-bottom:1px solid var(--map-divider);
+}
+.room-level-title {color:var(--map-ink);font-size:15px;line-height:1.45}
+.room-level-total {display:inline-block; margin-left:7px; font-size:13px; color:var(--map-muted); font-weight:500}
+.room-level-header button.room-level-back {
+  flex:none; height:38px; margin:0; padding:4px 9px; line-height:1.3; font-family:inherit;
+  font-size:13px; font-weight:600; background:var(--map-surface); color:var(--map-ink);
+  border:1px solid var(--map-line); border-radius:7px; box-shadow:none; cursor:pointer;
+}
+.room-level-list {
+  display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:13px 9px;
+  grid-auto-rows:max-content; min-height:0;
+  align-content:start; overflow:auto; overscroll-behavior:contain; padding:4px 3px 7px;
+  scrollbar-width:thin; scrollbar-color:var(--map-line) transparent;
+}
+.room-level-list button.room-level-book {
+  display:flex; flex-direction:column; align-items:center; gap:6px; min-width:0;
+  width:100%; min-height:0; padding:0; margin:0; font:inherit; cursor:pointer;
+  color:var(--map-ink); background:none; text-align:left; box-shadow:none;
+  border:0; border-radius:3px; transform:none;
+}
+.room-level-panel button::before,.room-level-panel button::after {display:none}
+.room-level-cover {
+  position:relative; display:block; flex:none; width:100%; aspect-ratio:2/3; overflow:hidden;
+  background:var(--map-surface); border-radius:2px 4px 4px 2px; box-shadow:0 2px 4px #0003;
+}
+.room-level-image {display:block;width:100%;height:100%;object-fit:contain}
+.room-level-volume {
+  position:absolute; bottom:3px; right:3px; padding:3px 5px; border-radius:3px;
+  background:#101820eb; color:#ffedc9; font-size:11px; font-weight:700; line-height:1.1;
+}
+.room-level-caption {
+  display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2;
+  width:100%; overflow:hidden; overflow-wrap:anywhere; white-space:normal;
+  font-size:12px; line-height:1.4; font-weight:550;
+}
+.room-level-panel button:focus-visible, .room-level-book:hover .room-level-cover {
+  outline:2px solid var(--map-selected); outline-offset:2px;
+}
+.room-level-empty {grid-column:1/-1; color:var(--map-muted); font-size:14px; text-align:center; margin:28px auto}
+@media (max-width:740px) {
+  .room-level-panel {height:244px}
+  .room-level-list {grid-template-columns:repeat(4,minmax(0,1fr))}
+  .room-level-header {padding-bottom:6px; margin-bottom:6px}
+}
+@media (max-width:359px) {
+  .room-level-list {grid-template-columns:repeat(3,minmax(0,1fr))}
+  .room-level-title {font-size:14px}
+}

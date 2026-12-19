@@ -140,6 +140,10 @@ window.addEventListener('DOMContentLoaded', function() {
   syncMobileAppDockState_();
   runLaunchActionFromUrl_();
 
+  document.querySelector('.top-room-btn')?.addEventListener('click', function() {
+    showAllBookshelf('', this);
+  });
+
   document.addEventListener('click', function(event) {
     const topShelfBtn = event.target && event.target.closest
       ? event.target.closest('.top-shelf-btn')

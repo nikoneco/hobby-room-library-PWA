@@ -158,29 +158,36 @@ function getUsableLocalBookshelfRevision_() {
   return String(manager.getRevision() || '');
 }
 
-function showAllBookshelf(targetBookId) {
+function prepareBookshelfView_() {
+  clearSearchFormValuesForBrowse_();
+  closeAdvancedSearchPanel_();
+
+  const container = document.getElementById('searchContainer');
+  if (container) {
+    container.classList.remove('centered');
+    container.classList.add('shrink');
+  }
+
+  const viewToggle = document.getElementById('viewToggle');
+  if (viewToggle) viewToggle.style.display = 'flex';
+
+  currentViewMode = 'shelf';
+  isShelfImmersiveMode = true;
+  isCardView = false;
+  resultViewModeChangedLocally = true;
+  updateViewToggleButtons_();
+}
+
+function showAllBookshelf(targetBookId, roomOpener) {
   const destinationId = typeof targetBookId === 'string' ? targetBookId.trim() : '';
-  const requestGeneration = beginResultRequest_();
+  const requestGeneration = beginResultRequest_(roomOpener ? 'room' : 'shelf');
   const initialJumpGeneration = shelfJumpGeneration;
-  const alreadyViewingShelf = lastResultKind === 'shelf' && isShelfImmersiveMode;
+  const alreadyViewingShelf = !roomOpener && lastResultKind === 'shelf' && isShelfImmersiveMode;
   try {
-    clearSearchFormValuesForBrowse_();
-    closeAdvancedSearchPanel_();
-
-    const container = document.getElementById('searchContainer');
-    if (container) {
-      container.classList.remove('centered');
-      container.classList.add('shrink');
-    }
-
-    const viewToggle = document.getElementById('viewToggle');
-    if (viewToggle) viewToggle.style.display = 'flex';
-
-    currentViewMode = 'shelf';
-    isShelfImmersiveMode = true;
-    isCardView = false;
-    resultViewModeChangedLocally = true;
-    updateViewToggleButtons_();
+    // The home map shares the shelf loader, but keeps the home form and its
+    // scroll position intact until the reader explicitly goes to a shelf.
+    if (!roomOpener) prepareBookshelfView_();
+    const loadingText = roomOpener ? '部屋を開いています' : '本棚を広げています';
 
     const localRevision = getUsableLocalBookshelfRevision_();
     let cachedBookshelf = null;
@@ -209,6 +216,27 @@ function showAllBookshelf(targetBookId) {
       const resultBooks = Array.isArray(loadedBooks) ? loadedBooks : [];
       if (!resultBooks.length && renderedFromCache) return;
 
+      if (roomOpener) {
+        hideSpinner();
+        openHomeRoomMap_(roomOpener, groupBooksByShelf_(resultBooks), targetId => {
+          if (!isCurrentResultRequest_(requestGeneration)) return;
+          prepareBookshelfView_();
+          renderLoadedShelf_(resultBooks, { keepScroll: true, statusParams: opt.statusParams });
+          // The first shelf layout initializes the scroll spy. Jump after
+          // it has been bound, unless the user has already moved elsewhere.
+          const generation = shelfJumpGeneration;
+          const target = document.getElementById(targetId);
+          window.requestAnimationFrame(() => {
+            if (target?.isConnected && generation === shelfJumpGeneration &&
+                isCurrentResultRequest_(requestGeneration)) scrollToRoomMapShelf_(target);
+          });
+        });
+        return;
+      }
+      renderLoadedShelf_(resultBooks, opt);
+    }
+
+    function renderLoadedShelf_(resultBooks, opt) {
       bookshelfPendingRestoreScroll = !destinationId && Boolean(opt.restoreScroll);
       lastResultKind = 'shelf';
       lastResult = resultBooks;
@@ -235,6 +263,7 @@ function showAllBookshelf(targetBookId) {
           return;
         }
       }
+      if (renderedFromCache && roomOpener) return;
       if (renderedFromCache && Array.isArray(lastResult)) {
         showSearchStatusResult_('shelf', lastResult.length, { source: 'cache', refreshFailed: true });
         return;
@@ -286,7 +315,7 @@ function showAllBookshelf(targetBookId) {
       renderedFromCache = true;
       finishBookshelfLoad_(cachedBookshelf.books, {
         restoreScroll: true,
-        statusParams: { source: 'cache', refreshing: true }
+        statusParams: { source: 'cache', refreshing: !roomOpener }
       });
     }
 
@@ -301,6 +330,13 @@ function showAllBookshelf(targetBookId) {
       if (!isCurrentResultRequest_(requestGeneration)) return;
       if (!Array.isArray(payload)) {
         failBookshelfLoad_(new Error('Bookshelf API returned an unexpected payload.'));
+        return;
+      }
+
+      // A late cache refresh must never reopen a dismissed map or replace
+      // a row the user is browsing. Use the new snapshot on the next visit.
+      if (roomOpener && renderedFromCache) {
+        writeBookshelfCache_(payload);
         return;
       }
 
@@ -360,7 +396,7 @@ function showAllBookshelf(targetBookId) {
         typeof manager.whenLoaded === 'function') {
       // A pending index usually wins within a frame. Avoid drawing two
       // different shelves and starting cover requests for the old one.
-      showSpinner('本棚を広げています', { kind: 'shelf' });
+      showSpinner(loadingText, { kind: 'shelf' });
       let waitingForIndex = true;
       const timer = window.setTimeout(continueAfterLocalLoad_, cachedBookshelf ? 250 : BOOKSHELF_INDEX_WAIT_MS_);
 
@@ -381,7 +417,7 @@ function showAllBookshelf(targetBookId) {
     }
 
     if (cachedBookshelf) showFallbackCache_();
-    else showSpinner('本棚を広げています', { kind: 'shelf' });
+    else showSpinner(loadingText, { kind: 'shelf' });
     requestBookshelf_(localRevision);
   } catch (e) {
     console.error('showAllBookshelf client error:', e);

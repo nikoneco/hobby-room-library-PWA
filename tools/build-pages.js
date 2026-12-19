@@ -112,7 +112,16 @@ function buildStaticIndex() {
 
   source = source.replace(
     /\s*<!-- PWA_REMOVE_START:series-status-home -->[\s\S]*?<!-- PWA_REMOVE_END:series-status-home -->/,
-    ''
+    `
+        <button type="button" class="bookshelf-cta-card top-room-btn" aria-haspopup="dialog">
+          <span class="bookshelf-cta-icon ui-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M3 7l9-5 9 5v10l-9 5-9-5z M3 7l9 5 9-5 M12 12v10 M12 2v4 M3 17l5-2.8 M21 17l-5-2.8"></path></svg>
+          </span>
+          <span class="bookshelf-cta-title">部屋を見る</span>
+          <span class="preview-cta-arrow ui-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"></path></svg>
+          </span>
+        </button>`
   );
 
   source = source.replace('<html>', '<html lang="ja">');
@@ -657,7 +666,7 @@ function writeRoomGuide() {
     if (matches[0] !== part + '.' + digest.slice(0,10) + '.bin') throw Error('Room asset hash mismatch');
     files[part] = './assets/room/' + matches[0];
   }
-  const code = ['rig','motion','directions','renderer','guide','directory']
+  const code = ['rig','motion','directions','renderer','guide','levels','directory']
     .map(name => source(name + '.js')).join('\n;\n') +
     '\nconst map = ' + JSON.stringify(JSON.parse(source('map.json'))) + ';\n' +
     'export {map, LibraryRoomGuide as guide, directory};\n';
@@ -669,7 +678,7 @@ function writeRoomGuide() {
   files.code = './assets/js/' + filename;
   return {
     script: source('loader.js').replace('__ROOM_FILES__', JSON.stringify(files)),
-    css: source('guide.css') + '\n' + source('directory.css')
+    css: ['guide.css','directory.css','levels.css'].map(source).join('\n')
   };
 }
 

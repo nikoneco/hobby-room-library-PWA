@@ -1521,7 +1521,7 @@
 
 ;// Small Pages entry point. The GAS UI can keep using the original flat map.
 (() => {
-  const files = {"shelves":"./assets/room/shelves.e129822e08.bin","librarian":"./assets/room/librarian.b3b7157646.bin","code":"./assets/js/room-guide.3ccf447e75.js"};
+  const files = {"shelves":"./assets/room/shelves.e129822e08.bin","librarian":"./assets/room/librarian.b3b7157646.bin","code":"./assets/js/room-guide.2967c16a09.js"};
   const sessions = new Map();
   const asset = {
     room: () => room,
@@ -1557,7 +1557,7 @@
     if (!sessions.size) release = setTimeout(() => {room = librarian = null}, 45000);
   }
 
-  function start(host, book) {
+  function start(host, book, groups) {
     if (!host || !window.DecompressionStream || !(window.WebGLRenderingContext || window.WebGL2RenderingContext)) return false;
     if (sessions.has(host)) return true;
     clearTimeout(release);
@@ -1616,7 +1616,7 @@
         view = module.guide;
         if (!view.open(host,book.book,book.config,book.position,asset)) fallback();
       } else {
-        view = module.directory(host,asset,fallback);
+        view = module.directory(host,asset,fallback,groups);
       }
     }).catch(fallback);
     return true;
@@ -1624,9 +1624,9 @@
 
   window.LibraryRoom = {
     book: (host,book,config,position) => start(host,{book,config,position}),
-    directory(host) {
+    directory(host, groups) {
       if (directory && directory !== host) close(directory);
-      if (start(host)) directory = host;
+      if (start(host, null, groups)) directory = host;
     },
     select: (host,id) => sessions.get(host)?.select(id),
     closeDirectory: () => close(directory),

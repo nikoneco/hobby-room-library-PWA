@@ -26,11 +26,14 @@ function clearPendingSearchChip_() {
 
 function beginResultRequest_(kind, keepDiscoverySource) {
   pwaSearchPerf_('cancelSearch', 'superseded');
-  cancelPreviewCountRequest_();
-  submittedSearchParams_ = null;
-  if (searchPreviewState_) {
-    searchPreviewState_ = null;
-    renderSearchStatus_();
+  // Opening a room over Home leaves the search draft and its count active.
+  if (kind !== 'room') {
+    cancelPreviewCountRequest_();
+    submittedSearchParams_ = null;
+    if (searchPreviewState_) {
+      searchPreviewState_ = null;
+      renderSearchStatus_();
+    }
   }
   resultRequestGeneration += 1;
   if (!keepDiscoverySource && discoverySource) setDiscoverySource_(null);

@@ -1,6 +1,6 @@
 // Keep the existing shelf buttons, search counts, focus order and jump action.
 // The directory stays available when the camera leaves the numbered overview.
-function directory(host, asset, fallback) {
+function directory(host, asset, fallback, groups = []) {
   const D = LibraryDirections;
   const frame = host.querySelector('.shelf-room-map-canvas');
   const pins = [...frame.querySelectorAll('button[data-room-key]')];
@@ -26,8 +26,10 @@ function directory(host, asset, fallback) {
   const presence = () => asset.hasReader() && document.body.classList.contains('pwa-librarian-presence');
   const quiet = () => reduce.matches || document.body.classList.contains('pwa-quiet-motion');
   let id, plan, target, start, last, blend, follow = false;
+  let group;
   let raf = 0, active = false, dead = false;
   const renderer = LibraryRoomRenderer.create(canvas,asset,schedule);
+  const levels = roomLevels(host,frame,asset.map,schedule);
   const selected = () => host.querySelector('.room-map-move').dataset.shelfTarget;
   const observer = new ResizeObserver(schedule);
   const prefs = new MutationObserver(() => {
@@ -45,6 +47,7 @@ function directory(host, asset, fallback) {
     schedule();
   }
   function setView(close, seconds) {
+    levels.reset();
     follow = close;
     blend = seconds && !quiet() && last ? {from:last, seconds} : null;
     viewpoint.hidden = !target;
@@ -64,6 +67,7 @@ function directory(host, asset, fallback) {
     }
     id = next;
     const pin = next && pins.find(p => p.dataset.shelfTarget === next);
+    group = pin && groups.find(g => g.key === pin.dataset.mapGroup);
     const nextTarget = targets.get(pin);
     const from = !quiet() && nextTarget && presence() && last?.pose;
     target = from ? D.redirect(nextTarget, from.center, targets.values()) : nextTarget;
@@ -132,7 +136,9 @@ function directory(host, asset, fallback) {
     frame.classList.toggle('room-camera-near',!wide);
     if (wide) layout(camera,aspect);
     try {
-      renderer.draw(scene,camera,progress,light,presence(),pose,actor);
+      const settled = follow && target && !blend && time >= duration;
+      const focus = settled ? levels.layout(target,group,camera,w,h) : scene;
+      renderer.draw(focus,camera,progress,light,presence(),pose,actor);
       last = {target:scene,camera,light,actor,pose,progress};
     } catch {
       lost();
@@ -155,6 +161,7 @@ function directory(host, asset, fallback) {
           camera:{...overview, yaw:overview.yaw-.11, pitch:.94, span:overview.span*1.13}}};
       }
     } else {
+      levels.reset();
       cancelAnimationFrame(raf);
       raf = 0;
       viewpoint.hidden = true;
@@ -171,6 +178,7 @@ function directory(host, asset, fallback) {
   }
   function close() {
     dead = true;
+    levels.reset();
     cancelAnimationFrame(raf);
     observer.disconnect();
     prefs.disconnect();

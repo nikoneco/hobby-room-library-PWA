@@ -491,6 +491,56 @@ function fixture() {
   assert.equal(run('lastResult'), fallback);
 }
 
+// The home map and shelf share data, but only an explicit jump should render
+// the shelf. A background response cannot steal focus or start a second jump.
+{
+  const {context,run,elements,scrolls,flushFrames} = fixture();
+  const opener = {};
+  const cached = [{title:'保存分',shelf:'④-上',location:'２'}];
+  const latest = [{title:'追加分',shelf:'③-上',location:'1'}];
+  const target = {isConnected:true};
+  elements.set('shelf-4',target);
+  const renders = [], jumps = [], opens = [];
+  let receive, written, status;
+  Object.assign(context, {
+    google:{script:{run:{
+      withSuccessHandler(handler) { receive = handler; return this; },
+      withFailureHandler() { return this; }, getBookshelfBooks() {}
+    }}},
+    clearSearchFormValuesForBrowse_() {}, hideSpinner() {},
+    renderSearchStatus_() {},
+    showSearchStatusResult_(kind, count, params) { status = params; },
+    readBookshelfCache_() { return {books:cached}; },
+    writeBookshelfCache_(books) { written = books; },
+    showResult(books) { renders.push(books); },
+    openHomeRoomMap_(button,groups,move) {
+      assert.equal(button,opener);
+      assert.equal(groups[0].key,'normal:④');
+      opens.push(move);
+    },
+    scrollToRoomMapShelf_(element) { jumps.push(element); }
+  });
+  const draft = run('searchPreviewState_ = { previewPending: true }');
+  context.showAllBookshelf('',opener);
+  assert.equal(run('searchPreviewState_'),draft,'keep pending counts when entering the room');
+  assert.equal(run('isShelfImmersiveMode'),false);
+  assert.equal(renders.length,0);
+  receive(latest);
+  assert.equal(written,latest);
+  assert.equal(opens.length,1);
+  context.beginResultRequest_();
+  opens[0]('shelf-4');
+  assert.equal(renders.length,0);
+  context.showAllBookshelf('',opener);
+  opens[1]('shelf-4');
+  flushFrames();
+  assert.deepEqual(renders,[cached]);
+  assert.deepEqual(jumps,[target]);
+  assert.equal(status.source,'cache');
+  assert.equal(status.refreshing,false);
+  assert.deepEqual(scrolls,[],'no competing scroll to the top');
+}
+
 async function checkDelayedBookshelfLoad_() {
   const { context, run, runTimedWait } = fixture();
   context.navigator.onLine = false;

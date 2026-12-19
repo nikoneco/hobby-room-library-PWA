@@ -314,5 +314,50 @@ function checkMapRetargeting() {
 }
 
 checkMapRetargeting();
+function checkLevelDirectory() {
+  const {roomLevelBooks, roomLevelRects} = require('./room-guide/levels');
+  const map = require('./room-guide/map.json');
+  const D = require('./room-guide/directions');
+  let total = 0;
+  for (const [key,shelf] of Object.entries(map.shelves)) {
+    const pc = key === 'PC横';
+    const target = D.locate(map,{type:pc ? 'pcside' : 'normal', groupSort:key});
+    const books = shelf.levels.flatMap(({key:row}) => {
+      const number = pc ? row : row.slice(1);
+      const name = pc ? key : key + '-' + row[0];
+      const full = String.fromCharCode(0xff10 + Number(number));
+      return [full,number+'段目',number].map(location => ({shelf:name,location,title:row}));
+    });
+    books.push(...['手前2','', '99', '0'].map(location => ({shelf:books[0].shelf,location})));
+    const [group] = context.groupBooksByShelf_(books);
+    const rows = roomLevelBooks(map,target,group,D.locate);
+    const other = rows.pop();
+    assert.equal(other.key,'other');
+    assert.equal(other.books.length,4);
+    assert.equal(other.scene.level,null);
+    assert.equal(rows.length,shelf.levels.length);
+    rows.forEach((row,index) => {
+      assert.equal(row.scene.level,shelf.levels[index]);
+      assert.deepEqual(row.books,books.slice(3*index,3*index+3));
+      row.books.forEach(book => assert.equal(D.locate(map,context.parseBookshelfPosition_(book)).level.key,row.key));
+    });
+    const empty = roomLevelBooks(map,target,{sections:[]},D.locate);
+    assert(empty.every(row => !row.books.length));
+    for (const width of [274,329,344,384,642]) {
+      const height = Math.round(width/1.16);
+      const camera = D.view(target,'shelf',width/height);
+      const rects = roomLevelRects(target,D.projection(camera,width/height),width,height);
+      rects.forEach((rect,i) => {
+        const {left,right,top,bottom,center,label,tagHeight} = rect;
+        assert(left>0 && right>left && right<width && top<center && center<bottom);
+        assert(label-tagHeight/2>0 && label+tagHeight/2<height && tagHeight>=24);
+        if (i) assert(rects[i-1].label+rects[i-1].tagHeight/2 <= label-tagHeight/2, key+' label overlap');
+      });
+    }
+    total += rows.length;
+  }
+  assert.equal(total,57);
+}
+checkLevelDirectory();
 require('./room-guide/check-motion');
 console.log('room guide checks ok: shelf-to-shelf routes, retargeting, motion, cleanup, fallback and ID navigation');
