@@ -1,11 +1,18 @@
-// The v07 miniature was sculpted holding the atlas with both hands. The
-// left sleeve, cuff, hand and embroidery occupy separate, disconnected islands
-// in its untextured block. Keep the atlas and the gripping hand intact.
+// In v12 the atlas and both arms share a single bone. Only the disconnected
+// left-arm islands below are replaced by the articulated arm while pointing.
 const LibrarySleeve = (() => {
-  function without(indices,vertexCount,islands) {
-    if (vertexCount !== 37573) throw Error('Unexpected v07 reader topology');
+  const cuts = new Map([
+    // Sleeve and cuff, then three gold buttons.
+    ['Attire',{count:37219,islands:[[25970,26935],[30768,30798]]}],
+    // Palm and fingers, then the sleeve embroidery and scalloped lace.
+    ['Embroidery',{count:12880,islands:[[611,1204],[11583,12880]]}]
+  ]);
+  function freeHand(indices,vertexCount,name) {
+    const cut=cuts.get(name);
+    if (!cut) return null;
+    if (vertexCount !== cut.count) throw Error('Unexpected v12 reader topology: '+name);
     const remove = new Uint8Array(vertexCount);
-    for (const [a,b] of islands) remove.fill(1,a,b);
+    for (const [a,b] of cut.islands) remove.fill(1,a,b);
     const keep = new Uint16Array(indices.length);
     let size = 0;
     for (let i=0; i<indices.length; i+=3) {
@@ -19,12 +26,6 @@ const LibrarySleeve = (() => {
     }
     return keep.subarray(0,size);
   }
-
-  // A second, rigid line was sculpted above the painted mouth. Leave it
-  // out of both poses so it cannot show through the moving lip corners.
-  const expressive=(indices,count)=>without(indices,count,[[18088,18140]]);
-  const freeHand=(indices,count)=>without(indices,count,
-    [[17028,17316],[17398,17480],[17620,17760],[17852,18088]]);
 
   // Each piece is in its joint's local millimetres, longitudinal axis +X.
   // Closed rings at the elbow and knuckles preserve their volume when bent.
@@ -87,6 +88,6 @@ const LibrarySleeve = (() => {
     return {tex:-1,xyz:new Int16Array(xyz),col:new Uint8Array(col),ids:new Uint16Array(ids),
       joints:new Uint8Array(joints),weights:new Uint8Array(weights)};
   }
-  return {expressive,freeHand,geometry};
+  return {freeHand,geometry};
 })();
 if (typeof module!=='undefined') module.exports=LibrarySleeve;

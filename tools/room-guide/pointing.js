@@ -52,7 +52,7 @@ const LibraryPoint = ((R,D) => {
     const actor={x,y,z,pitch,yaw:target.yaw,span,cut:1};
     // The same drawer may be above eye level in the directory and below
     // it in the close-up. Use the mark on screen for both performances.
-    const eye=project(D.projection(actor,aspect),add(pos,[0,.456,0]));
+    const eye=project(D.projection(actor,aspect),add(pos,[0,.479,0]));
     const elevation=sin(atan2(goal[1]-eye[1],(goal[0]-eye[0])*aspect));
     return {goal,camera:actor,elevation};
   }
@@ -162,7 +162,7 @@ const LibraryPoint = ((R,D) => {
     const upper=local([-.772,-1.134],[-.405-.49*g.bend,bearing],g.elbow);
     const elbow=add(root,rotate(upper,[.072,0,0]));
     const angle=angleFrom(elbow);
-    const lower=local([-2.47,-.292],[-.156-.44*g.bend,angle+.024-.34*clamp(angle)],g.fore);
+    const lower=local([-2.47,-.38],[-.156-.44*g.bend,angle+.024-.34*clamp(angle)],g.fore);
     const wrist=add(elbow,rotate(lower,[.070,0,0]));
     const aim=angleFrom(wrist);
     const palm=local([-2.602,.099-.36*g.arc],[0,aim-.118],g.hand);

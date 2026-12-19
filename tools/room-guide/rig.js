@@ -27,25 +27,25 @@ const LibraryRig = (() => {
   bone('Travel',null,0,0,0);
   bone('Hips','Travel',0,.287,0);
   bone('Chest','Hips',0,.305,0);
-  bone('Gaze','Chest',0,.396,-.0015);
-  bone('Atlas','Chest',0,.375,.0036);
-  bone('Mantle','Gaze',.007,.518,-.053);
+  bone('Gaze','Chest',0,.419,-.0015);
+  bone('Atlas','Chest',0,.38696,.0036);
+  bone('Mantle','Gaze',.007,.541,-.053);
   for (const s of [-1,1]){
     const f=s===1?'.L':'.R';
     bone('Thigh'+f,'Hips',s*.031,.2295,0);
     bone('Shin'+f,'Thigh'+f,s*.0328,.1302,0);
     bone('Shoe'+f,'Shin'+f,s*.03465,.0311,0);
-    bone('Ear'+f,'Gaze',s*.109,.592,-.012);
-    bone('Temple'+f,'Gaze',s*.123,.447,.045);
-    bone('Wave'+f,'Mantle',s*.14,.389,-.042);
-    bone('Tip'+f,'Wave'+f,s*.172,.234,-.046);
+    bone('Ear'+f,'Gaze',s*.109,.615,-.012);
+    bone('Temple'+f,'Gaze',s*.123,.47,.045);
+    bone('Wave'+f,'Mantle',s*.14,.412,-.042);
+    bone('Tip'+f,'Wave'+f,s*.172,.24555619,-.046);
   }
-  bone('Wave','Mantle',0,.393,-.102);
-  bone('Tip','Wave',0,.24,-.139);
+  bone('Wave','Mantle',0,.416,-.102);
+  bone('Tip','Wave',0,.25222999,-.139);
   bone('Skirt','Hips',0,.278,0);
   for (const f of ['Front','Back','Left','Right']) bone('Hem.'+f,'Skirt',0,.254,0);
   bone('Charms','Hips',.045,.284,.048);
-  bone('Tassel','Gaze',.151,.492,.066);
+  bone('Tassel','Gaze',.151,.515,.066);
 
   // Weights follow the volume instead of topology. Lace, embroidery, painted
   // strokes and the spline tips therefore follow the same fabric or lock.

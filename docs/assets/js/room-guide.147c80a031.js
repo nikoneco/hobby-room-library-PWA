@@ -27,25 +27,25 @@ const LibraryRig = (() => {
   bone('Travel',null,0,0,0);
   bone('Hips','Travel',0,.287,0);
   bone('Chest','Hips',0,.305,0);
-  bone('Gaze','Chest',0,.396,-.0015);
-  bone('Atlas','Chest',0,.375,.0036);
-  bone('Mantle','Gaze',.007,.518,-.053);
+  bone('Gaze','Chest',0,.419,-.0015);
+  bone('Atlas','Chest',0,.38696,.0036);
+  bone('Mantle','Gaze',.007,.541,-.053);
   for (const s of [-1,1]){
     const f=s===1?'.L':'.R';
     bone('Thigh'+f,'Hips',s*.031,.2295,0);
     bone('Shin'+f,'Thigh'+f,s*.0328,.1302,0);
     bone('Shoe'+f,'Shin'+f,s*.03465,.0311,0);
-    bone('Ear'+f,'Gaze',s*.109,.592,-.012);
-    bone('Temple'+f,'Gaze',s*.123,.447,.045);
-    bone('Wave'+f,'Mantle',s*.14,.389,-.042);
-    bone('Tip'+f,'Wave'+f,s*.172,.234,-.046);
+    bone('Ear'+f,'Gaze',s*.109,.615,-.012);
+    bone('Temple'+f,'Gaze',s*.123,.47,.045);
+    bone('Wave'+f,'Mantle',s*.14,.412,-.042);
+    bone('Tip'+f,'Wave'+f,s*.172,.24555619,-.046);
   }
-  bone('Wave','Mantle',0,.393,-.102);
-  bone('Tip','Wave',0,.24,-.139);
+  bone('Wave','Mantle',0,.416,-.102);
+  bone('Tip','Wave',0,.25222999,-.139);
   bone('Skirt','Hips',0,.278,0);
   for (const f of ['Front','Back','Left','Right']) bone('Hem.'+f,'Skirt',0,.254,0);
   bone('Charms','Hips',.045,.284,.048);
-  bone('Tassel','Gaze',.151,.492,.066);
+  bone('Tassel','Gaze',.151,.515,.066);
 
   // Weights follow the volume instead of topology. Lace, embroidery, painted
   // strokes and the spline tips therefore follow the same fabric or lock.
@@ -757,14 +757,21 @@ const LibraryDirections = (() => {
 if (typeof module !== 'undefined') module.exports = LibraryDirections;
 
 ;
-// The v07 miniature was sculpted holding the atlas with both hands. The
-// left sleeve, cuff, hand and embroidery occupy separate, disconnected islands
-// in its untextured block. Keep the atlas and the gripping hand intact.
+// In v12 the atlas and both arms share a single bone. Only the disconnected
+// left-arm islands below are replaced by the articulated arm while pointing.
 const LibrarySleeve = (() => {
-  function without(indices,vertexCount,islands) {
-    if (vertexCount !== 37573) throw Error('Unexpected v07 reader topology');
+  const cuts = new Map([
+    // Sleeve and cuff, then three gold buttons.
+    ['Attire',{count:37219,islands:[[25970,26935],[30768,30798]]}],
+    // Palm and fingers, then the sleeve embroidery and scalloped lace.
+    ['Embroidery',{count:12880,islands:[[611,1204],[11583,12880]]}]
+  ]);
+  function freeHand(indices,vertexCount,name) {
+    const cut=cuts.get(name);
+    if (!cut) return null;
+    if (vertexCount !== cut.count) throw Error('Unexpected v12 reader topology: '+name);
     const remove = new Uint8Array(vertexCount);
-    for (const [a,b] of islands) remove.fill(1,a,b);
+    for (const [a,b] of cut.islands) remove.fill(1,a,b);
     const keep = new Uint16Array(indices.length);
     let size = 0;
     for (let i=0; i<indices.length; i+=3) {
@@ -778,12 +785,6 @@ const LibrarySleeve = (() => {
     }
     return keep.subarray(0,size);
   }
-
-  // A second, rigid line was sculpted above the painted mouth. Leave it
-  // out of both poses so it cannot show through the moving lip corners.
-  const expressive=(indices,count)=>without(indices,count,[[18088,18140]]);
-  const freeHand=(indices,count)=>without(indices,count,
-    [[17028,17316],[17398,17480],[17620,17760],[17852,18088]]);
 
   // Each piece is in its joint's local millimetres, longitudinal axis +X.
   // Closed rings at the elbow and knuckles preserve their volume when bent.
@@ -846,7 +847,7 @@ const LibrarySleeve = (() => {
     return {tex:-1,xyz:new Int16Array(xyz),col:new Uint8Array(col),ids:new Uint16Array(ids),
       joints:new Uint8Array(joints),weights:new Uint8Array(weights)};
   }
-  return {expressive,freeHand,geometry};
+  return {freeHand,geometry};
 })();
 if (typeof module!=='undefined') module.exports=LibrarySleeve;
 
@@ -905,7 +906,7 @@ const LibraryPoint = ((R,D) => {
     const actor={x,y,z,pitch,yaw:target.yaw,span,cut:1};
     // The same drawer may be above eye level in the directory and below
     // it in the close-up. Use the mark on screen for both performances.
-    const eye=project(D.projection(actor,aspect),add(pos,[0,.456,0]));
+    const eye=project(D.projection(actor,aspect),add(pos,[0,.479,0]));
     const elevation=sin(atan2(goal[1]-eye[1],(goal[0]-eye[0])*aspect));
     return {goal,camera:actor,elevation};
   }
@@ -1015,7 +1016,7 @@ const LibraryPoint = ((R,D) => {
     const upper=local([-.772,-1.134],[-.405-.49*g.bend,bearing],g.elbow);
     const elbow=add(root,rotate(upper,[.072,0,0]));
     const angle=angleFrom(elbow);
-    const lower=local([-2.47,-.292],[-.156-.44*g.bend,angle+.024-.34*clamp(angle)],g.fore);
+    const lower=local([-2.47,-.38],[-.156-.44*g.bend,angle+.024-.34*clamp(angle)],g.fore);
     const wrist=add(elbow,rotate(lower,[.070,0,0]));
     const aim=angleFrom(wrist);
     const palm=local([-2.602,.099-.36*g.arc],[0,aim-.118],g.hand);
@@ -1279,7 +1280,7 @@ const LibraryOrbit=(D=>{
 if(typeof module!=='undefined')module.exports=LibraryOrbit;
 
 ;
-// Shared WebGL 1/2 renderer for the baked v05 room and the skinned v04 reader.
+// Shared WebGL 1/2 renderer for the baked v05 room and the skinned v12 reader.
 // All room vertices are in world space. The gold frame uses the row's own basis.
 const LibraryRoomRenderer = (() => {
 'use strict';
@@ -1346,9 +1347,9 @@ function create(canvas, source, redraw) {
     webgl2 ? '#version 300 es' : '',
     webgl2 ? 'in vec3 position; in vec4 color; out mediump vec3 linearColor;' :
       'attribute vec3 position; attribute vec4 color; varying mediump vec3 linearColor;',
-    webgl2 ? 'in vec2 texCoord; out mediump vec2 st;' : 'attribute vec2 texCoord; varying mediump vec2 st;',
     webgl2 ? 'in vec4 joints, weights;' : 'attribute vec4 joints, weights;',
-    webgl2 ? 'in vec3 lids; out mediump vec3 skin;' : 'attribute vec3 lids; varying mediump vec3 skin;',
+    webgl2 ? 'in vec3 morph;' : 'attribute vec3 morph;',
+    'uniform float lift;',
     webgl2 ? 'out mediump vec3 world;' : 'varying mediump vec3 world;',
     'uniform mat4 camera; uniform mediump int kind; uniform vec4 placement;',
     'uniform vec4 pose['+(LibraryRig.bones.length*3)+'];',
@@ -1363,13 +1364,12 @@ function create(canvas, source, redraw) {
     '    gl_Position.xy+=position.xy*placement.xy;',
     '    return;',
     '  }',
-    '  st=texCoord; linearColor = color.rgb; skin=lids;',
-    '  if(kind==1 || kind==2){',
-    '    vec4 p=vec4(position/40000.0,1.0);',
+    '  linearColor = color.rgb;',
+    '  if(kind==1){',
+    '    vec4 p=vec4(position/40000.0+morph*(lift*.000001),1.0);',
     '    vec3 v=weights.x*joint(joints.x,p) + weights.y*joint(joints.y,p);',
     '    v+=weights.z*joint(joints.z,p) + weights.w*joint(joints.w,p);',
-    '    vec3 q=vec3(placement.x+placement.z*v.x+placement.w*v.z, v.y+0.005, placement.y+placement.z*v.z-placement.w*v.x);',
-    '    gl_Position = camera * vec4(q,1.0);',
+    '    gl_Position = camera * vec4(v+vec3(0.,.005,0.),1.0);',
     '    return;',
     '  }',
     '  gl_Position = camera * vec4(position, 1.0);',
@@ -1377,10 +1377,8 @@ function create(canvas, source, redraw) {
   ].join('\n');
   const fragmentSource = [
     webgl2 ? '#version 300 es' : '',
-    'precision mediump float; uniform mediump int kind; uniform sampler2D pigment; uniform vec4 paint;',
-    webgl2 ? 'in mediump vec2 st;' : 'varying mediump vec2 st;',
+    'precision mediump float; uniform mediump int kind; uniform vec4 paint;',
     webgl2 ? 'in mediump vec3 linearColor; out vec4 pixel;' : 'varying mediump vec3 linearColor;',
-    'uniform mediump vec3 expression;',
     'uniform vec4 aisle;',
     'uniform vec2 depthFade;',
     webgl2 ? 'in mediump vec3 world;' : 'varying mediump vec3 world;',
@@ -1458,131 +1456,11 @@ function create(canvas, source, redraw) {
       return mix(lit,base*(.77+.23*tint)+.035*glow,closeUp);
     }
     `,
-    webgl2 ? 'in mediump vec3 skin;' : 'varying mediump vec3 skin;',
-    webgl2 ? 'vec3 paintAt(vec2 v){return texture(pigment,v).rgb;}' :
-      'vec3 paintAt(vec2 v){return texture2D(pigment,v).rgb;}',
-    // v08. The two irises, brows and mouth share the original face atlas.
-    // Work in each eye's local coordinates so a turn moves the pupils in
-    // parallel under the painted lashes. Positive focus.y means looking up.
-    `
-    uniform vec4 focus;
-    vec3 glance(vec3 source, float u) {
-      float side = sign(st.x - .5);
-      float x = (u - .215) / .131;
-      vec2 aim = vec2(side * focus.x, focus.y);
-      vec2 p = vec2((u - .210 + .047 * (st.y - .5)) / .078, (st.y - .502) / .096);
-      vec2 shift = aim * vec2(.478, -.319);
-      vec2 q = (p - shift) / (1. - abs(aim) * vec2(.047, .025));
-
-      // Only paint inside the eye opening. Keep the edge ink, upper
-      // lashes and corner shadows fixed as the sclera comes into view.
-      float upper = .441 + .055*x*x - .013*x;
-      float lower = .579 - .028*x*x;
-      float aperture = smoothstep(upper-.012, upper+.002, st.y) *
-                       (1.-smoothstep(lower-.001, lower+.008, st.y));
-      float hue = source.b - source.r;
-      float surround = max(smoothstep(.012,.086,hue),
-                           smoothstep(.5,.7,source.r) * smoothstep(-.137,-.093,hue));
-      float center = smoothstep(upper-.002,upper+.004,st.y) *
-                     (1.-smoothstep(lower-.001,lower+.003,st.y)) *
-                     (1.-smoothstep(1.048,1.144,length(p)));
-      float exposed = smoothstep(.005,.224,length(aim)) * aperture * max(center, surround);
-      float shadow = smoothstep(.022, .031, st.y - upper);
-      vec3 white = mix(vec3(.80,.702,.719),vec3(.99,.932,.906),shadow);
-
-      // The top and bottom of the painted iris are normally hidden. Roll
-      // the sample into its visible arc and complete the dark limbal rim.
-      float sy = .502 + .096*q.y;
-      float lateral = clamp(q.x, -.99, .99);
-      float v = clamp(sy, .448 + .034*lateral*lateral - .010*lateral, .569);
-      float h = .210 - .047*(v-.5) + .078*lateral;
-      vec3 iris = paintAt(vec2(.5 + side*h, v));
-      // The reflection rides the cornea. Recover blue under the painted
-      // glint from the opposite side, then sample that glint separately.
-      vec2 atlas = vec2(.5 + side*.211, .502);
-      vec2 uv = vec2(.5 + side*h, v);
-      float spot = smoothstep(.004,.013,uv.x-atlas.x) *
-                   (1.-smoothstep(.482,.493,v)) * smoothstep(.137,.468,iris.r);
-      iris = mix(iris, paintAt(vec2(2.*atlas.x-uv.x,v)), spot);
-      vec2 light = st - vec2(side*shift.x*.041, shift.y*.023);
-      vec3 shine = paintAt(light);
-      float glow = (1.-smoothstep(.018,.026,abs(light.x-atlas.x-.032))) *
-                   (1.-smoothstep(.016,.022,abs(light.y-.464)));
-      iris = mix(iris,shine,glow*smoothstep(.25,.776,shine.r));
-      float radius = length(q);
-      vec3 rim = mix(vec3(.056,.058,.158),vec3(.141,.206,.425),smoothstep(-.4,.86,q.y));
-      iris = mix(iris, rim, smoothstep(.906,.987,radius));
-      vec3 eye = mix(iris, white, smoothstep(.979,1.023,radius));
-      return mix(source,eye,exposed);
-    }
-
-    vec3 expressionAt(vec3 tex) {
-      float u = abs(st.x-.5);
-      float lift = focus.z;
-      float smile = focus.w;
-      if (st.y < .395) {
-        float brow = smoothstep(.26,.303,st.y)*(1.-smoothstep(.356,.395,st.y));
-        float arch = (.019 + .033*(.21-u) + .004*focus.x*sign(st.x-.5)) * lift + .009 * smile;
-        return paintAt(st + vec2(0.,brow*arch));
-      }
-      if (st.y < .587 && u > .092 && u < .35) return glance(tex, u);
-      if (st.y > .656 && st.y < .772 && u < .094) {
-        // Keep the little drawn smile as the resting line. The corners
-        // rise before the lips part, then settle after the lids reopen.
-        float a = (smile-.29);
-        float w = 1. + .49*a;
-        float x = u / (.047*w);
-        vec2 uv = vec2(.5+(st.x-.5)/w, st.y + a*(.001+.012*min(x*x,1.)));
-        vec3 lip = paintAt(uv);
-        float open = smoothstep(.41,.96,smile);
-        float arc = max(0.,1.-x*x);
-        float y = st.y-(.721-.014*x*x-a*(.001+.012*x*x));
-        float stroke = (1.-smoothstep(.0014,.0045,abs(y))) * (1.-smoothstep(.814,1.,x));
-        lip = mix(lip,vec3(.525,.218,.259),stroke);
-        float depth = .034*open*arc;
-        float inside = smoothstep(-.003,.001,y)*(1.-smoothstep(depth-.001,depth+.003,y));
-        vec3 rose = mix(vec3(.46,.137,.19),vec3(.973,.475,.504),
-                        smoothstep(.013,.021,y-.018*x*x));
-        float edge = smoothstep(depth-.005,depth,y);
-        return mix(lip,mix(rose,vec3(.615,.212,.205),edge),inside*open*(1.-smoothstep(.88,1.,x)));
-      }
-      vec2 cheek = (vec2(u,st.y)-vec2(.255,.634))/vec2(.13,.058);
-      float blush = smoothstep(.3,.99,smile)*(1.-smoothstep(.04,1.,length(cheek)));
-      return tex * (1. - vec3(0.,.092,.069)*blush);
-    }
-    `,
-    'vec3 blink(vec3 original){',
-    '  float c=expression.x, joy=expression.y;',
-    '  c+=.16*c*(1.-c)*sign(st.x-.5);',
-    '  float u=abs(st.x-.5), x=(u-.215)/.131, t=st.y;',
-    '  float extent=smoothstep(.065,.104,u)*(1.-smoothstep(.407,.436,u));',
-    '  extent*=smoothstep(.365,.396,t)*(1.-smoothstep(.582,.608,t));',
-    '  float outer=smoothstep(.60,1.19,x);',
-    '  float joinY=.527-.048*joy+(.073*joy-.036)*x*x-.026*outer;',
-    '  float top=mix(.417+.061*x*x-.031*outer,joinY,c);',
-    '  float bottom=mix(.581-.033*x*x,joinY,c);',
-    '  bottom-=c*(1.-c)*(.118*joy+.287*(x-.046)*(x-.046));',
-    '  float openBand=smoothstep(top-.002,top+.002,t)*(1.-smoothstep(bottom-.003,bottom+.001,t));',
-    '  openBand*=1.-smoothstep(.93,1.08,abs(x));',
-    '  float cover=smoothstep(0.,.21,c)*(1.-openBand);',
-    '  float w=(.009-.0025*c)*(1.-smoothstep(.44,1.12,abs(x-.045)));',
-    '  float ink=(1.-smoothstep(w,w+.0038,abs(t-top)))*(1.-smoothstep(.95,1.13,abs(x)));',
-    '  float lash=abs(t-top+.029*smoothstep(.66,1.07,x));',
-    '  ink=max(ink,(1.-smoothstep(.001,.004,lash))*smoothstep(.66,.79,x)*(1.-smoothstep(.80,1.,x)));',
-    '  vec3 base=mix(linearColor,skin,mix(smoothstep(.04,.83,c),cover,extent));',
-    '  vec3 pigmentColor=mix(original,paintAt(vec2(st.x,.376)),extent*cover);',
-    '  return base*mix(pigmentColor,vec3(.16,.084,.107),ink*extent*smoothstep(0.,.22,c));',
-    '}',
     'void main() {',
     '  vec3 linear = clamp(linearColor, 0.0, 1.0);',
     '  vec3 curved = 1.055 * pow(linear, vec3(1.0 / 2.4)) - 0.055;',
     '  vec3 srgb = mix(12.92 * linear, curved, step(vec3(0.0031308), linear));',
     '  if(kind>0)srgb=linearColor;',
-    '  if(kind==2){',
-    '    vec3 tex=paintAt(st);',
-    '    if(expression.z>0.) tex=expressionAt(tex);',
-    '    srgb=expression.x*expression.z>0. ? blink(tex) : srgb*tex;',
-    '  }',
     '  if(kind==0)srgb=roomLight(srgb);',
     '  vec4 value = kind==3 ? paint : vec4(srgb*paint.rgb, paint.a);',
     '  if(kind==4){',
@@ -1601,17 +1479,30 @@ function create(canvas, source, redraw) {
     '}',
   ].join('\n');
 
-  const program = gl.createProgram();
-  for (const [type, source] of [[gl.VERTEX_SHADER, vertexSource], [gl.FRAGMENT_SHADER, fragmentSource]]) {
-    const shader = gl.createShader(type);
-    gl.shaderSource(shader, source);
-    gl.compileShader(shader);
-    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
-    gl.attachShader(program, shader);
-    gl.deleteShader(shader);
+  function link(vertexSource,fragmentSource) {
+    const program=gl.createProgram();
+    try {
+      for (const [type, source] of [[gl.VERTEX_SHADER, vertexSource], [gl.FRAGMENT_SHADER, fragmentSource]]) {
+        const shader = gl.createShader(type);
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+          const message=gl.getShaderInfoLog(shader);
+          gl.deleteShader(shader);
+          throw new Error(message);
+        }
+        gl.attachShader(program, shader);
+        gl.deleteShader(shader);
+      }
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+      return program;
+    } catch (error) {
+      gl.deleteProgram(program);
+      throw error;
+    }
   }
-  gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+  const program=link(vertexSource,fragmentSource);
 
   const matrix = gl.getUniformLocation(program, 'camera');
   const position = gl.getAttribLocation(program, 'position');
@@ -1670,13 +1561,11 @@ function create(canvas, source, redraw) {
 
   const paint = gl.getUniformLocation(program, 'paint');
   const mode = gl.getUniformLocation(program, 'kind');
-  const uv = gl.getAttribLocation(program, 'texCoord');
   const jointAttr = gl.getAttribLocation(program, 'joints');
   const weightAttr = gl.getAttribLocation(program, 'weights');
-  const lidsAttr = gl.getAttribLocation(program, 'lids');
+  const morph = gl.getAttribLocation(program, 'morph');
+  const lift = gl.getUniformLocation(program, 'lift');
   const palette = gl.getUniformLocation(program,'pose[0]');
-  const expression = gl.getUniformLocation(program,'expression');
-  const focus = gl.getUniformLocation(program,'focus');
   const aisle = gl.getUniformLocation(program,'aisle');
   const depthFade = gl.getUniformLocation(program,'depthFade');
   const closeUp = gl.getUniformLocation(program,'closeUp');
@@ -1706,101 +1595,201 @@ function create(canvas, source, redraw) {
   gl.clearColor(0,0,0,0);
   if (gl.getError() !== gl.NO_ERROR) throw new Error('Room buffers unavailable');
 
+  // The v12 skin material is expensive compared with the room shader.
+  // Compile it only for an enabled guide and run it only on the face.
+  function faceMaterial(data) {
+    const version=webgl2 ? '#version 300 es\n' : '';
+    const attr=webgl2 ? 'in' : 'attribute';
+    const vertex=live=>version+`
+      precision highp float;
+      ${attr} vec3 position, normal, delta;
+      ${attr} vec2 uv;
+      uniform mat4 camera;
+      uniform vec4 head[3];
+      uniform float cheek;
+      ${webgl2?'out':'varying'} ${live?'highp':'mediump'} vec2 faceUV;
+      ${webgl2?'out':'varying'} highp vec3 N, Veye;
+      ${webgl2?'out':'varying'} highp float cameraX;
+      // The GLB gives most texels to the eyes. Restore the material's UV
+      // coordinates at the vertices, before interpolation across the face.
+      float unfold(float x,float p,float b) {
+        if(x<b)return x*p/b;
+        if(x>1.-b)return 1.-(1.-x)*p/b;
+        return p+(x-b)*(1.-2.*p)/(1.-2.*b);
+      }
+      void main(){
+        vec4 p=vec4(position/40000.+delta*(cheek*.000001),1.);
+        vec3 v=vec3(dot(head[0],p),dot(head[1],p),dot(head[2],p));
+        gl_Position=camera*vec4(v+vec3(0.,.005,0.),1.);
+        N=vec3(dot(head[0].xyz,normal),dot(head[1].xyz,normal),dot(head[2].xyz,normal));
+        Veye=-normalize(vec3(camera[0].z,camera[1].z,camera[2].z));
+        cameraX=dot(Veye,vec3(head[0].x,head[1].x,head[2].x));
+        faceUV=${live?'vec2(unfold(uv.x,.091,.034),1.-unfold(uv.y,.24,.064))':'uv'};
+      }`;
+    const result=webgl2?'pixel':'gl_FragColor';
+    const sample=webgl2?'texture':'texture2D';
+    const output=webgl2?'out vec4 pixel;':'';
+    if (webgl2 || (gl.getExtension('OES_standard_derivatives') &&
+        gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER,gl.HIGH_FLOAT)?.precision)) {
+      const fragment=version+(webgl2?'':'#extension GL_OES_standard_derivatives : enable\n')+`
+        precision highp float;
+        ${webgl2?'in':'varying'} highp vec2 faceUV;
+        ${webgl2?'in':'varying'} highp vec3 N, Veye;
+        ${webgl2?'in':'varying'} highp float cameraX;
+        uniform sampler2D shadeMap;
+        uniform vec4 eyes, feeling;
+        uniform float alpha;
+        float edgeDot;
+        ${output}
+        ${data.pigment.replace('texture(shadeMap',sample+'(shadeMap')}
+        void main(){
+          vec3 n=normalize(N);
+          float light=dot(n,vec3(-.43,.725,.53));
+          edgeDot=abs(dot(n,Veye));
+          // The original material's jaw channel stays closed, even at the apex.
+          vec3 tone=pigment3(eyes.x,eyes.y,eyes.z,eyes.w,feeling.x,feeling.y,0.,feeling.z,feeling.w);
+          tone*=vec3(.977,.984,1.);
+          tone*=mix(vec3(1.),vec3(.961,.953,.949),smoothstep(.556,.707,faceUV.y));
+          tone*=mix(vec3(.994,.936,.944),vec3(1.),smoothstep(-.41,.16,light));
+          ${result}=vec4(1.055*pow(max(tone,vec3(0.)),vec3(1./2.4))-.055,alpha);
+        }`;
+      try {
+        return {program:link(vertex(true),fragment), images:[data.shade], live:true};
+      } catch {
+        // Some mobile drivers exceed the instruction limit for the full material.
+      }
+    }
+    const simpleFragment=version+`
+      precision mediump float;
+      ${webgl2?'in':'varying'} mediump vec2 faceUV;
+      uniform sampler2D shadeMap;
+      uniform float alpha;
+      ${output}
+      void main(){${result}=vec4(${sample}(shadeMap,faceUV).rgb,alpha);}`;
+    return {program:link(vertex(false),simpleFragment), images:data.cels, live:false};
+  }
+
   function loadReader() {
-    const data = source.mini();
-    let pending=data.textures.length;
-    const upload=(data,target=gl.ARRAY_BUFFER)=>{
+    const data=source.mini();
+    if(data.version!==12)throw Error('Expected Luna v12');
+    const material=faceMaterial(data);
+    let pending=material.images.length;
+    function upload(data,target=gl.ARRAY_BUFFER) {
       const buffer=gl.createBuffer();
       gl.bindBuffer(target,buffer);
       gl.bufferData(target,data,gl.STATIC_DRAW);
       return buffer;
-    };
-    const maps=['',...data.textures].map((src,index)=>{
+    }
+    function attribute(index,buffer,size,type,normalized=false) {
+      if(index<0)return;
+      gl.enableVertexAttribArray(index);
+      gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+      gl.vertexAttribPointer(index,size,type,normalized,0,0);
+    }
+    const maps=material.images.map(src=>{
       const tex=gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D,tex);
-      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
-      gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array([255,255,255,255]));
-      if(index){
-        const img=new Image();
-        img.onload=()=>{
-          if(gl.isContextLost()||!gl.isTexture(tex))return;
-          gl.bindTexture(gl.TEXTURE_2D,tex);
-          gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);
-          if((img.width&(img.width-1))===0 && (img.height&(img.height-1))===0){
-            gl.generateMipmap(gl.TEXTURE_2D);
-            gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
-          }
-          if(--pending===0) redraw();
-        };
-        img.src=src;
-      }
+      const img=new Image();
+      img.onload=()=>{
+        if(gl.isContextLost() || !gl.isProgram(material.program))return;
+        gl.bindTexture(gl.TEXTURE_2D,tex);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,material.live);
+        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
+        if(--pending===0)redraw();
+      };
+      img.src=src;
       return tex;
     });
-    const pieces=[...data.blocks, LibrarySleeve.geometry()].map(data=>{
-      const arm=data.ids instanceof Uint16Array;
+    const head=data.blocks.find(b=>b.name==='Gaze');
+    const surface=material.program;
+    const part=name=>[gl.getAttribLocation(surface,name),upload(decodeBase64(head[name]))];
+    const face=[
+      [gl.getAttribLocation(surface,'position'),upload(decodeBase64(head.xyz)),3,gl.SHORT,false],
+      [...part('uv'),2,gl.UNSIGNED_SHORT,true],
+      [...part('normal'),3,gl.BYTE,true],
+      [...part('delta'),3,gl.SHORT,false]
+    ];
+    const tris=decodeBase64(head.ids);
+    const faceCount=tris.byteLength/2;
+    const faceIndex=upload(tris,gl.ELEMENT_ARRAY_BUFFER);
+    const uniform=name=>gl.getUniformLocation(surface,name);
+    const lens=uniform('camera'),neck=uniform('head[0]'),opacity=uniform('alpha');
+    const cheek=uniform('cheek'),eyes=uniform('eyes'),feeling=uniform('feeling');
+    const gaze=LibraryRig.index.Gaze*12;
+    function drawFace(pose,projection,alpha) {
+      gl.disableVertexAttribArray(position);
+      gl.disableVertexAttribArray(color);
+      gl.useProgram(surface);
+      const f=pose.face,clamp=LibraryRig.clamp;
+      const smile=clamp(.055+.945*f.warmth);
+      const lift=clamp(.06+.63*smile+.31*pose.joy);
+      gl.uniformMatrix4fv(lens,false,projection);
+      gl.uniform4fv(neck,pose.palette.subarray(gaze,gaze+12));
+      gl.uniform1f(opacity,alpha);
+      gl.uniform1f(cheek,lift);
+      if(material.live){
+        const soft=clamp(.04+.56*smile+.4*pose.joy);
+        gl.uniform4f(eyes,pose.eyes,soft,clamp(.82*f.x-.065,-.84,.84),.68*f.y-.018);
+        gl.uniform4f(feeling,clamp(.065+.79*f.brow),smile,lift,
+          .19+.33*f.brow+.11*Math.sin(3*pose.time)-.81*pose.joy);
+      }
+      gl.bindTexture(gl.TEXTURE_2D,maps[!material.live && pose.joy>.5 ? 1 : 0]);
+      for(const args of face)attribute(...args);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,faceIndex);
+      gl.drawElements(gl.TRIANGLES,faceCount,gl.UNSIGNED_SHORT,0);
+      for(const [i] of face)if(i>=0)gl.disableVertexAttribArray(i);
+      gl.useProgram(program);
+      gl.enableVertexAttribArray(position);
+      gl.enableVertexAttribArray(color);
+    }
+    const pieces=[...data.blocks.filter(b=>b!==head),LibrarySleeve.geometry()].map(block=>{
+      const arm=block.ids instanceof Uint16Array;
       const read=value=>arm?value:decodeBase64(value);
-      const raw=read(data.ids);
-      const vertices=read(data.xyz);
-      const body=data.tex===-1 && !arm;
-      const count=vertices.length/6;
-      const indices=body ? LibrarySleeve.expressive(new Uint16Array(raw.buffer,raw.byteOffset,raw.length/2),count) : raw;
-      const free=body ? LibrarySleeve.freeHand(indices,count) : null;
+      const raw=read(block.ids);
+      const vertices=read(block.xyz);
+      const indices=new Uint16Array(raw.buffer,raw.byteOffset,raw.byteLength/2);
+      const free=arm?null:LibrarySleeve.freeHand(indices,vertices.byteLength/6,block.name);
       return {
-        position:upload(vertices),color:upload(read(data.col)),
-        joints:upload(read(data.joints)),weights:upload(read(data.weights)),
-        uv:data.uv&&upload(decodeBase64(data.uv)),tex:maps[data.tex+1],face:data.tex===0,
-        lids:data.lids&&upload(decodeBase64(data.lids)),
-        arm, indices:upload(indices,gl.ELEMENT_ARRAY_BUFFER),size:indices.byteLength/2,
+        position:upload(vertices),color:upload(read(block.col)),
+        joints:upload(read(block.joints)),weights:upload(read(block.weights)),
+        delta:block.delta&&upload(read(block.delta)),
+        arm,indices:upload(indices,gl.ELEMENT_ARRAY_BUFFER),size:indices.length,
         free:free&&upload(free,gl.ELEMENT_ARRAY_BUFFER),freeSize:free?.length
       };
     });
-
-    function draw(pose,x, z, yaw, alpha) {
+    function draw(pose,projection,alpha) {
       gl.uniform4fv(palette,pose.palette);
-      const face=pose.face;
-      gl.uniform4f(focus,face.x,face.y,face.brow,face.warmth);
-      gl.enableVertexAttribArray(jointAttr);
-      gl.enableVertexAttribArray(weightAttr);
-      gl.uniform4f(placement,x,z,Math.cos(yaw),Math.sin(yaw));
       gl.uniform4f(paint,1,1,1,alpha);
+      gl.uniform1i(mode,1);
+      const flutter=.058*Math.sin(4*pose.time)+.088*(pose.jog||0)*Math.sin(15*pose.time);
+      gl.uniform1f(lift,LibraryRig.clamp(.23+flutter+.35*pose.face.warmth+2.9*pose.hop));
       for(const piece of pieces){
-        if (piece.arm) {
-          if (!pose.point) continue;
+        if(piece.arm){
+          if(!pose.point)continue;
           gl.uniform4fv(palette,pose.point.hand.palette);
         }
-        gl.uniform3f(expression,pose.eyes,pose.joy,piece.face?1:0);
-        if(piece.lids){
-          gl.enableVertexAttribArray(lidsAttr);
-          gl.bindBuffer(gl.ARRAY_BUFFER,piece.lids);
-          gl.vertexAttribPointer(lidsAttr,3,gl.UNSIGNED_BYTE,true,0,0);
-        }else gl.disableVertexAttribArray(lidsAttr);
-        gl.bindBuffer(gl.ARRAY_BUFFER,piece.joints);
-        gl.vertexAttribPointer(jointAttr,4,gl.UNSIGNED_BYTE,false,0,0);
-        gl.bindBuffer(gl.ARRAY_BUFFER,piece.weights);
-        gl.vertexAttribPointer(weightAttr,4,gl.UNSIGNED_BYTE,true,0,0);
-        gl.bindBuffer(gl.ARRAY_BUFFER,piece.position);
-        gl.vertexAttribPointer(position,3,gl.SHORT,false,0,0);
-        gl.bindBuffer(gl.ARRAY_BUFFER,piece.color);
-        gl.vertexAttribPointer(color,3,gl.UNSIGNED_BYTE,true,0,0);
-        if(piece.uv){
-          gl.enableVertexAttribArray(uv);
-          gl.bindBuffer(gl.ARRAY_BUFFER,piece.uv);
-          gl.vertexAttribPointer(uv,2,gl.FLOAT,false,0,0);
-        }else gl.disableVertexAttribArray(uv);
-        gl.uniform1i(mode,piece.uv?2:1);
-        gl.bindTexture(gl.TEXTURE_2D,piece.tex);
+        attribute(jointAttr,piece.joints,4,gl.UNSIGNED_BYTE);
+        attribute(weightAttr,piece.weights,4,gl.UNSIGNED_BYTE,true);
+        attribute(position,piece.position,3,gl.SHORT);
+        attribute(color,piece.color,3,gl.UNSIGNED_BYTE,true);
+        if(piece.delta)attribute(morph,piece.delta,3,gl.SHORT);
+        else{
+          gl.disableVertexAttribArray(morph);
+          gl.vertexAttrib3f(morph,0,0,0);
+        }
         const released=pose.point && piece.free;
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,released || piece.indices);
         gl.drawElements(gl.TRIANGLES,released ? piece.freeSize : piece.size,gl.UNSIGNED_SHORT,0);
       }
       gl.uniform1i(mode,0);
-      gl.disableVertexAttribArray(uv);
       gl.disableVertexAttribArray(jointAttr);
       gl.disableVertexAttribArray(weightAttr);
-      gl.disableVertexAttribArray(lidsAttr);
+      gl.disableVertexAttribArray(morph);
+      drawFace(pose,projection,alpha);
     }
     return {draw,ready:()=>pending===0};
   }
@@ -2025,13 +2014,14 @@ function create(canvas, source, redraw) {
       ink(prepared.border,[1,.91,.52],light);
       ink(prepared.arrow,[1,.82,.32],light*(1-(guideVisible && point ? visibility:0)));
     }
+    const actorProjection=guideVisible && point ? D.projection(point.camera,w/h) : projection;
     if (guideVisible && point && visibility>.001) {
       // In the cutaway the reader is in front of the shelving, including
       // the two aisle ends where a side wall would obscure the sleeve.
       gl.depthMask(true);
       gl.clear(gl.DEPTH_BUFFER_BIT);
       gl.depthMask(false);
-      gl.uniformMatrix4fv(matrix,false,D.projection(point.camera,w/h));
+      gl.uniformMatrix4fv(matrix,false,actorProjection);
       compass(x,z,visibility*point.spread);
       shadow(pose,x,z,visibility);
     }
@@ -2039,10 +2029,10 @@ function create(canvas, source, redraw) {
     gl.depthMask(true);
     gl.enableVertexAttribArray(color);
     if(guideVisible && pose && visibility>.001){
-      opacity(visibility,()=>reader.draw(pose,0,0,0,visibility));
+      opacity(visibility,()=>reader.draw(pose,actorProjection,visibility));
       if (point) {
         trail(point,visibility*point.glow,w/h);
-        gl.uniformMatrix4fv(matrix,false,D.projection(camera,w/h));
+        gl.uniformMatrix4fv(matrix,false,projection);
       }
     }
     gl.uniform1i(mode,0);
@@ -2081,7 +2071,8 @@ function create(canvas, source, redraw) {
     reader ||= loadReader();
     if(!reader.ready())return false;
     gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
-    gl.uniformMatrix4fv(matrix,false,D.projection(camera,canvas.clientWidth/canvas.clientHeight));
+    const projection=D.projection(camera,canvas.clientWidth/canvas.clientHeight);
+    gl.uniformMatrix4fv(matrix,false,projection);
     gl.disableVertexAttribArray(color);
     gl.uniform1i(mode,3);
     gl.depthMask(false);
@@ -2091,7 +2082,7 @@ function create(canvas, source, redraw) {
     gl.disable(gl.BLEND);
     gl.depthMask(true);
     gl.enableVertexAttribArray(color);
-    reader.draw(pose,0,0,0,1);
+    reader.draw(pose,projection,1);
     return true;
   }
   return {draw,portrait,dispose:()=>gl.getExtension('WEBGL_lose_context')?.loseContext()};

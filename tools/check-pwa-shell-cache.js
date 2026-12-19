@@ -429,7 +429,12 @@ async function checkRoomAssets(worker) {
       const unpacked = require('node:zlib').gunzipSync(bytes);
       if (basename === 'librarian') {
         const model = JSON.parse(unpacked);
-        assert.ok(model.blocks.some(b => b.lids) && model.portrait.startsWith('data:image/webp;base64,'));
+        assert.equal(model.version, 12);
+        assert.ok(model.blocks.some(b => b.name === 'Gaze' && b.delta && b.uv && b.normal));
+        assert.ok(model.portrait.startsWith('data:image/webp;base64,'));
+        assert.ok(model.shade.startsWith('data:image/png;base64,'));
+        assert.ok(model.cels.length === 2 && model.cels.every(c => c.startsWith('data:image/jpeg;base64,')));
+        assert.match(model.pigment, /vec3 pigment3\(/);
       } else {
         assert.equal(unpacked.toString('ascii', 0, 4), 'glTF');
         assert.equal(unpacked.readUInt32LE(8), unpacked.length);

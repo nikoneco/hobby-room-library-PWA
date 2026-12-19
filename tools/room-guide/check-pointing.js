@@ -8,24 +8,63 @@ const P=require('./pointing'), S=require('./sleeve'), map=require('./map.json');
 const near=(a,b,tol=1e-6)=>assert(Math.abs(a-b)<tol,a+' differs from '+b);
 const gap=(a,b)=>R.len(R.sub(a,b));
 
-// Check that v07's sleeve islands have not shifted in the shipped mesh.
+// Check the shipped v12 mesh from the opposite direction to sleeve.js.
+// Of all Atlas-bound vertices the book, right arm and their trim must stay.
 const dir=path.resolve(__dirname,'../../docs/assets/room');
 const readers=fs.readdirSync(dir).filter(name=>/^librarian\.[0-9a-f]+\.bin$/.test(name));
 assert.equal(readers.length,1);
-const block=JSON.parse(gunzipSync(fs.readFileSync(path.join(dir,readers[0])))).blocks[0];
-const decode=field=>Buffer.from(block[field],'base64');
-const b=decode('ids'), ids=new Uint16Array(b.buffer,b.byteOffset,b.length/2);
-const count=decode('xyz').length/6;
-const expressive=S.expressive(ids,count);
-const body=S.freeHand(expressive,count);
-assert.equal(ids.length-expressive.length,300);
-assert.equal(expressive.length-body.length,3144);
-const mouth=new Set(ids.filter(i=>i>=18088 && i<18140));
-assert.equal(mouth.size,52);
-assert(!expressive.some(i=>mouth.has(i)));
-const retained=new Set(body), joints=decode('joints');
-for(const i of mouth)assert.equal(joints[4*i],R.index.Gaze);
-for(const i of expressive) if(!retained.has(i))assert.equal(joints[4*i],R.index.Atlas);
+const {blocks,version}=JSON.parse(gunzipSync(fs.readFileSync(path.join(dir,readers[0]))));
+assert.equal(version,12);
+assert.deepEqual(blocks.map(b=>b.name),['Attire','Indigo','Embroidery','Locks','Fringe','Gaze']);
+for(const block of blocks){
+  const bytes=field=>Buffer.from(block[field],'base64');
+  const xyz=bytes('xyz'), count=xyz.length/6, indices=bytes('ids');
+  assert(Number.isInteger(count) && count>0 && count<65536);
+  assert(indices.length>0 && indices.length%6===0);
+  for(let i=0;i<indices.length;i+=2)assert(indices.readUInt16LE(i)<count);
+  if(block.name==='Gaze' || block.name==='Fringe'){
+    assert.equal(bytes('delta').length,xyz.length);
+    assert(bytes('delta').some(Boolean),'missing facial or hair motion');
+  }
+  if(block.name==='Gaze'){
+    // The head transform is applied by the renderer, just once. The face
+    // must already be in the same bind space as the animated fringe.
+    const normals=bytes('normal'), heights=[];
+    assert.equal(bytes('uv').length,count*4);
+    assert.equal(normals.length,count*3);
+    for(let i=0;i<count;i++){
+      const j=3*i;
+      near(Math.hypot(normals.readInt8(j),normals.readInt8(j+1),normals.readInt8(j+2)),127,1);
+      heights.push(xyz.readInt16LE(6*i+2)/40000);
+    }
+    near(Math.min(...heights),.401875);
+    near(Math.max(...heights),.631525);
+    continue;
+  }
+  const joints=bytes('joints'), weights=bytes('weights');
+  assert.equal(bytes('col').length,count*3);
+  assert.equal(joints.length,count*4);
+  assert.equal(weights.length,count*4);
+  assert(joints.every(j=>j<R.bones.length));
+  for(let i=0;i<weights.length;i+=4)
+    assert.equal(weights[i]+weights[i+1]+weights[i+2]+weights[i+3],255);
+}
+for(const [name,triangles,keep] of [
+  ['Attire',1942,[[24539,25970]]],
+  ['Embroidery',3520,[[0,611],[3708,4880],[10252,11583]]]
+]){
+  const block=blocks.find(b=>b.name===name);
+  assert(block,'Missing '+name);
+  const decode=field=>Buffer.from(block[field],'base64');
+  const b=decode('ids'), ids=new Uint16Array(b.buffer,b.byteOffset,b.length/2);
+  const count=decode('xyz').length/6, joints=decode('joints');
+  const expected=ids.filter(i=>joints[4*i]!==R.index.Atlas || keep.some(([a,b])=>i>=a&&i<b));
+  const body=S.freeHand(ids,count,name);
+  assert.equal(ids.length-body.length,triangles*3);
+  assert.deepEqual(body,expected);
+  assert.throws(()=>S.freeHand(ids,count-1,name),/topology/);
+}
+for(const name of ['Indigo','Locks','Fringe','Gaze'])assert.equal(S.freeHand(null,0,name),null);
 const arm=S.geometry(), n=arm.xyz.length/3;
 assert.equal(arm.col.length,3*n);
 assert.equal(arm.joints.length,4*n);
@@ -109,4 +148,4 @@ for(const [key,shelf] of Object.entries(map.shelves)) {
   }
 }
 assert.equal(rows,57);
-console.log('Pointing OK:',rows,'rows,',cases,'projections, pinned feet, retarget, ear flicks and v07 arm');
+console.log('Pointing OK:',rows,'rows,',cases,'projections, pinned feet, retarget, ear flicks and v12 arm');
