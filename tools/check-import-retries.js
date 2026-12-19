@@ -611,5 +611,186 @@ test('one timing sample per synopsis pass and no stale writes across a resume', 
   assert.doesNotMatch(JSON.stringify(state.logs), /9784098501809|計測用の本|fixture-access|編集中/);
 });
 
+// Integration coverage for the real sheet loop, scoring and live-row guards.
+const pairedIds = ['9780000000002', '9780000000019', '9780000000026', '9780000000033'];
+const pairText = id => '港町の小さな図書館で、静かな夜に不思議な冒険が始まる。第' + (pairedIds.indexOf(id) + 1) + '巻の物語。';
+function pairedFixture(n = 4) {
+  const books = pairedIds.slice(0, n).map((ISBN, i) => ({
+    TITLE: '航海記 ' + i, ISBN, BOOK_UUID: '00000000-0000-4000-8000-' + String(i + 1).padStart(12, '0')
+  }));
+  const f = fixture(books);
+  const { context: c, state } = f;
+  const store = new Map();
+  c.CacheService = { getScriptCache: () => ({ get: k => store.get(k), put: (k, v) => store.set(k, v) }) };
+  c.normalizeBookUuid_ = id => id;
+  c.isValidBookUuid_ = id => books.some(b => b.BOOK_UUID === id);
+  c.Utilities.sleep = ms => { state.now += ms; };
+  const slice = { importId: 'batch-1', automatic: true, limit: 20, remaining: 20, after: '',
+    lastStart: null, deadline: state.now + 120000, synopsisSampled: true };
+  const groups = [], singleH = [], rakutenIds = [];
+  const respond = (url, batch) => {
+    const id = pairedIds.find(code => url.includes(code));
+    if (url.includes('www.hanmoto.com')) {
+      if (!batch) singleH.push(id);
+      return (f.hanmoto && f.hanmoto(id, batch)) ||
+        { status: 200, body: '<meta name="description" content="' + pairText(id) + '">' };
+    }
+    if (url.includes('openapi.rakuten.co.jp')) {
+      rakutenIds.push(id);
+      return f.rakuten ? f.rakuten(id) : empty;
+    }
+    return url.includes('openbd.jp') ? ok([null]) : ok({ items: [] });
+  };
+  state.response = url => respond(url, false);
+  c.UrlFetchApp.fetchAll = requests => {
+    const ids = Array.from(requests).filter(r => r.url.includes('www.hanmoto.com')).map(r => r.url.split('/').pop());
+    groups.push(ids);
+    assert.ok(ids.length <= 2);
+    if (f.beforeBatch) f.beforeBatch(groups.length, ids);
+    return requests.map(({ url }) => {
+      const res = respond(url, true);
+      return { getResponseCode: () => res.status, getHeaders: () => res.headers || {}, getContentText: () => res.body };
+    });
+  };
+  return Object.assign(f, { slice, groups, singleH, rakutenIds, store, books,
+    run: () => c.batchFetchSynopsisRawByLimit_(20, slice) });
+}
+
+test('adjacent Hanmoto lookups share a batch without sharing another provider or swapping books', () => {
+  const f = pairedFixture();
+  assert.equal(f.run().success, 4);
+  assert.deepEqual(f.groups, [pairedIds.slice(0, 2), [], pairedIds.slice(2), []]);
+  assert.deepEqual(f.rakutenIds, pairedIds);
+  pairedIds.forEach((id, i) => assert.equal(f.value(i, 'SUMMARY'), pairText(id)));
+  assert.doesNotMatch(JSON.stringify(f.state.logs), /9780000|batch-1|fixture-app|fixture-access|航海記/);
+});
+
+for (const failed of [0, 1]) {
+  test('pair gateway timeout at index ' + failed + ' retries only that book and stops pairing', () => {
+    const f = pairedFixture();
+    f.hanmoto = (id, batch) => id === pairedIds[failed] && batch && { status: 504, body: '' };
+    assert.equal(f.run().success, 4);
+    assert.deepEqual(f.singleH, [pairedIds[failed]]);
+    assert.deepEqual(f.groups, [pairedIds.slice(0, 2), [], [pairedIds[2]], [pairedIds[3]]]);
+    assert.equal(f.slice.hanmotoSerial, true);
+    pairedIds.forEach((id, i) => assert.equal(f.value(i, 'SUMMARY'), pairText(id)));
+  });
+}
+
+test('a rate limit or explicit retry delay never triggers a second request for that book', () => {
+  for (const status of [429, 503]) {
+    const f = pairedFixture();
+    f.hanmoto = id => id === pairedIds[1] && { status, body: '', headers: { 'Retry-After': '45' } };
+    assert.equal(f.run().success, 1);
+    assert.equal(f.slice.hanmotoSerial, true);
+    assert.deepEqual(f.singleH, []);
+    assert.equal(f.value(1, 'SUMMARY'), '');
+    assert.equal(f.value(1, 'SUMMARY_SOURCE'), '');
+    assert.equal(f.slice.after, f.books[0].BOOK_UUID);
+    assert.equal(f.slice.failed, true);
+  }
+});
+
+test('Hanmoto Retry-After survives a slice boundary and suppresses a paired gateway retry', () => {
+  for (const limited of [0, 1]) {
+    const f = pairedFixture();
+    f.hanmoto = id => id === pairedIds[limited]
+      ? { status: 429, body: '', headers: { 'Retry-After': '300' } } : { status: 504, body: '' };
+    f.rakuten = id => ok({ Items: [{ Item: { isbn: id, itemCaption: pairText(id) } }] });
+    f.beforeBatch = n => { if (n === 1) f.state.now += 50000; };
+    f.slice.deadline = f.state.now + 50000;
+    assert.equal(f.run().success, 1);
+    assert.equal(f.slice.hanmotoResumeAt, f.state.now - 350 + 300000);
+    f.state.now += 10000;
+    Object.assign(f.slice, { remaining: 20, more: false, lastStart: null, deadline: f.state.now + 120000 });
+    assert.equal(f.run().success, 3);
+    assert.deepEqual(f.singleH, []);
+    assert.deepEqual(f.groups, [pairedIds.slice(0, 2), [], [], []]);
+  }
+});
+
+test('a fresh Retry-After on the standalone retry of the second book stops new requests', () => {
+  const f = pairedFixture();
+  f.hanmoto = (id, batch) => id === pairedIds[1] &&
+    (batch ? { status: 504, body: '' } : { status: 429, body: '', headers: { 'Retry-After': '300' } });
+  assert.equal(f.run().success, 1);
+  assert.deepEqual(f.singleH, [pairedIds[1]]);
+  assert.equal(f.value(1, 'SUMMARY_SOURCE'), '');
+  assert.equal(f.slice.after, f.books[0].BOOK_UUID);
+  assert.equal(f.slice.hanmotoResumeAt, f.state.now + 300000);
+  assert.deepEqual(f.groups, [pairedIds.slice(0, 2), []]);
+});
+
+test('cooldown ending during another provider call does not turn an unqueried book into NOT_FOUND', () => {
+  const f = pairedFixture(2);
+  f.slice.hanmotoSerial = true;
+  f.slice.hanmotoResumeAt = f.state.now + 1000;
+  f.beforeBatch = () => { f.state.now += 2000; };
+  assert.equal(f.run().error, 1);
+  assert.deepEqual(f.groups, [[]]);
+  assert.equal(f.slice.after, '');
+  assert.equal(f.value(0, 'SUMMARY_SOURCE'), '');
+});
+
+test('a failed pair transport falls back once, then returns to one book at a time', () => {
+  const f = pairedFixture();
+  f.beforeBatch = n => { if (n === 1) throw Error('timeout with fixture-access'); };
+  assert.equal(f.run().success, 4);
+  assert.equal(f.slice.hanmotoSerial, true);
+  assert.deepEqual(f.singleH, [pairedIds[0]]);
+  assert.deepEqual(f.groups.slice(1), pairedIds.slice(1).map(id => [id]));
+  assert.doesNotMatch(JSON.stringify(f.state.logs), /fixture-access/);
+});
+
+test('an edit in flight protects the second row, and interruption never checkpoints a prefetched row', () => {
+  const f = pairedFixture(2);
+  f.beforeBatch = n => { if (n === 1) f.rows[1][f.col.ISBN - 1] = pairedIds[3]; };
+  assert.equal(f.run().skippedChanged, 1);
+  assert.equal(f.value(1, 'SUMMARY'), '');
+  assert.equal(f.value(1, 'SUMMARY_SOURCE'), '');
+  const expired = pairedFixture(2);
+  expired.beforeBatch = () => { expired.state.now = expired.slice.deadline; };
+  assert.equal(expired.run().processed, 1);
+  assert.equal(expired.slice.after, expired.books[0].BOOK_UUID);
+  assert.equal(expired.slice.more, true);
+  assert.equal(expired.value(1, 'SUMMARY'), '');
+});
+
+test('lookahead respects the stage cap, clock, manual text, source, formulas, sample and duplicate ISBN', () => {
+  for (const mode of ['cap', 'clock', 'manual', 'source', 'formula', 'duplicate', 'sample', 'serial']) {
+    const f = pairedFixture(2);
+    if (mode === 'cap') f.slice.remaining = 1;
+    if (mode === 'clock') f.slice.deadline = f.state.now + 30000;
+    if (mode === 'manual') f.rows[1][f.col.SUMMARY - 1] = '手入力';
+    if (mode === 'source') f.rows[1][f.col.SUMMARY_SOURCE - 1] = 'Manual';
+    if (mode === 'formula') f.formulas[1][f.col.SUMMARY - 1] = '=A1';
+    if (mode === 'duplicate') f.rows[1][f.col.ISBN - 1] = pairedIds[0];
+    if (mode === 'sample') f.slice.synopsisSampled = false;
+    if (mode === 'serial') f.slice.hanmotoSerial = true;
+    f.run();
+    assert.ok(f.groups.every(ids => ids.length <= 1), mode);
+    if (mode === 'manual') assert.equal(f.value(1, 'SUMMARY'), '手入力');
+  }
+});
+
+test('one Rakuten Books call supplies reading, synopsis and cover even across separate slices', () => {
+  const f = pairedFixture(2);
+  f.rakuten = id => ok({ Items: [{ Item: { isbn: id, titleKana: 'トショカン',
+    contents: pairText(id).repeat(5), largeImageUrl: 'https://covers.example.org/' + id + '.jpg' } }] });
+  const c = f.context;
+  const fresh = () => ({ ...f.slice, after: '', remaining: 20, lastStart: null });
+  assert.equal(c.fillMissingYomiganaForImport_(c.getSheet(), 20, fresh()).changed, 2);
+  assert.equal(f.store.size, 2);
+  assert.equal(f.run().success, 2);
+  assert.equal(c.batchFillFallbackImageUrlsByLimit_(20, { retryFailed: false, slice: fresh() }).success, 2);
+  assert.deepEqual(f.rakutenIds, pairedIds.slice(0, 2));
+  for (let i = 0; i < 2; i++) {
+    assert.equal(f.value(i, 'YOMIGANA'), 'としょかん');
+    assert.equal(f.value(i, 'SUMMARY'), pairText(pairedIds[i]).repeat(5));
+    assert.equal(f.value(i, 'FALLBACK_IMAGE_URL'), 'https://covers.example.org/' + pairedIds[i] + '.jpg');
+  }
+});
+
 console.log(`Import retry checks passed (${cases} cases).`);
+require('./check-rakuten-import-cache.js');
 require('./check-synopsis-fetch.js');

@@ -183,7 +183,12 @@ function batchFetchSynopsisRawByLimit_(limit, slice) {
   let manualProtected = 0;
   let skippedChanged = 0;
 
-  for (const i of newBookImportRows_(rows, slice)) {
+  const order = newBookImportRows_(rows, slice);
+  // Only an HTTP response may travel ahead by one book. Never advance the
+  // checkpoint or reserve a write until that row gets its own turn.
+  let ahead = null;
+  for (let pos = 0; pos < order.length; pos++) {
+    const i = order[pos];
 
     // ★時間制御（ここが本質）
     if (!slice && Date.now() - startTime > SYNOPSIS_FETCH_CONFIG.MAX_EXECUTION_MS) {
@@ -207,7 +212,9 @@ function batchFetchSynopsisRawByLimit_(limit, slice) {
       continue;
     }
 
-    if (!acceptImportCandidate_(slice, row)) break;
+    const prepared = ahead && ahead.index === i && ahead.isbn === isbn ? ahead.response : null;
+    ahead = null;
+    if (!acceptImportCandidate_(slice, row, !!prepared)) break;
     processed++;
 
     let raw = '';
@@ -219,7 +226,13 @@ function batchFetchSynopsisRawByLimit_(limit, slice) {
       nextSource = SYNOPSIS_SOURCE.SKIPPED;
     } else {
       try {
-        const result = fetchSynopsisFromSources_(isbn, !!slice, !!slice && !slice.synopsisSampled);
+        const io = slice ? { slice, prepared } : null;
+        if (slice && slice.synopsisSampled && !slice.hanmotoSerial && !prepared && slice.remaining > 0 &&
+            slice.deadline - Date.now() >= SYNOPSIS_FETCH_CONFIG.IMPORT_HANMOTO_SECONDS * 1000) {
+          io.next = nextImportHanmoto_(order, pos, rows, formulas, isbn);
+        }
+        const result = fetchSynopsisFromSources_(isbn, !!slice, !!slice && !slice.synopsisSampled, io);
+        if (io && io.next && io.next.response) ahead = io.next;
         if (slice) slice.synopsisSampled = true;
         if (result && result.raw && result.source) {
           raw = result.raw;
@@ -275,6 +288,22 @@ function batchFetchSynopsisRawByLimit_(limit, slice) {
   );
 
   return result;
+}
+
+function nextImportHanmoto_(order, pos, rows, formulas, isbn) {
+  const col = CONFIG.COL;
+  for (let j = pos + 1; j < order.length; j++) {
+    const index = order[j];
+    const row = rows[index];
+    if (row[col.SUMMARY_SOURCE - 1] || !String(row[col.TITLE - 1] || '').trim() ||
+        formulas[index].some(Boolean)) continue;
+    const next = normalizeIsbn_(row[col.ISBN - 1]);
+    const id = normalizeIsbn13ForImage_(next);
+    const current = normalizeIsbn13ForImage_(isbn);
+    if (row[col.SUMMARY - 1] || !current || !id || id === current) return null;
+    return { index, isbn: next, url: hanmotoSynopsisUrl_(id) };
+  }
+  return null;
 }
 
 /**
@@ -415,11 +444,11 @@ function normalizeSynopsisSourceValue_(value) {
  * @param {*} isbn
  * @returns {{raw: string, source: string}|null}
  */
-function fetchSynopsisFromSources_(isbn, automatic, sample) {
+function fetchSynopsisFromSources_(isbn, automatic, sample, io) {
   const safeIsbn = normalizeIsbn_(isbn);
   if (!safeIsbn) return null;
 
-  const best = chooseBestSynopsisFromAllSources_(safeIsbn, automatic, sample);
+  const best = chooseBestSynopsisFromAllSources_(safeIsbn, automatic, sample, io);
   if (!best || !best.raw || !best.source) return null;
 
   return {
@@ -433,8 +462,8 @@ function fetchSynopsisFromSources_(isbn, automatic, sample) {
  * @param {string} safeIsbn
  * @returns {{raw: string, source: string, score: number}|null}
  */
-function chooseBestSynopsisFromAllSources_(safeIsbn, automatic, sample) {
-  if (automatic) return chooseImportSynopsis_(safeIsbn, sample);
+function chooseBestSynopsisFromAllSources_(safeIsbn, automatic, sample, io) {
+  if (automatic) return chooseImportSynopsis_(safeIsbn, sample, io);
   const records = [];
   const sources = [
     [SYNOPSIS_SOURCE.HANMOTO, fetchSynopsisCandidateListFromHanmoto_],
@@ -448,22 +477,45 @@ function chooseBestSynopsisFromAllSources_(safeIsbn, automatic, sample) {
   return chooseBestSynopsisCandidateRecord_(records);
 }
 
-// Parallelism is limited to different providers for ONE book. Always score in
-// the original order, independently of network completion order.
-function chooseImportSynopsis_(isbn, sample) {
+function noteImportHanmotoStatus_(slice, response) {
+  const status = response.getResponseCode();
+  if (status < 400 || status === 404) return;
+  slice.hanmotoSerial = true;
+  const delay = getRetryAfterDelayMs_(response);
+  const wait = delay === null && status === 429 ? 60000 : delay;
+  if (Number.isFinite(wait) && wait > 0) {
+    slice.hanmotoResumeAt = Math.max(slice.hanmotoResumeAt || 0, Date.now() + wait);
+  }
+}
+
+// Keep scoring in provider order even if a response arrived in a previous
+// batch, or was cached during the reading stage of this same import.
+function chooseImportSynopsis_(isbn, sample, io) {
   const start = Date.now();
   const profile = { operation: 'synopsisSources', mode: 'serial', batchMs: null, sources: {} };
+  const importId = io && io.slice.importId;
   const sources = [
     { name: SYNOPSIS_SOURCE.HANMOTO, url: hanmotoSynopsisUrl_(normalizeIsbn13ForImage_(isbn) || isbn),
+      prepared: io && io.prepared, paused: io && !io.prepared && io.slice.hanmotoResumeAt > start,
       parse: res => hanmotoSynopsisCandidates_(readSynopsisText_(res, true)) }
   ];
+  const cached = importId && readImportRakuten_(importId, isbn);
+  const captions = cached && rakutenSynopsisCandidates_(cached, isbn);
   let credentials;
-  try { credentials = getRakutenBooksApiCredentials_(); } catch (_) { /* Other providers can still answer. */ }
-  if (credentials) {
-    sources.push({ name: SYNOPSIS_SOURCE.RAKUTEN, url: buildRakutenBooksSearchUrl_(isbn, credentials),
-      rakuten: true, parse: res => rakutenSynopsisCandidates_(readRakutenBooksResponse_(res), isbn) });
+  if (captions && captions.some(value => typeof value === 'string' && value.trim())) {
+    sources.push({ name: SYNOPSIS_SOURCE.RAKUTEN, cached: captions });
   } else {
-    profile.sources[SYNOPSIS_SOURCE.RAKUTEN] = { skipped: true };
+    try { credentials = getRakutenBooksApiCredentials_(); } catch (_) { /* Other providers can still answer. */ }
+    if (credentials) {
+      sources.push({ name: SYNOPSIS_SOURCE.RAKUTEN, url: buildRakutenBooksSearchUrl_(isbn, credentials),
+        rakuten: true, parse: res => {
+          const json = readRakutenBooksResponse_(res);
+          if (importId) rememberImportRakuten_(importId, isbn, json);
+          return rakutenSynopsisCandidates_(json, isbn);
+        } });
+    } else {
+      profile.sources[SYNOPSIS_SOURCE.RAKUTEN] = { skipped: true };
+    }
   }
   sources.push(
     { name: SYNOPSIS_SOURCE.OPENBD, url: openBdSynopsisUrl_(isbn),
@@ -476,18 +528,29 @@ function chooseImportSynopsis_(isbn, sample) {
     src.seconds = src.name === SYNOPSIS_SOURCE.HANMOTO
       ? SYNOPSIS_FETCH_CONFIG.IMPORT_HANMOTO_SECONDS : SYNOPSIS_FETCH_CONFIG.IMPORT_API_SECONDS;
   }
-  let responses;
   if (!sample && typeof UrlFetchApp.fetchAll === 'function') {
     const at = Date.now();
+    const pending = sources.filter(src => !src.cached && !src.prepared && !src.paused);
+    const next = io && !sources[0].paused && io.next;
     try {
-      const batch = UrlFetchApp.fetchAll(sources.map(src =>
-        Object.assign({ url: src.url, timeoutSeconds: src.seconds }, src.options)));
-      if (batch.length !== sources.length || !sources.every((_, i) =>
+      const requests = pending.map(src => Object.assign({ url: src.url, timeoutSeconds: src.seconds }, src.options));
+      if (next) requests.push(Object.assign({ url: next.url, timeoutSeconds: sources[0].seconds }, sources[0].options));
+      const batch = UrlFetchApp.fetchAll(requests);
+      if (batch.length !== requests.length || !requests.every((_, i) =>
         batch[i] && typeof batch[i].getResponseCode === 'function')) throw new Error('Incomplete batch');
-      responses = batch;
+      if (next) {
+        next.response = batch[pending.length];
+        profile.pairHttp = next.response.getResponseCode();
+        noteImportHanmotoStatus_(io.slice, next.response);
+      }
+      pending.forEach((src, i) => { src.first = batch[i]; });
       profile.mode = 'parallel';
     } catch (_) {
       // No usable response mapping. Retry individually, never log request URLs.
+      if (next) {
+        next.response = null;
+        io.slice.hanmotoSerial = true;
+      }
       profile.mode = 'fallback';
     }
     profile.batchMs = Date.now() - at;
@@ -499,20 +562,43 @@ function chooseImportSynopsis_(isbn, sample) {
   // Reserve a turn for every provider even after a batch timeout. Retries
   // share that provider's allowance. 50s batch + 50s HTML + 3 x 12s API.
   const deadline = start + SYNOPSIS_FETCH_CONFIG.IMPORT_BOOK_MS;
-  for (let i = 0; i < sources.length; i++) {
-    const src = sources[i];
-    const first = responses && responses[i];
+  for (const src of sources) {
+    let first = src.prepared || src.first;
     const metric = { http: null, fetchMs: null, parseMs: 0 };
     profile.sources[src.name] = metric;
+    if (src.paused) {
+      metric.paused = true;
+      continue;
+    }
+    if (src.cached) {
+      metric.cached = true;
+      appendSynopsisCandidateRecords_(records, src.name, () => src.cached);
+      answered = true;
+      continue;
+    }
+    const hanmoto = src.name === SYNOPSIS_SOURCE.HANMOTO;
+    if (src.prepared) metric.prepared = true;
     const at = Date.now();
     let response;
     try {
       if (first) metric.batchHttp = first.getResponseCode();
-      response = fetchUrlWithRetry_(src.url, src.options, null, src.rakuten, {
+      // A gateway failure on either member of a pair gets at most one
+      // individual retry. Never repeat a 429 or ignore Retry-After.
+      const retrySingle = hanmoto && io && (src.prepared || io.next) &&
+        !(io.slice.hanmotoResumeAt > Date.now()) &&
+        [502, 503, 504].includes(metric.batchHttp) && getRetryAfterDelayMs_(first) === null;
+      if (retrySingle) {
+        io.slice.hanmotoSerial = true;
+        first = null;
+        metric.retrySingle = true;
+      }
+      response = fetchUrlWithRetry_(src.url, src.options, retrySingle ? 1 : null, src.rakuten, {
         first, deadline: Math.min(deadline, at + src.seconds * 1000)
       });
       metric.http = response.getResponseCode();
+      if (io && hanmoto && (!src.prepared || retrySingle)) noteImportHanmotoStatus_(io.slice, response);
     } catch (_) {
+      if (io && hanmoto) io.slice.hanmotoSerial = true;
       metric.failed = true;
       if (Date.now() >= deadline - 1000) exhausted = true;
     } finally {
@@ -533,6 +619,10 @@ function chooseImportSynopsis_(isbn, sample) {
   profile.selected = best ? best.source : null;
   profile.exhausted = exhausted;
   console.log(JSON.stringify(profile));
+  if (!best && io && (sources[0].paused ||
+      (io.slice.hanmotoResumeAt > start && profile.sources[SYNOPSIS_SOURCE.HANMOTO].failed))) {
+    throw new Error('Synopsis lookup pending provider cooldown.');
+  }
   if (exhausted && !best) throw new Error('No synopsis provider supplied content before the deadline.');
   if (!answered) throw new Error('No synopsis provider responded successfully.');
   return best;

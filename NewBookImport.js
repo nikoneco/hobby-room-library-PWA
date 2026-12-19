@@ -4,8 +4,9 @@ const NEW_BOOK_IMPORT_CONFIG = {
   DEFAULT_LIMIT: 20,
   TEST_LIMIT: 5,
   LOCK_WAIT_MS: 10000,
-  MANUAL_SLICE_MS: 45000,
+  MANUAL_SLICE_MS: 60000,
   AUTO_SLICE_MS: 120000,
+  RETRY_SLICE_MS: 45000,
   WATCHDOG_MARGIN_MS: 5000,
   PENDING_PROPERTY: 'newBookImport.pending.v1',
   MAX_QUEUED_ATTEMPTS: 3,
@@ -21,7 +22,8 @@ function enrichNewBooksAfterImport() {
   const response = ui.alert(
     '新刊登録後処理',
     '書誌情報の取得と手直しは済みましたか？\nISBN入力モードのまま「OK」を押し、後処理の完了通知が出てから「入力モード終了」を選んでください。\n\n' +
-    '目録全体のシリーズとUUIDを整え、読み・あらすじ・Kobo再検索・書影を順に補完します。外部取得は1回に最大20件で、残りは自動で続けます。保留中なら同じ処理を再開します。',
+    '目録全体のシリーズとUUIDを整え、読み・あらすじ・Kobo再検索・書影を順に補完します。1回の実行で各工程を最大' +
+    NEW_BOOK_IMPORT_CONFIG.DEFAULT_LIMIT + '件まで処理し、残りは自動で続けます。保留中なら同じ処理を再開します。',
     ui.ButtonSet.OK_CANCEL
   );
 
@@ -169,6 +171,18 @@ function processPendingNewBookImport_(spreadsheet, confirmedId) {
   if (!confirmedId && request.attempts >= NEW_BOOK_IMPORT_CONFIG.MAX_QUEUED_ATTEMPTS) {
     return { failed: true, attempts: request.attempts };
   }
+  // No usable alternative was found during the provider's cooldown. Leave
+  // the UUID and retry count alone until an actual retry is possible.
+  if (request.attempts && IMPORT_STAGES_[request.stage] === 'synopsis' && request.hanmotoResumeAt > Date.now()) {
+    const stopped = request.attempts >= NEW_BOOK_IMPORT_CONFIG.MAX_QUEUED_ATTEMPTS;
+    if (!stopped) ensureLibraryEditRetry_();
+    const queued = !stopped && libraryRetryTriggerCount_() > 0;
+    const seconds = Math.max(1, Math.ceil((request.hanmotoResumeAt - Date.now()) / 1000));
+    const reason = stopped ? '試行上限に達しています。' : '自動実行の予約を確認できません。';
+    spreadsheet.toast(queued ? '版元ドットコムの待機時間が過ぎたら、あらすじ取得を自動再開します。'
+      : reason + '約' + seconds + '秒後に「新刊登録後処理」をもう一度選んでください。', '図書館', 15);
+    return { more: true, pending: true, queued, stopped };
+  }
   const properties = PropertiesService.getScriptProperties();
   let result;
   try {
@@ -178,6 +192,7 @@ function processPendingNewBookImport_(spreadsheet, confirmedId) {
       const current = readPendingNewBookImport_();
       if (!current || current.id !== request.id || current.source !== spreadsheet.getId() ||
           current.slices !== request.slices) return false;
+      const retrying = current.attempts > 0;
       if (current.attempts >= NEW_BOOK_IMPORT_CONFIG.MAX_QUEUED_ATTEMPTS) {
         if (!confirmedId) return false;
         current.attempts = 0;
@@ -186,7 +201,7 @@ function processPendingNewBookImport_(spreadsheet, confirmedId) {
       }
       current.attempts += 1;
       saveNewBookRequest_(current);
-      return current;
+      return { request: current, retrying };
     }, () => {
       // Consume before releasing ScriptLock so a waiting worker cannot start
       // the same request in the gap between the final write and queue cleanup.
@@ -230,8 +245,8 @@ function enrichNewBooksAfterImportByLimit_(limit, beforeRun, onComplete, automat
   let retryBudgetStarted = false;
   let mayHaveWrites = false;
   try {
-    const request = beforeRun && beforeRun();
-    if (request === false) return { stale: true };
+    const run = beforeRun && beforeRun();
+    if (run === false) return { stale: true };
     beginRakutenBooks429RetryBudget_();
     retryBudgetStarted = true;
     const batchLimit = Math.max(1, Number(limit || NEW_BOOK_IMPORT_CONFIG.DEFAULT_LIMIT));
@@ -248,8 +263,9 @@ function enrichNewBooksAfterImportByLimit_(limit, beforeRun, onComplete, automat
 
     // Requests confirmed before the upgrade keep their original one-batch
     // scope, as does the editor-only test function.
-    if (request && request.stage !== undefined) {
-      const slice = runNewBookImportSlice_(sheet, request, automatic);
+    if (run && run.request.stage !== undefined) {
+      const { request, retrying } = run;
+      const slice = runNewBookImportSlice_(sheet, request, automatic, retrying);
       SpreadsheetApp.flush();
       clearLibrarySearchCache_();
       mayHaveWrites = false;
@@ -335,13 +351,14 @@ function newBookImportRows_(rows, slice, startIndex) {
   return order.sort((a, b) => ids[a] < ids[b] ? -1 : 1);
 }
 
-function acceptImportCandidate_(slice, row) {
+function acceptImportCandidate_(slice, row, prepared) {
   if (!slice) return true;
   // Leave time to finish a slow lookup before the next watchdog wakes up.
   // This is a soft deadline: never interrupt an in-flight lookup or its write.
   const now = Date.now();
   const started = slice.lastStart !== null;
-  const expected = slice.automatic && started ? now - slice.lastStart : 0;
+  const startedStage = slice.remaining < slice.limit;
+  const expected = slice.automatic && startedStage && prepared !== true ? now - slice.lastStart : 0;
   const left = slice.deadline - now;
   if (slice.remaining <= 0 || (started && (left <= 0 || expected > left))) {
     slice.more = true;
@@ -368,16 +385,17 @@ function deferFailedImportFetch_(slice) {
   slice.after = slice.previous;
 }
 
-function runNewBookImportSlice_(sheet, request, automatic) {
+function runNewBookImportSlice_(sheet, request, automatic, retrying) {
   const started = Date.now();
-  // beforeRun has already charged this attempt. A failed or interrupted
-  // execution gets the shorter window on retry, leaving room for slow I/O.
-  const extended = automatic && request.attempts === 1;
-  const budget = extended ? NEW_BOOK_IMPORT_CONFIG.AUTO_SLICE_MS : NEW_BOOK_IMPORT_CONFIG.MANUAL_SLICE_MS;
-  const slice = { deadline: started + budget, automatic: extended, lastStart: null,
-    synopsisSampled: request.synopsisSampled === true,
-    remaining: request.limit, after: request.after, more: false };
+  // A failed or interrupted execution gets the shorter window on retry,
+  // including when the button restarts a stopped request.
+  const budget = retrying ? NEW_BOOK_IMPORT_CONFIG.RETRY_SLICE_MS
+    : automatic ? NEW_BOOK_IMPORT_CONFIG.AUTO_SLICE_MS : NEW_BOOK_IMPORT_CONFIG.MANUAL_SLICE_MS;
+  const slice = { deadline: started + budget, automatic: automatic && !retrying, importId: request.id,
+    limit: request.limit, lastStart: null, hanmotoResumeAt: request.hanmotoResumeAt || 0,
+    synopsisSampled: request.synopsisSampled === true, hanmotoSerial: request.hanmotoSerial === true };
   const result = { limit: request.limit };
+  let totalCandidates = 0;
   const stages = {
     series: () => refreshSeriesKeyAutoForImport_(sheet),
     bookUuids: () => repairBookUuidsAll_(sheet),
@@ -388,10 +406,15 @@ function runNewBookImportSlice_(sheet, request, automatic) {
   };
   while (request.stage < IMPORT_STAGES_.length) {
     const name = IMPORT_STAGES_[request.stage];
-    const remaining = slice.remaining;
+    // Every phase has its own cap and lookup timing. The deadline applies
+    // across all phases run in this execution.
+    Object.assign(slice, { remaining: slice.limit, after: request.after, more: false });
     const at = Date.now();
     const stats = stages[name]();
     if (slice.synopsisSampled) request.synopsisSampled = true;
+    if (slice.hanmotoSerial) request.hanmotoSerial = true;
+    if (slice.hanmotoResumeAt > Date.now()) request.hanmotoResumeAt = slice.hanmotoResumeAt;
+    else delete request.hanmotoResumeAt;
     // Exclude the full UUID repair plan, registry internals and book data.
     const counts = {};
     const totals = request.totals[name] || (request.totals[name] = {});
@@ -404,9 +427,10 @@ function runNewBookImportSlice_(sheet, request, automatic) {
     }
     result[name] = counts;
     const ms = Date.now() - at;
-    console.log(JSON.stringify({ operation: 'newBookImportStage', stage: name, ms, counts }));
+    const candidates = request.limit - slice.remaining;
+    totalCandidates += candidates;
+    console.log(JSON.stringify({ operation: 'newBookImportStage', stage: name, ms, counts, candidates }));
     // Only carry the estimate across a continuation of the same phase.
-    const candidates = remaining - slice.remaining;
     request.meanCandidateMs = slice.more && !slice.failed && candidates ? ms / candidates : 0;
     if (slice.more) {
       // Only consecutive failures at the same position spend the retry limit.
@@ -415,8 +439,8 @@ function runNewBookImportSlice_(sheet, request, automatic) {
       break;
     }
     request.stage++;
-    request.after = slice.after = '';
-    if (!slice.remaining || Date.now() >= slice.deadline) break;
+    request.after = '';
+    if (Date.now() >= slice.deadline) break;
     if (request.stage < IMPORT_STAGES_.length) {
       // Preserve completed phases if Apps Script terminates in the next one.
       SpreadsheetApp.flush();
@@ -429,7 +453,7 @@ function runNewBookImportSlice_(sheet, request, automatic) {
   result.more = request.stage < IMPORT_STAGES_.length;
   result.stopped = request.attempts >= NEW_BOOK_IMPORT_CONFIG.MAX_QUEUED_ATTEMPTS;
   console.log(JSON.stringify({ operation: 'newBookImportSlice', ms: Date.now() - started, slices: request.slices,
-    next: IMPORT_STAGES_[request.stage] || 'done', candidates: request.limit - slice.remaining }));
+    next: IMPORT_STAGES_[request.stage] || 'done', candidates: totalCandidates }));
   return result;
 }
 
@@ -504,7 +528,7 @@ function fillMissingYomiganaForImport_(sheet, limit, slice) {
     // Checkpoint before external I/O so even an interrupted execution advances.
     if (!slice) properties.setProperty(cursorKey, String(rowNumber + 1));
     try {
-      const yomi = fetchYomiganaFromRakutenBooksByIsbn_(isbn);
+      const yomi = fetchYomiganaFromRakutenBooksByIsbn_(isbn, slice && slice.importId);
 
       if (!canWriteImportRow_(sh, rowNumber, row, CONFIG.COL.YOMIGANA, 1)) {
         skippedChanged++;
@@ -558,7 +582,7 @@ function canWriteImportRow_(sheet, rowNumber, expected, target, width) {
   }
 }
 
-function fetchYomiganaFromRakutenBooksByIsbn_(isbn) {
+function fetchYomiganaFromRakutenBooksByIsbn_(isbn, importId) {
   const safeIsbn = normalizeIsbn_(isbn);
   if (!safeIsbn) return '';
 
@@ -566,7 +590,8 @@ function fetchYomiganaFromRakutenBooksByIsbn_(isbn) {
   if (!credentials) throw new Error('楽天Booksの認証設定が不足しています。');
 
   const url = buildRakutenBooksSearchUrl_(safeIsbn, credentials);
-  const json = fetchRakutenBooksJson_(url);
+  const json = importId ? readImportRakuten_(importId, safeIsbn) ||
+    rememberImportRakuten_(importId, safeIsbn, fetchRakutenBooksJson_(url)) : fetchRakutenBooksJson_(url);
   const items = json && Array.isArray(json.Items) ? json.Items : [];
   if (!items.length) return '';
 

@@ -22,6 +22,7 @@ function fixture({ bookCount = 50, triggerLag = 0, synopsisOnly = false, manualF
   const unrelatedTrigger = { getHandlerFunction: () => 'unrelatedWorker', getUniqueId: () => 'unrelated' };
   const triggers = [unrelatedTrigger];
   const errors = [];
+  const logs = [];
   let now = Date.UTC(2026, 0, 1);
   let nextId = 100;
   const lock = () => {
@@ -61,7 +62,7 @@ function fixture({ bookCount = 50, triggerLag = 0, synopsisOnly = false, manualF
   };
   const context = vm.createContext({
     Date: class extends Date { static now() { return now; } },
-    console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(' ')) },
+    console: { log: message => logs.push(String(message)), warn() {}, error: (...args) => errors.push(args.map(String).join(' ')) },
     PropertiesService: { getScriptProperties: () => propertyStore },
     LockService: {
       getScriptLock: () => scriptLock,
@@ -224,12 +225,14 @@ function fixture({ bookCount = 50, triggerLag = 0, synopsisOnly = false, manualF
     const before = Object.fromEntries(Object.entries(lookup).map(([stage, calls]) => [stage, calls.length]));
     const result = action();
     assert.ok(!result?.error, errors.join('\n') || String(result?.error));
-    const total = Object.entries(lookup).reduce((n, [stage, calls]) => n + calls.length - before[stage], 0);
-    assert.ok(total <= 20, 'all stages together must stay within 20 candidates per execution');
+    for (const [stage, calls] of Object.entries(lookup)) {
+      assert.ok(calls.length - before[stage] <= 20, `${stage} must stay within 20 candidates per execution`);
+    }
     for (const serviceLock of [scriptLock, documentLock, userLock]) assert.equal(serviceLock.hasLock(), false);
+    return result;
   }
   return {
-    context, books, properties, lookup, appliedEdits, unavailableYomiBook, runSlice, messages, providers,
+    context, books, properties, lookup, appliedEdits, unavailableYomiBook, runSlice, messages, providers, logs,
     manualCoverBook: () => manualCoverBook,
     cell: (book, column) => findRow(book).values[col[column] - 1],
     sortCatalog: () => rows.splice(1, books.length, ...rows.slice(1).reverse()),
@@ -243,16 +246,10 @@ function fixture({ bookCount = 50, triggerLag = 0, synopsisOnly = false, manualF
 
 // Simulate timers from their creation time, including a successor waking
 // while a slow provider still owns ScriptLock. No wall-clock waits or I/O.
-function timedImport(bookCount, costMs, triggerLag = 0) {
-  const t = fixture({ bookCount, triggerLag, synopsisOnly: true });
+function simulateOverlappingRetries(t) {
   const c = t.context;
   const advance = c.Utilities.sleep;
-  const lookup = c.fetchSynopsisFromSources_;
-  const throttle = vm.runInContext('SYNOPSIS_FETCH_CONFIG.SLEEP_MS', c);
-  const start = c.Date.now();
-  const batches = [];
   let busy = 0;
-  let longest = 0;
   c.Utilities.sleep = ms => {
     const end = c.Date.now() + ms;
     while (t.workers()[0]?.due < end) {
@@ -264,6 +261,18 @@ function timedImport(bookCount, costMs, triggerLag = 0) {
     }
     advance(end - c.Date.now());
   };
+  return () => busy;
+}
+
+function timedImport(bookCount, costMs, triggerLag = 0) {
+  const t = fixture({ bookCount, triggerLag, synopsisOnly: true });
+  const c = t.context;
+  const busyRetries = simulateOverlappingRetries(t);
+  const lookup = c.fetchSynopsisFromSources_;
+  const throttle = vm.runInContext('SYNOPSIS_FETCH_CONFIG.SLEEP_MS', c);
+  const start = c.Date.now();
+  const batches = [];
+  let longest = 0;
   c.fetchSynopsisFromSources_ = isbn => {
     lookup(isbn);
     c.Utilities.sleep(costMs(t.lookup.synopsis.length) - throttle);
@@ -272,7 +281,7 @@ function timedImport(bookCount, costMs, triggerLag = 0) {
   do {
     const worker = t.workers()[0];
     const before = t.lookup.synopsis.length;
-    const at = worker ? worker.due : start;
+    const at = worker ? Math.max(c.Date.now(), worker.due) : start;
     t.runSlice(() => worker ? t.retry(worker) : c.enrichNewBooksAfterImport_());
     longest = Math.max(longest, c.Date.now() - at);
     batches.push(t.lookup.synopsis.length - before);
@@ -284,25 +293,113 @@ function timedImport(bookCount, costMs, triggerLag = 0) {
   t.runSlice(() => t.retry(t.workers()[0]));
   assert.equal(t.workers().length, 0);
   assert.deepEqual(t.lookup.synopsis, t.books.map(b => b.uuid));
-  return { elapsed, longest, batches, busy };
+  return { elapsed, longest, batches, busy: busyRetries() };
+}
+
+function timedMultiStage(bookCount) {
+  const t = fixture({ bookCount, triggerLag: 30000 });
+  const c = t.context;
+  simulateOverlappingRetries(t);
+  const start = c.Date.now();
+  const reading = c.fetchYomiganaFromRakutenBooksByIsbn_;
+  const synopsis = c.fetchSynopsisFromSources_;
+  const cover = c.resolveBestFallbackImageUrlByIsbn_;
+  const synopsisSleep = vm.runInContext('SYNOPSIS_FETCH_CONFIG.SLEEP_MS', c);
+  const coverSleep = vm.runInContext('FALLBACK_IMAGE_FETCH_CONFIG.SLEEP_MS', c);
+  c.refreshSeriesKeyAutoForImport_ = () => { c.Utilities.sleep(20000); return { changed: 0 }; };
+  c.fetchYomiganaFromRakutenBooksByIsbn_ = (...args) => {
+    c.Utilities.sleep(1500 - 120);
+    return reading(...args);
+  };
+  c.fetchSynopsisFromSources_ = (...args) => {
+    c.Utilities.sleep(5000 - synopsisSleep);
+    synopsis(...args);
+    return { raw: 'あらすじ', source: 'OpenBD' };
+  };
+  c.resolveBestFallbackImageUrlByIsbn_ = (...args) => {
+    c.Utilities.sleep(1500 - coverSleep);
+    return cover(...args);
+  };
+  const slices = [];
+  do {
+    const worker = t.workers()[0];
+    const at = worker ? Math.max(c.Date.now(), worker.due) : start;
+    const before = Object.fromEntries(Object.entries(t.lookup).map(([stage, calls]) => [stage, calls.length]));
+    t.runSlice(() => worker ? t.retry(worker) : c.enrichNewBooksAfterImport_());
+    slices.push({ ms: c.Date.now() - at, ...Object.fromEntries(
+      Object.entries(t.lookup).map(([stage, calls]) => [stage, calls.length - before[stage]])
+    ) });
+    assert.ok(slices.length <= bookCount);
+  } while (c.readPendingNewBookImport_());
+  const elapsed = c.Date.now() - start;
+  const stageNames = { yomigana: 'yomi', synopsis: 'synopsis', synopsisKobo: 'kobo', fallbackImage: 'cover' };
+  const timing = t.logs.filter(line => line.startsWith('{"operation":"newBookImport')).map(JSON.parse);
+  let index = 0;
+  for (const entry of timing) {
+    const { ms, ...calls } = slices[index];
+    if (entry.operation === 'newBookImportStage') assert.equal(entry.candidates, calls[stageNames[entry.stage]] || 0);
+    if (entry.operation === 'newBookImportSlice') {
+      assert.equal(entry.candidates, Object.values(calls).reduce((a, b) => a + b, 0));
+      assert.equal(entry.ms, ms);
+      index++;
+    }
+  }
+  assert.equal(index, slices.length);
+  for (const stage of ['yomi', 'synopsis', 'cover']) assert.deepEqual(t.lookup[stage], t.books.map(b => b.uuid));
+  assert.deepEqual(t.lookup.kobo, []);
+  t.runSlice(() => t.retry(t.workers()[0]));
+  assert.deepEqual(t.appliedEdits, [t.books[4].uuid]);
+  t.runSlice(() => t.retry(t.workers()[0]));
+  assert.equal(t.workers().length, 0);
+  return { elapsed, slices };
+}
+
+{
+  const twenty = timedMultiStage(20);
+  assert.deepEqual(twenty.slices, [
+    { ms: 60000, yomi: 20, synopsis: 2, kobo: 0, cover: 0 },
+    { ms: 120000, yomi: 0, synopsis: 18, kobo: 0, cover: 20 }
+  ]);
+  assert.equal(twenty.elapsed, 210000, '20 books with an additional 30s of trigger lag');
+  const fifty = timedMultiStage(50);
+  assert.ok(fifty.slices[0].ms <= 60000);
+  assert.ok(fifty.slices.slice(1).every(slice => slice.ms <= 120000));
+  console.log(`Simulated multi-stage import: 20 books ${twenty.elapsed / 1000}s (${twenty.slices.length} slices), 50 books ${fifty.elapsed / 1000}s (${fifty.slices.length} slices).`);
+}
+
+{
+  const t = fixture({ bookCount: 5 });
+  const c = t.context;
+  const synopsis = c.batchFetchSynopsisRawByLimit_;
+  c.refreshSeriesKeyAutoForImport_ = () => { c.Utilities.sleep(59000); return { changed: 0 }; };
+  c.batchFetchSynopsisRawByLimit_ = (...args) => {
+    c.Utilities.sleep(1000);
+    return synopsis(...args);
+  };
+  t.runSlice(() => c.enrichNewBooksAfterImport_());
+  assert.equal(t.lookup.yomi.length, 5);
+  assert.equal(t.lookup.synopsis.length, 0, 'the shared deadline applies after reading the next stage sheet data');
+  assert.equal(c.readPendingNewBookImport_().stage, 3);
+  t.runSlice(() => t.retry(t.workers()[0]));
+  assert.equal(t.lookup.synopsis.length, 5);
 }
 
 {
   const normal = timedImport(34, () => 28000, 30000);
-  assert.deepEqual(normal.batches, [2, 4, 4, 4, 4, 4, 4, 4, 4], 'short button, longer automatic slices');
+  assert.deepEqual(normal.batches, [3, 4, 4, 4, 4, 4, 4, 4, 3], 'short button, longer automatic slices');
   assert.equal(normal.busy, 0);
   assert.equal(normal.longest, 112000);
   assert.ok(normal.elapsed < 21 * 60000, '34 simulated lookups including 30s late starts');
   const mixed = timedImport(50, i => i % 7 ? 28000 : 52000, 30000);
   assert.equal(mixed.busy, 0);
-  assert.ok(mixed.longest <= 120000);
+  assert.ok(mixed.longest <= 144000, 'finish an in-flight 52s request after a 28s estimate');
   assert.ok(mixed.elapsed < 35 * 60000);
   const fast = timedImport(50, () => 2000);
   assert.deepEqual(fast.batches, [20, 20, 10]);
   assert.equal(fast.elapsed, 140000, 'fast batches still start 60s apart');
   const single = timedImport(5, () => 67000, 30000);
   assert.equal(single.elapsed, 4 * 90000 + 67000, 'do not stretch the timer when only one lookup fits');
-  const spike = timedImport(34, i => i === 8 ? 220000 : 28000, 30000);
+  const spike = timedImport(34, i => i === 9 ? 220000 : 28000, 30000);
   assert.ok(spike.busy > 0, 'a long request must exercise the armed watchdog');
   assert.equal(spike.longest, 248000, 'keep headroom below six minutes even for this slow provider');
 }
@@ -332,7 +429,7 @@ function timedImport(bookCount, costMs, triggerLag = 0) {
     return guard(...args);
   };
   assert.match(t.retry(t.workers()[0]).error, /simulated interruption/);
-  assert.equal(c.readPendingNewBookImport_().after, t.books[1].uuid);
+  assert.equal(c.readPendingNewBookImport_().after, t.books[2].uuid);
   assert.equal(c.readPendingNewBookImport_().attempts, 1);
   assert.equal(t.cell(t.books[4], 'SUMMARY'), '');
   c.canWriteImportRow_ = guard;
@@ -368,11 +465,11 @@ function timedImport(bookCount, costMs, triggerLag = 0) {
 // Even if a prolonged final lookup interrupts a full slice, the retry
 // must not repeat that same long stretch of empty readings until it stops.
 {
-  const t = fixture({ bookCount: 17 });
+  const t = fixture({ bookCount: 18 });
   const c = t.context;
   let start;
   c.fetchYomiganaFromRakutenBooksByIsbn_ = isbn => {
-    c.Utilities.sleep(isbn === t.books[16].isbn ? 250000 : 9880);
+    c.Utilities.sleep(isbn === t.books[17].isbn ? 250000 : 9880);
     return '';
   };
   const advance = c.Utilities.sleep;
@@ -382,10 +479,10 @@ function timedImport(bookCount, costMs, triggerLag = 0) {
   };
   start = c.Date.now();
   t.runSlice(() => c.enrichNewBooksAfterImport_());
-  assert.equal(c.readPendingNewBookImport_().after, t.books[4].uuid);
+  assert.equal(c.readPendingNewBookImport_().after, t.books[5].uuid);
   start = t.workers()[0].due;
   assert.match(t.retry(t.workers()[0]).error, /simulated timeout/);
-  assert.equal(c.readPendingNewBookImport_().after, t.books[4].uuid);
+  assert.equal(c.readPendingNewBookImport_().after, t.books[5].uuid);
   assert.equal(c.readPendingNewBookImport_().attempts, 1);
   for (let n = 0; n < 3 && c.readPendingNewBookImport_()?.stage === 2; n++) {
     start = Math.max(c.Date.now(), t.workers()[0].due);
@@ -471,11 +568,19 @@ for (const [stage, method] of [
     t.runSlice(() => t.retry(t.workers()[0]));
   }
   assert.equal(attempts, 3);
-  assert.equal(t.context.readPendingNewBookImport_().attempts, 3);
-  t.context.fetchYomiganaFromRakutenBooksByIsbn_ = normal;
+  const stopped = t.context.readPendingNewBookImport_();
+  assert.equal(stopped.attempts, 3);
+  t.context.fetchYomiganaFromRakutenBooksByIsbn_ = (isbn, importId) => {
+    assert.equal(importId, stopped.id);
+    t.context.Utilities.sleep(16000 - 120);
+    return normal(isbn);
+  };
   t.runSlice(() => t.context.enrichNewBooksAfterImport_());
-  assert.equal(t.context.readPendingNewBookImport_().attempts, 0);
-  assert.equal(t.lookup.yomi.length, 20);
+  const resumed = t.context.readPendingNewBookImport_();
+  assert.equal(resumed.id, stopped.id);
+  assert.equal(resumed.attempts, 0);
+  assert.equal(resumed.after, t.books[2].uuid);
+  assert.equal(t.lookup.yomi.length, 3, 'a stopped request restarted by the button uses the 45s retry budget');
 }
 
 {
@@ -486,10 +591,35 @@ for (const [stage, method] of [
     return normal(isbn);
   };
   t.runSlice(() => t.context.enrichNewBooksAfterImport_());
-  assert.equal(t.lookup.yomi.length, 3, 'yield before starting the fourth slow request');
+  assert.equal(t.lookup.yomi.length, 4, 'yield before starting the fifth slow request');
   t.sortCatalog();
   t.runSlice(() => t.retry(t.workers()[0]));
-  assert.deepEqual(t.lookup.yomi, t.books.slice(0, 10).map(b => b.uuid));
+  assert.deepEqual(t.lookup.yomi, t.books.slice(0, 11).map(b => b.uuid));
+}
+
+// A manual click before Retry-After expires cannot promise a new trigger
+// when the import has already hit the attempt limit.
+{
+  const t = fixture({ bookCount: 1, synopsisOnly: true });
+  const c = t.context;
+  c.fetchSynopsisFromSources_ = () => { throw Error('offline'); };
+  t.runSlice(() => c.enrichNewBooksAfterImport_());
+  for (let i = 0; i < 3; i++) t.runSlice(() => t.retry(t.workers()[0]));
+  const saved = c.readPendingNewBookImport_();
+  assert.equal(saved.attempts, 3);
+  saved.hanmotoResumeAt = c.Date.now() + 240000;
+  c.saveNewBookRequest_(saved);
+  const result = c.enrichNewBooksAfterImport_();
+  assert.equal(result.queued, false);
+  assert.equal(result.stopped, true);
+  assert.equal(t.workers().length, 0);
+  assert.match(t.messages.at(-1), /試行上限.*240秒後.*もう一度/);
+  assert.deepEqual(c.readPendingNewBookImport_(), saved);
+  c.Utilities.sleep(240000);
+  c.fetchSynopsisFromSources_ = () => ({ raw: '本文', source: 'Hanmoto' });
+  t.runSlice(() => c.enrichNewBooksAfterImport_());
+  assert.equal(c.readPendingNewBookImport_(), null);
+  assert.equal(t.cell(t.books[0], 'SUMMARY'), '本文');
 }
 
 // Use the actual aggregators and HTTP handlers. A transport outage must not
@@ -499,8 +629,11 @@ for (const code of [429, 503]) {
   const c = t.context;
   Object.assign(c, t.providers);
   let offline = true;
-  const failed = { getResponseCode: () => code, getContentText: () => '' };
+  let networkCalls = 0;
+  const failed = { getResponseCode: () => code, getContentText: () => '',
+    getHeaders: () => code === 429 ? { 'Retry-After': '130' } : {} };
   c.UrlFetchApp = { fetch(url) {
+    networkCalls++;
     if (offline || !url.includes('openbd.jp')) return failed;
     return { getResponseCode: () => 200, getContentText: () => JSON.stringify([{
       summary: { cover: coverUrl(t.books[0].isbn), content: '冒険の旅に出た少年と仲間たちの物語。'.repeat(10) }
@@ -517,6 +650,17 @@ for (const code of [429, 503]) {
   offline = false;
   assert.ok(c.fetchSynopsisFromSources_(isbn, true)?.raw);
   assert.equal(c.resolveBestFallbackImageUrlByIsbn_(isbn, true)?.url, coverUrl(isbn));
+  if (code === 429) {
+    const waiting = c.readPendingNewBookImport_();
+    const calls = networkCalls;
+    assert.equal(waiting.hanmotoSerial, true);
+    assert.ok(waiting.hanmotoResumeAt > c.Date.now());
+    for (let i = 0; i < 2; i++) {
+      t.runSlice(() => t.retry(t.workers()[0]));
+      assert.deepEqual(c.readPendingNewBookImport_(), waiting);
+      assert.equal(networkCalls, calls, 'an early trigger cannot retry during Retry-After');
+    }
+  }
   t.runSlice(() => t.retry(t.workers()[0]));
   assert.equal(c.readPendingNewBookImport_().attempts, 0);
   assert.ok(t.cell(t.books[0], 'SUMMARY'));

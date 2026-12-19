@@ -37,6 +37,73 @@ const FALLBACK_IMAGE_FETCH_CONFIG = {
   RAKUTEN_ORIGIN: 'https://script.google.com'
 };
 
+const IMPORT_RAKUTEN_CACHE_TTL_SECONDS_ = 3600;
+const IMPORT_RAKUTEN_TEXT_FIELDS_ = ['titleKana', 'itemCaption', 'contents'];
+const RAKUTEN_COVER_FIELDS_ = ['largeImageUrl', 'mediumImageUrl', 'smallImageUrl'];
+
+function importRakutenCacheKey_(importId, safeIsbn) {
+  if (typeof importId !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(importId) ||
+      typeof safeIsbn !== 'string' || !/^(?:\d{13}|\d{9}[\dX])$/.test(safeIsbn)) return '';
+  return 'import-rakuten:v1:' + importId + ':' + safeIsbn;
+}
+
+function compactImportRakuten_(json, safeIsbn) {
+  if (!json || json.error || json.error_description || !Array.isArray(json.Items)) return null;
+  const items = [];
+  for (const wrapper of json.Items) {
+    const item = wrapper && wrapper.Item;
+    if (!item || normalizeIsbn_(item.isbn) !== safeIsbn) continue;
+    const selected = { isbn: safeIsbn };
+    for (const field of [...IMPORT_RAKUTEN_TEXT_FIELDS_, ...RAKUTEN_COVER_FIELDS_]) {
+      const value = item[field];
+      if (typeof value !== 'string' || !value.trim() || /[?&#](?:applicationId|accessKey)=/i.test(value)) continue;
+      if (RAKUTEN_COVER_FIELDS_.includes(field)) {
+        const url = normalizeFallbackImageUrlForBatch_(value);
+        // A cacheable cover is a public URL without user info or API credentials.
+        if (!/^https:\/\/[a-z0-9.-]+(?::\d+)?(?:[/?#][^\s]*)?$/i.test(url)) continue;
+        selected[field] = url;
+      } else {
+        selected[field] = value;
+      }
+    }
+    if (Object.keys(selected).length > 1) items.push({ Item: selected });
+  }
+  return items.length ? { Items: items } : null;
+}
+
+function readImportRakuten_(importId, safeIsbn) {
+  const key = importRakutenCacheKey_(importId, safeIsbn);
+  if (!key) return null;
+  try {
+    const cached = CacheService.getScriptCache().get(key);
+    if (!cached) return null;
+    const json = JSON.parse(cached);
+    const compact = compactImportRakuten_(json, safeIsbn);
+    return compact && JSON.stringify(compact) === cached ? json : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function rememberImportRakuten_(importId, safeIsbn, json) {
+  const key = importRakutenCacheKey_(importId, safeIsbn);
+  if (!key) return json;
+  try {
+    let compact = compactImportRakuten_(json, safeIsbn);
+    if (compact && rakutenFallbackCoverFromJson_(compact, safeIsbn) !== rakutenFallbackCoverFromJson_(json, safeIsbn)) {
+      // If the live cover winner was excluded, let the cover stage make its usual request.
+      for (const { Item } of compact.Items) {
+        for (const field of RAKUTEN_COVER_FIELDS_) delete Item[field];
+      }
+      compact = compactImportRakuten_(compact, safeIsbn);
+    }
+    if (compact) CacheService.getScriptCache().put(key, JSON.stringify(compact), IMPORT_RAKUTEN_CACHE_TTL_SECONDS_);
+  } catch (_) {
+    // Cache capacity and service failures leave the fetched response available to the caller.
+  }
+  return json;
+}
+
 function batchFillFallbackImageUrls_() {
   return batchFillFallbackImageUrlsByLimit_(FALLBACK_IMAGE_FETCH_CONFIG.BATCH_SIZE, {
     retryFailed: false
@@ -210,7 +277,7 @@ function batchFillFallbackImageUrlsByLimit_(limit, options) {
       nextSource = FALLBACK_IMAGE_SOURCE.SKIPPED;
     } else {
       try {
-        const result = resolveBestFallbackImageUrlByIsbn_(isbn, !!slice);
+        const result = resolveBestFallbackImageUrlByIsbn_(isbn, !!slice, slice && slice.importId);
         if (result && result.url && result.source) {
           url = result.url;
           nextSource = result.source;
@@ -383,7 +450,7 @@ function normalizeGoogleFallbackCoverUrlForWeb_(value) {
   return url;
 }
 
-function resolveBestFallbackImageUrlByIsbn_(isbn, automatic) {
+function resolveBestFallbackImageUrlByIsbn_(isbn, automatic, importId) {
   const safeIsbn = normalizeIsbn13ForImage_(isbn);
   if (!safeIsbn) return null;
   let answered = false;
@@ -393,7 +460,7 @@ function resolveBestFallbackImageUrlByIsbn_(isbn, automatic) {
     [FALLBACK_IMAGE_SOURCE.GOOGLE, fetchFallbackImageUrlFromGoogleBooks_]
   ]) {
     try {
-      const url = fetchUrl(safeIsbn, automatic);
+      const url = fetchUrl(safeIsbn, automatic, importId);
       if (url) return { url, source };
       if (url !== null) answered = true;
     } catch (error) {
@@ -420,7 +487,10 @@ function fetchFallbackImageUrlFromOpenBd_(safeIsbn, automatic) {
   return normalizeFallbackImageUrlForBatch_(cover);
 }
 
-function fetchFallbackImageUrlFromRakutenBooks_(safeIsbn, automatic) {
+function fetchFallbackImageUrlFromRakutenBooks_(safeIsbn, automatic, importId) {
+  const cachedCover = rakutenFallbackCoverFromJson_(readImportRakuten_(importId, safeIsbn), safeIsbn);
+  if (cachedCover) return cachedCover;
+
   const credentials = getFallbackImageRakutenBooksCredentials_();
   if (!credentials) return automatic ? null : '';
 
@@ -431,8 +501,11 @@ function fetchFallbackImageUrlFromRakutenBooks_(safeIsbn, automatic) {
     + '&accessKey=' + encodeURIComponent(credentials.accessKey);
 
   const json = fetchFallbackImageJson_(url, buildFallbackImageRakutenFetchOptions_(), automatic);
+  return rakutenFallbackCoverFromJson_(rememberImportRakuten_(importId, safeIsbn, json), safeIsbn);
+}
+
+function rakutenFallbackCoverFromJson_(json, safeIsbn) {
   const items = json && Array.isArray(json.Items) ? json.Items : [];
-  if (!items.length) return '';
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i] && items[i].Item ? items[i].Item : null;
@@ -442,14 +515,8 @@ function fetchFallbackImageUrlFromRakutenBooks_(safeIsbn, automatic) {
       continue;
     }
 
-    const candidates = [
-      item.largeImageUrl,
-      item.mediumImageUrl,
-      item.smallImageUrl
-    ];
-
-    for (let j = 0; j < candidates.length; j++) {
-      const normalized = normalizeRakutenFallbackCoverUrlForWeb_(candidates[j]);
+    for (const field of RAKUTEN_COVER_FIELDS_) {
+      const normalized = normalizeRakutenFallbackCoverUrlForWeb_(item[field]);
       if (normalized) return normalized;
     }
   }
