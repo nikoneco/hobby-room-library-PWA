@@ -2,8 +2,7 @@
 // left sleeve, cuff, hand and embroidery occupy separate, disconnected islands
 // in its untextured block. Keep the atlas and the gripping hand intact.
 const LibrarySleeve = (() => {
-  function freeHand(indices, vertexCount) {
-    const islands = [[17028,17316],[17398,17480],[17620,17760],[17852,18088]];
+  function without(indices,vertexCount,islands) {
     if (vertexCount !== 37573) throw Error('Unexpected v07 reader topology');
     const remove = new Uint8Array(vertexCount);
     for (const [a,b] of islands) remove.fill(1,a,b);
@@ -11,7 +10,7 @@ const LibrarySleeve = (() => {
     let size = 0;
     for (let i=0; i<indices.length; i+=3) {
       const a=indices[i], b=indices[i+1], c=indices[i+2];
-      if (remove[a]!==remove[b] || remove[b]!==remove[c]) throw Error('Joined sleeve');
+      if (remove[a]!==remove[b] || remove[b]!==remove[c]) throw Error('Joined reader geometry');
       if (!remove[a]) {
         keep[size++]=a;
         keep[size++]=b;
@@ -20,6 +19,12 @@ const LibrarySleeve = (() => {
     }
     return keep.subarray(0,size);
   }
+
+  // A second, rigid line was sculpted above the painted mouth. Leave it
+  // out of both poses so it cannot show through the moving lip corners.
+  const expressive=(indices,count)=>without(indices,count,[[18088,18140]]);
+  const freeHand=(indices,count)=>without(indices,count,
+    [[17028,17316],[17398,17480],[17620,17760],[17852,18088]]);
 
   // Each piece is in its joint's local millimetres, longitudinal axis +X.
   // Closed rings at the elbow and knuckles preserve their volume when bent.
@@ -82,6 +87,6 @@ const LibrarySleeve = (() => {
     return {tex:-1,xyz:new Int16Array(xyz),col:new Uint8Array(col),ids:new Uint16Array(ids),
       joints:new Uint8Array(joints),weights:new Uint8Array(weights)};
   }
-  return {freeHand,geometry};
+  return {expressive,freeHand,geometry};
 })();
 if (typeof module!=='undefined') module.exports=LibrarySleeve;

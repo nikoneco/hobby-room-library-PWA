@@ -94,12 +94,101 @@ function create(canvas, source, redraw) {
     webgl2 ? 'in mediump vec3 linearColor; out vec4 pixel;' : 'varying mediump vec3 linearColor;',
     'uniform mediump vec3 expression;',
     webgl2 ? 'in mediump vec3 skin;' : 'varying mediump vec3 skin;',
-    // The lids occlude a fixed-size iris. Keep the open-eye material exactly
-    // intact and reveal the local cheek/temple tint only as the lids move.
     webgl2 ? 'vec3 paintAt(vec2 v){return texture(pigment,v).rgb;}' :
       'vec3 paintAt(vec2 v){return texture2D(pigment,v).rgb;}',
+    // v08. The two irises, brows and mouth share the original face atlas.
+    // Work in each eye's local coordinates so a turn moves the pupils in
+    // parallel under the painted lashes. Positive focus.y means looking up.
+    `
+    uniform vec4 focus;
+    vec3 glance(vec3 source, float u) {
+      float side = sign(st.x - .5);
+      float x = (u - .215) / .131;
+      vec2 aim = vec2(side * focus.x, focus.y);
+      vec2 p = vec2((u - .210 + .047 * (st.y - .5)) / .078, (st.y - .502) / .096);
+      vec2 shift = aim * vec2(.478, -.319);
+      vec2 q = (p - shift) / (1. - abs(aim) * vec2(.047, .025));
+
+      // Only paint inside the eye opening. Keep the edge ink, upper
+      // lashes and corner shadows fixed as the sclera comes into view.
+      float upper = .441 + .055*x*x - .013*x;
+      float lower = .579 - .028*x*x;
+      float aperture = smoothstep(upper-.012, upper+.002, st.y) *
+                       (1.-smoothstep(lower-.001, lower+.008, st.y));
+      float hue = source.b - source.r;
+      float surround = max(smoothstep(.012,.086,hue),
+                           smoothstep(.5,.7,source.r) * smoothstep(-.137,-.093,hue));
+      float center = smoothstep(upper-.002,upper+.004,st.y) *
+                     (1.-smoothstep(lower-.001,lower+.003,st.y)) *
+                     (1.-smoothstep(1.048,1.144,length(p)));
+      float exposed = smoothstep(.005,.224,length(aim)) * aperture * max(center, surround);
+      float shadow = smoothstep(.022, .031, st.y - upper);
+      vec3 white = mix(vec3(.80,.702,.719),vec3(.99,.932,.906),shadow);
+
+      // The top and bottom of the painted iris are normally hidden. Roll
+      // the sample into its visible arc and complete the dark limbal rim.
+      float sy = .502 + .096*q.y;
+      float lateral = clamp(q.x, -.99, .99);
+      float v = clamp(sy, .448 + .034*lateral*lateral - .010*lateral, .569);
+      float h = .210 - .047*(v-.5) + .078*lateral;
+      vec3 iris = paintAt(vec2(.5 + side*h, v));
+      // The reflection rides the cornea. Recover blue under the painted
+      // glint from the opposite side, then sample that glint separately.
+      vec2 atlas = vec2(.5 + side*.211, .502);
+      vec2 uv = vec2(.5 + side*h, v);
+      float spot = smoothstep(.004,.013,uv.x-atlas.x) *
+                   (1.-smoothstep(.482,.493,v)) * smoothstep(.137,.468,iris.r);
+      iris = mix(iris, paintAt(vec2(2.*atlas.x-uv.x,v)), spot);
+      vec2 light = st - vec2(side*shift.x*.041, shift.y*.023);
+      vec3 shine = paintAt(light);
+      float glow = (1.-smoothstep(.018,.026,abs(light.x-atlas.x-.032))) *
+                   (1.-smoothstep(.016,.022,abs(light.y-.464)));
+      iris = mix(iris,shine,glow*smoothstep(.25,.776,shine.r));
+      float radius = length(q);
+      vec3 rim = mix(vec3(.056,.058,.158),vec3(.141,.206,.425),smoothstep(-.4,.86,q.y));
+      iris = mix(iris, rim, smoothstep(.906,.987,radius));
+      vec3 eye = mix(iris, white, smoothstep(.979,1.023,radius));
+      return mix(source,eye,exposed);
+    }
+
+    vec3 expressionAt(vec3 tex) {
+      float u = abs(st.x-.5);
+      float lift = focus.z;
+      float smile = focus.w;
+      if (st.y < .395) {
+        float brow = smoothstep(.26,.303,st.y)*(1.-smoothstep(.356,.395,st.y));
+        float arch = (.019 + .033*(.21-u) + .004*focus.x*sign(st.x-.5)) * lift + .009 * smile;
+        return paintAt(st + vec2(0.,brow*arch));
+      }
+      if (st.y < .587 && u > .092 && u < .35) return glance(tex, u);
+      if (st.y > .656 && st.y < .772 && u < .094) {
+        // Keep the little drawn smile as the resting line. The corners
+        // rise before the lips part, then settle after the lids reopen.
+        float a = (smile-.29);
+        float w = 1. + .49*a;
+        float x = u / (.047*w);
+        vec2 uv = vec2(.5+(st.x-.5)/w, st.y + a*(.001+.012*min(x*x,1.)));
+        vec3 lip = paintAt(uv);
+        float open = smoothstep(.41,.96,smile);
+        float arc = max(0.,1.-x*x);
+        float y = st.y-(.721-.014*x*x-a*(.001+.012*x*x));
+        float stroke = (1.-smoothstep(.0014,.0045,abs(y))) * (1.-smoothstep(.814,1.,x));
+        lip = mix(lip,vec3(.525,.218,.259),stroke);
+        float depth = .034*open*arc;
+        float inside = smoothstep(-.003,.001,y)*(1.-smoothstep(depth-.001,depth+.003,y));
+        vec3 rose = mix(vec3(.46,.137,.19),vec3(.973,.475,.504),
+                        smoothstep(.013,.021,y-.018*x*x));
+        float edge = smoothstep(depth-.005,depth,y);
+        return mix(lip,mix(rose,vec3(.615,.212,.205),edge),inside*open*(1.-smoothstep(.88,1.,x)));
+      }
+      vec2 cheek = (vec2(u,st.y)-vec2(.255,.634))/vec2(.13,.058);
+      float blush = smoothstep(.3,.99,smile)*(1.-smoothstep(.04,1.,length(cheek)));
+      return tex * (1. - vec3(0.,.092,.069)*blush);
+    }
+    `,
     'vec3 blink(vec3 original){',
     '  float c=expression.x, joy=expression.y;',
+    '  c+=.16*c*(1.-c)*sign(st.x-.5);',
     '  float u=abs(st.x-.5), x=(u-.215)/.131, t=st.y;',
     '  float extent=smoothstep(.065,.104,u)*(1.-smoothstep(.407,.436,u));',
     '  extent*=smoothstep(.365,.396,t)*(1.-smoothstep(.582,.608,t));',
@@ -107,6 +196,7 @@ function create(canvas, source, redraw) {
     '  float joinY=.527-.048*joy+(.073*joy-.036)*x*x-.026*outer;',
     '  float top=mix(.417+.061*x*x-.031*outer,joinY,c);',
     '  float bottom=mix(.581-.033*x*x,joinY,c);',
+    '  bottom-=c*(1.-c)*(.118*joy+.287*(x-.046)*(x-.046));',
     '  float openBand=smoothstep(top-.002,top+.002,t)*(1.-smoothstep(bottom-.003,bottom+.001,t));',
     '  openBand*=1.-smoothstep(.93,1.08,abs(x));',
     '  float cover=smoothstep(0.,.21,c)*(1.-openBand);',
@@ -125,6 +215,7 @@ function create(canvas, source, redraw) {
     '  if(kind>0)srgb=linearColor;',
     '  if(kind==2){',
     '    vec3 tex=paintAt(st);',
+    '    if(expression.z>0.) tex=expressionAt(tex);',
     '    srgb=expression.x*expression.z>0. ? blink(tex) : srgb*tex;',
     '  }',
     '  vec4 value = kind==3 ? paint : vec4(srgb*paint.rgb, paint.a);',
@@ -207,6 +298,7 @@ function create(canvas, source, redraw) {
   const lidsAttr = gl.getAttribLocation(program, 'lids');
   const palette = gl.getUniformLocation(program,'pose[0]');
   const expression = gl.getUniformLocation(program,'expression');
+  const focus = gl.getUniformLocation(program,'focus');
   const placement = gl.getUniformLocation(program, 'placement');
   const ornaments = gl.createBuffer();
   // Keep the backing store stable. Resizing an active WebGL surface can leave
@@ -256,10 +348,12 @@ function create(canvas, source, redraw) {
     const pieces=[...data.blocks, LibrarySleeve.geometry()].map(data=>{
       const arm=data.ids instanceof Uint16Array;
       const read=value=>arm?value:decodeBase64(value);
-      const indices=read(data.ids);
+      const raw=read(data.ids);
       const vertices=read(data.xyz);
       const body=data.tex===-1 && !arm;
-      const free=body ? LibrarySleeve.freeHand(new Uint16Array(indices.buffer,indices.byteOffset,indices.length/2),vertices.length/6) : null;
+      const count=vertices.length/6;
+      const indices=body ? LibrarySleeve.expressive(new Uint16Array(raw.buffer,raw.byteOffset,raw.length/2),count) : raw;
+      const free=body ? LibrarySleeve.freeHand(indices,count) : null;
       return {
         position:upload(vertices),color:upload(read(data.col)),
         joints:upload(read(data.joints)),weights:upload(read(data.weights)),
@@ -272,6 +366,8 @@ function create(canvas, source, redraw) {
 
     function draw(pose,x, z, yaw, alpha) {
       gl.uniform4fv(palette,pose.palette);
+      const face=pose.face;
+      gl.uniform4f(focus,face.x,face.y,face.brow,face.warmth);
       gl.enableVertexAttribArray(jointAttr);
       gl.enableVertexAttribArray(weightAttr);
       gl.uniform4f(placement,x,z,Math.cos(yaw),Math.sin(yaw));

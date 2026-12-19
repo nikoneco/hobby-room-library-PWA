@@ -200,6 +200,24 @@ const LibraryMotion = (R => {
         jewel:spring('jewel',-dx*1.08-.064*velocity,3.18,.44)});
       prev=b;
     }
+    // Look through each corner before the next step, then find the visitor
+    // during the pivot. The smile starts before the jump and lingers after
+    // the eyes reopen. These channels use the same clock as the feet.
+    function travelFace(t,b) {
+      const corner=path.direction(b.s+.27)-path.direction(b.s+.065);
+      const depart=pivot*phase(.008,.107,t)*(1-phase(.12,begin,t));
+      const arrive=delta*phase(walkEnd-.26,walkEnd-.113,t)*(1-phase(walkEnd,turnEnd-.087,t));
+      const turn=clamp(.62*corner*b.w+.49*(depart+arrive),-.72,.72);
+      const ready=phase(turnEnd-.33,turnEnd+.058,t);
+      const hop=phase(takeoff-.2,apex-.03,t)*(1-phase(apex+.094,land+.39,t));
+      return {
+        x:turn,
+        y:-.18*b.w+.32*pulse(t,turnEnd-.083,.2)+.25*pulse(t,takeoff-.09,.12)-.21*pulse(t,land+.052,.123),
+        brow:.35*abs(turn)+.57*pulse(t,turnEnd-.06,.187)+.28*hop,
+        warmth:.29*ready+.71*hop
+      };
+    }
+
     function sample(t, gesture) {
       t=clamp(t,0,end);
       const b=body(t),r=R.pose(),a=Math.floor(t*clock),k=t*clock-a;
@@ -282,8 +300,8 @@ const LibraryMotion = (R => {
       r.set('Tassel',rot(-h.ear-(gesture?.nod||0)*.87,h.fringe*.58,h.jewel));
       const blink=(c,hold=0)=>phase(c-.071,c,t)*(1-phase(c+hold,c+hold+.104,t));
       const joy=max(blink(apex-.079,.18),gesture?.smile || 0);
-      const eyes=max(blink(walkEnd+.06),joy,walkEnd>3?blink(1.48):0,walkEnd>5?blink(3.84):0,gesture?.blink || 0);
-      return {...r,feet:limbs,time:t,center:b.pos,yaw:b.y,progress:b.s/L,hop:b.hop,eyes,joy};
+      const eyes=max(blink(walkEnd+.06),joy,walkEnd>3?blink(1.48):0,walkEnd>5?blink(3.84):0);
+      return {...r,feet:limbs,time:t,center:b.pos,yaw:b.y,progress:b.s/L,hop:b.hop,eyes,joy,face:travelFace(t,b)};
     }
     return {sample,path,walkEnd,turnEnd,takeoff,apex,land,end,delta,count,turnCount,step,begin,
       marks:[['出発',0],['小走り',begin+step],['振り向き',walkEnd],['踏み切り',takeoff-.12],['ジャンプ',apex],['着地',land+.086],['余韻',end]]};

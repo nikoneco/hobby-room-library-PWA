@@ -1,8 +1,8 @@
 // Resolve the same sections as the book-detail map. A free-form position
 // belongs to its shelf but must never light a guessed row.
 function roomLevelBooks(map, target, group, locate = LibraryDirections.locate) {
-  const rows = target.shelf.levels.map(level => ({
-    key:level.key, books:[], scene:{...target, level, point:level.glb_position}
+  const rows = target.shelf.levels.map((level,i) => ({
+    key:level.key, books:[], scene:{...target, level, row:i+1, point:level.glb_position}
   }));
   const other = {key:'other', books:[], scene:target};
   for (const section of group.sections) {

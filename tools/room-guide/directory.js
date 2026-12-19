@@ -150,8 +150,11 @@ function directory(host, asset, fallback, groups = []) {
           pointing = {focus,start:now,entered:pointing?.entered ?? now,previous:pointing?.pose?.point};
           frame.dataset.pointing = focus.level.key;
         }
-        const t = quiet() ? LibraryPoint.duration : Math.min(LibraryPoint.duration,(now-pointing.start)/1000);
         const previous = pointing.previous;
+        // Let her eyes become visible through the entrance fade before
+        // the first glance. Row changes and reduced motion never wait.
+        const elapsed = Math.max(0, now-pointing.start-(previous ? 0 : 146));
+        const t = quiet() ? LibraryPoint.duration : Math.min(LibraryPoint.duration,elapsed/1000);
         const cue = LibraryPoint.point(focus,plan,camera,aspect,t,{directory:true,previous});
         pointing.pose = cue;
         const opacity = quiet() ? 1 : D.phase(now-pointing.entered,0,240);

@@ -308,6 +308,24 @@ const LibraryMotion = (R => {
         jewel:spring('jewel',-dx*1.08-.064*velocity,3.18,.44)});
       prev=b;
     }
+    // Look through each corner before the next step, then find the visitor
+    // during the pivot. The smile starts before the jump and lingers after
+    // the eyes reopen. These channels use the same clock as the feet.
+    function travelFace(t,b) {
+      const corner=path.direction(b.s+.27)-path.direction(b.s+.065);
+      const depart=pivot*phase(.008,.107,t)*(1-phase(.12,begin,t));
+      const arrive=delta*phase(walkEnd-.26,walkEnd-.113,t)*(1-phase(walkEnd,turnEnd-.087,t));
+      const turn=clamp(.62*corner*b.w+.49*(depart+arrive),-.72,.72);
+      const ready=phase(turnEnd-.33,turnEnd+.058,t);
+      const hop=phase(takeoff-.2,apex-.03,t)*(1-phase(apex+.094,land+.39,t));
+      return {
+        x:turn,
+        y:-.18*b.w+.32*pulse(t,turnEnd-.083,.2)+.25*pulse(t,takeoff-.09,.12)-.21*pulse(t,land+.052,.123),
+        brow:.35*abs(turn)+.57*pulse(t,turnEnd-.06,.187)+.28*hop,
+        warmth:.29*ready+.71*hop
+      };
+    }
+
     function sample(t, gesture) {
       t=clamp(t,0,end);
       const b=body(t),r=R.pose(),a=Math.floor(t*clock),k=t*clock-a;
@@ -390,8 +408,8 @@ const LibraryMotion = (R => {
       r.set('Tassel',rot(-h.ear-(gesture?.nod||0)*.87,h.fringe*.58,h.jewel));
       const blink=(c,hold=0)=>phase(c-.071,c,t)*(1-phase(c+hold,c+hold+.104,t));
       const joy=max(blink(apex-.079,.18),gesture?.smile || 0);
-      const eyes=max(blink(walkEnd+.06),joy,walkEnd>3?blink(1.48):0,walkEnd>5?blink(3.84):0,gesture?.blink || 0);
-      return {...r,feet:limbs,time:t,center:b.pos,yaw:b.y,progress:b.s/L,hop:b.hop,eyes,joy};
+      const eyes=max(blink(walkEnd+.06),joy,walkEnd>3?blink(1.48):0,walkEnd>5?blink(3.84):0);
+      return {...r,feet:limbs,time:t,center:b.pos,yaw:b.y,progress:b.s/L,hop:b.hop,eyes,joy,face:travelFace(t,b)};
     }
     return {sample,path,walkEnd,turnEnd,takeoff,apex,land,end,delta,count,turnCount,step,begin,
       marks:[['出発',0],['小走り',begin+step],['振り向き',walkEnd],['踏み切り',takeoff-.12],['ジャンプ',apex],['着地',land+.086],['余韻',end]]};
@@ -609,8 +627,7 @@ if (typeof module !== 'undefined') module.exports = LibraryDirections;
 // left sleeve, cuff, hand and embroidery occupy separate, disconnected islands
 // in its untextured block. Keep the atlas and the gripping hand intact.
 const LibrarySleeve = (() => {
-  function freeHand(indices, vertexCount) {
-    const islands = [[17028,17316],[17398,17480],[17620,17760],[17852,18088]];
+  function without(indices,vertexCount,islands) {
     if (vertexCount !== 37573) throw Error('Unexpected v07 reader topology');
     const remove = new Uint8Array(vertexCount);
     for (const [a,b] of islands) remove.fill(1,a,b);
@@ -618,7 +635,7 @@ const LibrarySleeve = (() => {
     let size = 0;
     for (let i=0; i<indices.length; i+=3) {
       const a=indices[i], b=indices[i+1], c=indices[i+2];
-      if (remove[a]!==remove[b] || remove[b]!==remove[c]) throw Error('Joined sleeve');
+      if (remove[a]!==remove[b] || remove[b]!==remove[c]) throw Error('Joined reader geometry');
       if (!remove[a]) {
         keep[size++]=a;
         keep[size++]=b;
@@ -627,6 +644,12 @@ const LibrarySleeve = (() => {
     }
     return keep.subarray(0,size);
   }
+
+  // A second, rigid line was sculpted above the painted mouth. Leave it
+  // out of both poses so it cannot show through the moving lip corners.
+  const expressive=(indices,count)=>without(indices,count,[[18088,18140]]);
+  const freeHand=(indices,count)=>without(indices,count,
+    [[17028,17316],[17398,17480],[17620,17760],[17852,18088]]);
 
   // Each piece is in its joint's local millimetres, longitudinal axis +X.
   // Closed rings at the elbow and knuckles preserve their volume when bent.
@@ -689,7 +712,7 @@ const LibrarySleeve = (() => {
     return {tex:-1,xyz:new Int16Array(xyz),col:new Uint8Array(col),ids:new Uint16Array(ids),
       joints:new Uint8Array(joints),weights:new Uint8Array(weights)};
   }
-  return {freeHand,geometry};
+  return {expressive,freeHand,geometry};
 })();
 if (typeof module!=='undefined') module.exports=LibrarySleeve;
 
@@ -745,27 +768,31 @@ const LibraryPoint = ((R,D) => {
       floor=Math.min(.405,(.122+.26*height)/span-.5*goal[1]+.72*phase(height,.46,1.25));
     }
     const y=pos[1]+floor*span/cos(pitch);
-    return {goal,camera:{x,y,z,pitch,yaw:target.yaw,span,cut:1}};
+    const actor={x,y,z,pitch,yaw:target.yaw,span,cut:1};
+    // The same drawer may be above eye level in the directory and below
+    // it in the close-up. Use the mark on screen for both performances.
+    const eye=project(D.projection(actor,aspect),add(pos,[0,.456,0]));
+    const elevation=sin(atan2(goal[1]-eye[1],(goal[0]-eye[0])*aspect));
+    return {goal,camera:actor,elevation};
   }
 
   // Stagger the action. Eyes lead the turn, the book is gathered in,
   // then the elbow opens and the last joint of the finger straightens.
-  function channels(level,time,previous,release=0) {
+  function channels(level,elevation,cue) {
+    const {time,t,previous,release,nearby}=cue;
     const high=clamp((level-.49)/1.06), low=clamp((.55-level)/.37);
-    const retarget=!!previous;
-    const t=retarget?time+.33:time;
     const f=(a,b)=>phase(t,a,b);
     const reach=f(.16,.83);
     const peak=pulse(t,.84,.094);
-    const check=f(1.08,1.49);
-    const linger=1-check*.76;
+    const check=f(1.121,1.476);
+    const linger=1-check*.91;
     // A small outward preparation, a quick lift, then a softer rebound.
     // The ear facing the shelf leads, the other reacts to the arriving star.
     const flick=beat=>pulse(t,beat,.081)-.37*pulse(t,beat-.096,.067)-.31*pulse(t,beat+.128,.092);
     const g={
-      look:(.58-.11*high)*f(.01,.44)*linger,
-      nod:(-.335*high+.52*low+.074)*f(.065,.52)*linger-.062*peak+.063*pulse(t,1.43,.1),
-      tilt:(-.06+.195*high)*f(.035,.52)*linger+.049*high*check,
+      look:(.427-.092*Math.abs(elevation))*f(.103,.461)*linger,
+      nod:(.069-.312*elevation)*f(.119,.524)*linger-.035*peak+(nearby ? .044 : .079)*pulse(t,1.502,.108),
+      tilt:(-.036+.104*elevation)*f(.157,.54)*linger+.041*check,
       turn:(.17+.08*low)*f(.125,.62)-.118*check,
       shift:(.015-.013*high)*f(.14,.64)-.005*pulse(t,.21,.12),
       lean:(-.057-.066*low+.166*high)*f(.13,.67),
@@ -778,8 +805,7 @@ const LibraryPoint = ((R,D) => {
       hem:.054*pulse(t,.285,.14)-.03*pulse(t,.577,.137)+.03*low*reach,
       nearEar:.282*flick(.343)+.097*flick(1.087),
       farEar:.082*flick(.436)+.224*flick(1.191),
-      blink:f(.03,.094)*(1-f(.097,.189)),
-      smile:f(1.302,1.411)*(1-f(1.54,1.707)),
+      smile:nearby?0:f(1.376,1.481)*(1-f(1.6,1.742)),
       elbow:f(.135,.694), fore:f(.248,.771), hand:f(.31,.829),
       base:f(.465,.786), tip:f(.539,.838), arc:sin(Math.PI*f(.17,.76)),
       reach, level
@@ -787,7 +813,11 @@ const LibraryPoint = ((R,D) => {
     for (const key in g) {
       const gaze=['look','tilt','nod','nearEar','farEar'].includes(key);
       const late=['tip','hand','tail','hair'].includes(key);
-      if (retarget) g[key]=mix(previous[key],g[key],phase(time,gaze?0:late?.09:.046,gaze?.24:late?.52:.425));
+      if (previous) {
+        const blend=key==='smile'?phase(time,0,.133)
+          :gaze?phase(time,.062,.307):late?phase(time,.09,.52):phase(time,.046,.425);
+        g[key]=mix(previous.state[key],g[key],blend);
+      }
       if (key!=='level') {
         const close=key==='tip'||key==='base';
         const drawBack=key==='hand'||key==='fore';
@@ -795,6 +825,36 @@ const LibraryPoint = ((R,D) => {
       }
     }
     return g;
+  }
+
+  // Fixate the new mark while the head is still, settle as the neck turns,
+  // then meet the visitor's eyes before the cheeks rise. On interruption,
+  // resume from the expression actually drawn, even halfway through a smile.
+  function attention(pose,layout,aspect,cue) {
+    const {time,t,previous,release,nearby}=cue;
+    const f=(a,b)=>phase(t,a,b);
+    const head=pose.get('Gaze');
+    const center=add(head.p,rotate(head.q,[0,.048,.073]));
+    const eye=project(D.projection(layout.camera,aspect),add(center,[0,.005,0]));
+    const angle=atan2(layout.goal[1]-eye[1],(layout.goal[0]-eye[0])*aspect);
+    const seek=f(.014,.141)*(1-f(1.04,1.196));
+    const hold=seek*(1-.19*f(.194,.52)+.086*pulse(t,.987,.112));
+    const contact=f(1.053,1.194)*(1-f(1.224,1.492));
+    const beam=f(1.163,1.466)*(1-f(1.574,1.91));
+    const notice=previous ? .53*pulse(time,.199,.13) : .82*pulse(t,.21,.152);
+    const face={
+      x:(.465+.52*cos(angle))*hold-.244*contact,
+      y:sin(angle)*hold-.168*layout.elevation*contact,
+      brow:notice+.37*pulse(t,.986,.119)+.52*pulse(t,1.264,.128)+.25*beam,
+      warmth:.29-.249*f(.034,.33)+.256*f(.787,1.09)+.102*f(1.15,1.389)+(nearby ? .388 : .601)*beam
+    };
+    const start=previous?.face || pose.face;
+    for(const key in face){
+      const eyes=key==='x'||key==='y';
+      const blend=previous ? phase(time,0,eyes ? .127 : .274) : f(-.075,.012);
+      face[key]=mix(mix(start[key],face[key],blend),pose.face[key],release);
+    }
+    return face;
   }
 
   function arm(pose,g,goal,cam,aspect) {
@@ -846,8 +906,12 @@ const LibraryPoint = ((R,D) => {
     const {directory,previous,release=0,from,spread=1}=options;
     const layout=stage(target,camera,aspect,directory);
     const cam=from?D.tween(from,layout.camera,spread):layout.camera;
-    const state=channels(target.point[1],time,previous?.state,release);
+    // A one-row correction gets a smaller open-eyed acknowledgement.
+    const nearby=!!previous && Math.abs(target.row-previous.row)===1;
+    const cue={time,t:previous ? time+.33 : time,previous,release,nearby};
+    const state=channels(target.point[1],layout.elevation,cue);
     const pose=plan.sample(options.walkTime??plan.end,state);
+    pose.face=attention(pose,layout,aspect,cue);
     const goal=layout.goal;
     if(previous){
       const turn=phase(time,.06,.51);
@@ -858,7 +922,8 @@ const LibraryPoint = ((R,D) => {
     const origin=project(D.projection(cam,aspect),add(hand.finger,[0,.005,0]));
     const beam=phase(time,previous?.47:.79,previous?.77:1.11);
     const spark=pulse(time,previous?.77:1.11,.127);
-    pose.point={state,goal,camera:cam,origin,hand,beam,spark,spread,glow:options.glow??1};
+    pose.point={state,goal,camera:cam,origin,hand,beam,spark,spread,
+      row:target.row,face:pose.face,glow:options.glow??1};
     return pose;
   }
 
@@ -979,12 +1044,101 @@ function create(canvas, source, redraw) {
     webgl2 ? 'in mediump vec3 linearColor; out vec4 pixel;' : 'varying mediump vec3 linearColor;',
     'uniform mediump vec3 expression;',
     webgl2 ? 'in mediump vec3 skin;' : 'varying mediump vec3 skin;',
-    // The lids occlude a fixed-size iris. Keep the open-eye material exactly
-    // intact and reveal the local cheek/temple tint only as the lids move.
     webgl2 ? 'vec3 paintAt(vec2 v){return texture(pigment,v).rgb;}' :
       'vec3 paintAt(vec2 v){return texture2D(pigment,v).rgb;}',
+    // v08. The two irises, brows and mouth share the original face atlas.
+    // Work in each eye's local coordinates so a turn moves the pupils in
+    // parallel under the painted lashes. Positive focus.y means looking up.
+    `
+    uniform vec4 focus;
+    vec3 glance(vec3 source, float u) {
+      float side = sign(st.x - .5);
+      float x = (u - .215) / .131;
+      vec2 aim = vec2(side * focus.x, focus.y);
+      vec2 p = vec2((u - .210 + .047 * (st.y - .5)) / .078, (st.y - .502) / .096);
+      vec2 shift = aim * vec2(.478, -.319);
+      vec2 q = (p - shift) / (1. - abs(aim) * vec2(.047, .025));
+
+      // Only paint inside the eye opening. Keep the edge ink, upper
+      // lashes and corner shadows fixed as the sclera comes into view.
+      float upper = .441 + .055*x*x - .013*x;
+      float lower = .579 - .028*x*x;
+      float aperture = smoothstep(upper-.012, upper+.002, st.y) *
+                       (1.-smoothstep(lower-.001, lower+.008, st.y));
+      float hue = source.b - source.r;
+      float surround = max(smoothstep(.012,.086,hue),
+                           smoothstep(.5,.7,source.r) * smoothstep(-.137,-.093,hue));
+      float center = smoothstep(upper-.002,upper+.004,st.y) *
+                     (1.-smoothstep(lower-.001,lower+.003,st.y)) *
+                     (1.-smoothstep(1.048,1.144,length(p)));
+      float exposed = smoothstep(.005,.224,length(aim)) * aperture * max(center, surround);
+      float shadow = smoothstep(.022, .031, st.y - upper);
+      vec3 white = mix(vec3(.80,.702,.719),vec3(.99,.932,.906),shadow);
+
+      // The top and bottom of the painted iris are normally hidden. Roll
+      // the sample into its visible arc and complete the dark limbal rim.
+      float sy = .502 + .096*q.y;
+      float lateral = clamp(q.x, -.99, .99);
+      float v = clamp(sy, .448 + .034*lateral*lateral - .010*lateral, .569);
+      float h = .210 - .047*(v-.5) + .078*lateral;
+      vec3 iris = paintAt(vec2(.5 + side*h, v));
+      // The reflection rides the cornea. Recover blue under the painted
+      // glint from the opposite side, then sample that glint separately.
+      vec2 atlas = vec2(.5 + side*.211, .502);
+      vec2 uv = vec2(.5 + side*h, v);
+      float spot = smoothstep(.004,.013,uv.x-atlas.x) *
+                   (1.-smoothstep(.482,.493,v)) * smoothstep(.137,.468,iris.r);
+      iris = mix(iris, paintAt(vec2(2.*atlas.x-uv.x,v)), spot);
+      vec2 light = st - vec2(side*shift.x*.041, shift.y*.023);
+      vec3 shine = paintAt(light);
+      float glow = (1.-smoothstep(.018,.026,abs(light.x-atlas.x-.032))) *
+                   (1.-smoothstep(.016,.022,abs(light.y-.464)));
+      iris = mix(iris,shine,glow*smoothstep(.25,.776,shine.r));
+      float radius = length(q);
+      vec3 rim = mix(vec3(.056,.058,.158),vec3(.141,.206,.425),smoothstep(-.4,.86,q.y));
+      iris = mix(iris, rim, smoothstep(.906,.987,radius));
+      vec3 eye = mix(iris, white, smoothstep(.979,1.023,radius));
+      return mix(source,eye,exposed);
+    }
+
+    vec3 expressionAt(vec3 tex) {
+      float u = abs(st.x-.5);
+      float lift = focus.z;
+      float smile = focus.w;
+      if (st.y < .395) {
+        float brow = smoothstep(.26,.303,st.y)*(1.-smoothstep(.356,.395,st.y));
+        float arch = (.019 + .033*(.21-u) + .004*focus.x*sign(st.x-.5)) * lift + .009 * smile;
+        return paintAt(st + vec2(0.,brow*arch));
+      }
+      if (st.y < .587 && u > .092 && u < .35) return glance(tex, u);
+      if (st.y > .656 && st.y < .772 && u < .094) {
+        // Keep the little drawn smile as the resting line. The corners
+        // rise before the lips part, then settle after the lids reopen.
+        float a = (smile-.29);
+        float w = 1. + .49*a;
+        float x = u / (.047*w);
+        vec2 uv = vec2(.5+(st.x-.5)/w, st.y + a*(.001+.012*min(x*x,1.)));
+        vec3 lip = paintAt(uv);
+        float open = smoothstep(.41,.96,smile);
+        float arc = max(0.,1.-x*x);
+        float y = st.y-(.721-.014*x*x-a*(.001+.012*x*x));
+        float stroke = (1.-smoothstep(.0014,.0045,abs(y))) * (1.-smoothstep(.814,1.,x));
+        lip = mix(lip,vec3(.525,.218,.259),stroke);
+        float depth = .034*open*arc;
+        float inside = smoothstep(-.003,.001,y)*(1.-smoothstep(depth-.001,depth+.003,y));
+        vec3 rose = mix(vec3(.46,.137,.19),vec3(.973,.475,.504),
+                        smoothstep(.013,.021,y-.018*x*x));
+        float edge = smoothstep(depth-.005,depth,y);
+        return mix(lip,mix(rose,vec3(.615,.212,.205),edge),inside*open*(1.-smoothstep(.88,1.,x)));
+      }
+      vec2 cheek = (vec2(u,st.y)-vec2(.255,.634))/vec2(.13,.058);
+      float blush = smoothstep(.3,.99,smile)*(1.-smoothstep(.04,1.,length(cheek)));
+      return tex * (1. - vec3(0.,.092,.069)*blush);
+    }
+    `,
     'vec3 blink(vec3 original){',
     '  float c=expression.x, joy=expression.y;',
+    '  c+=.16*c*(1.-c)*sign(st.x-.5);',
     '  float u=abs(st.x-.5), x=(u-.215)/.131, t=st.y;',
     '  float extent=smoothstep(.065,.104,u)*(1.-smoothstep(.407,.436,u));',
     '  extent*=smoothstep(.365,.396,t)*(1.-smoothstep(.582,.608,t));',
@@ -992,6 +1146,7 @@ function create(canvas, source, redraw) {
     '  float joinY=.527-.048*joy+(.073*joy-.036)*x*x-.026*outer;',
     '  float top=mix(.417+.061*x*x-.031*outer,joinY,c);',
     '  float bottom=mix(.581-.033*x*x,joinY,c);',
+    '  bottom-=c*(1.-c)*(.118*joy+.287*(x-.046)*(x-.046));',
     '  float openBand=smoothstep(top-.002,top+.002,t)*(1.-smoothstep(bottom-.003,bottom+.001,t));',
     '  openBand*=1.-smoothstep(.93,1.08,abs(x));',
     '  float cover=smoothstep(0.,.21,c)*(1.-openBand);',
@@ -1010,6 +1165,7 @@ function create(canvas, source, redraw) {
     '  if(kind>0)srgb=linearColor;',
     '  if(kind==2){',
     '    vec3 tex=paintAt(st);',
+    '    if(expression.z>0.) tex=expressionAt(tex);',
     '    srgb=expression.x*expression.z>0. ? blink(tex) : srgb*tex;',
     '  }',
     '  vec4 value = kind==3 ? paint : vec4(srgb*paint.rgb, paint.a);',
@@ -1092,6 +1248,7 @@ function create(canvas, source, redraw) {
   const lidsAttr = gl.getAttribLocation(program, 'lids');
   const palette = gl.getUniformLocation(program,'pose[0]');
   const expression = gl.getUniformLocation(program,'expression');
+  const focus = gl.getUniformLocation(program,'focus');
   const placement = gl.getUniformLocation(program, 'placement');
   const ornaments = gl.createBuffer();
   // Keep the backing store stable. Resizing an active WebGL surface can leave
@@ -1141,10 +1298,12 @@ function create(canvas, source, redraw) {
     const pieces=[...data.blocks, LibrarySleeve.geometry()].map(data=>{
       const arm=data.ids instanceof Uint16Array;
       const read=value=>arm?value:decodeBase64(value);
-      const indices=read(data.ids);
+      const raw=read(data.ids);
       const vertices=read(data.xyz);
       const body=data.tex===-1 && !arm;
-      const free=body ? LibrarySleeve.freeHand(new Uint16Array(indices.buffer,indices.byteOffset,indices.length/2),vertices.length/6) : null;
+      const count=vertices.length/6;
+      const indices=body ? LibrarySleeve.expressive(new Uint16Array(raw.buffer,raw.byteOffset,raw.length/2),count) : raw;
+      const free=body ? LibrarySleeve.freeHand(indices,count) : null;
       return {
         position:upload(vertices),color:upload(read(data.col)),
         joints:upload(read(data.joints)),weights:upload(read(data.weights)),
@@ -1157,6 +1316,8 @@ function create(canvas, source, redraw) {
 
     function draw(pose,x, z, yaw, alpha) {
       gl.uniform4fv(palette,pose.palette);
+      const face=pose.face;
+      gl.uniform4f(focus,face.x,face.y,face.brow,face.warmth);
       gl.enableVertexAttribArray(jointAttr);
       gl.enableVertexAttribArray(weightAttr);
       gl.uniform4f(placement,x,z,Math.cos(yaw),Math.sin(yaw));
@@ -1737,8 +1898,8 @@ const LibraryRoomGuide = (() => {
 // Resolve the same sections as the book-detail map. A free-form position
 // belongs to its shelf but must never light a guessed row.
 function roomLevelBooks(map, target, group, locate = LibraryDirections.locate) {
-  const rows = target.shelf.levels.map(level => ({
-    key:level.key, books:[], scene:{...target, level, point:level.glb_position}
+  const rows = target.shelf.levels.map((level,i) => ({
+    key:level.key, books:[], scene:{...target, level, row:i+1, point:level.glb_position}
   }));
   const other = {key:'other', books:[], scene:target};
   for (const section of group.sections) {
@@ -2071,8 +2232,11 @@ function directory(host, asset, fallback, groups = []) {
           pointing = {focus,start:now,entered:pointing?.entered ?? now,previous:pointing?.pose?.point};
           frame.dataset.pointing = focus.level.key;
         }
-        const t = quiet() ? LibraryPoint.duration : Math.min(LibraryPoint.duration,(now-pointing.start)/1000);
         const previous = pointing.previous;
+        // Let her eyes become visible through the entrance fade before
+        // the first glance. Row changes and reduced motion never wait.
+        const elapsed = Math.max(0, now-pointing.start-(previous ? 0 : 146));
+        const t = quiet() ? LibraryPoint.duration : Math.min(LibraryPoint.duration,elapsed/1000);
         const cue = LibraryPoint.point(focus,plan,camera,aspect,t,{directory:true,previous});
         pointing.pose = cue;
         const opacity = quiet() ? 1 : D.phase(now-pointing.entered,0,240);
