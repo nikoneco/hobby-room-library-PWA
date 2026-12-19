@@ -666,7 +666,7 @@ function writeRoomGuide() {
     if (matches[0] !== part + '.' + digest.slice(0,10) + '.bin') throw Error('Room asset hash mismatch');
     files[part] = './assets/room/' + matches[0];
   }
-  const code = ['rig','motion','directions','sleeve','pointing','lighting','orbit','renderer','guide','levels','directory']
+  const code = ['rig','directions','luna-arm-keys','luna-arm','motion','pointing','lighting','orbit','renderer','guide','levels','directory']
     .map(name => source(name + '.js')).join('\n;\n') +
     '\nconst map = ' + JSON.stringify(JSON.parse(source('map.json'))) + ';\n' +
     'export {map, LibraryRoomGuide as guide, directory};\n';

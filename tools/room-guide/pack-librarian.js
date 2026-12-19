@@ -1,6 +1,6 @@
 // One-time, local import. Pages and CI need only the resulting fingerprinted bin.
 // node tools/room-guide/pack-librarian.js Luna-Motion.glb Viewer portrait.webp output-dir
-// Viewer is the v12 source folder. Do not distribute the project or its comparison scenes.
+// Viewer is the v13 source folder. Do not distribute the project or its comparison scenes.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -13,11 +13,11 @@ assert(destination, 'Expected GLB, Viewer directory, WebP portrait and output di
 const bytes = fs.readFileSync(input);
 const hash = b => createHash('sha256').update(b).digest('hex');
 const encode = a => Buffer.from(a.buffer, a.byteOffset, a.byteLength).toString('base64');
-// The sleeve masks are specific to this export, including the order of its vertices.
-assert.equal(hash(bytes), '5ca4de65f7aab164567ff24463d664e410815080e2b7f0a09d077cbcff73d261');
+// One native skin. Check the specific asset, shader, projection and badge together.
+assert.equal(hash(bytes), '31d5a51947c0973360f570e31711ef7dcd8c0e61f3838cfc4d9753cb13766546');
 const length = bytes.readUInt32LE(12);
 const g = JSON.parse(bytes.toString('utf8', 20, 20 + length));
-assert.equal(g.asset.generator, 'Moonlight | Luna v12');
+assert.equal(g.asset.generator, 'Moonlight | Luna v13');
 function view(index) {
   const b = g.bufferViews[index];
   const start = 28 + length + (b.byteOffset || 0);
@@ -105,21 +105,24 @@ function pack(name) {
   }
   return block;
 }
+assert.equal(joints.length,46);
+assert.equal(g.nodes.find(n=>n.name==='IndexTip.L').translation[2],-.0142);
 const blocks = ['Attire','Indigo','Embroidery','Locks','Fringe','Gaze'].map(pack);
-const shader = fs.readFileSync(path.join(viewer,'v12.glsl'));
-assert.equal(hash(shader),'a53b242731dee9efc34897610d18c14b600a26a4cb0051fb55296d8b65f05a5d');
+const shader = fs.readFileSync(path.join(viewer,'v13.glsl'));
+assert.equal(hash(shader),'6887672e3790e5510355407cd49ba558d99f352faa05c7c54f9cb609e1d4cee3');
 const pigment = shader.toString('utf8').split('vec3 pigment4(')[0].trim();
 const shade = fs.readFileSync(path.join(viewer,'shade.png'));
-assert.equal(hash(shade),'8c68b4e4a741bd40e4ffc0dbf16a4779205422fa9604622b538ecf793b54c180');
+assert.equal(hash(shade),'189a59b719bacf089f4d2f0275cb182dd4bbfa2466f2a0a747b1bbb67e8954de');
 const webp = fs.readFileSync(badge);
+assert.equal(hash(webp),'b1bea51dacff6f4ca2b9e50b34efcfbf81a5128a2176a072075ed345aa9345e4');
 assert.equal(webp.toString('ascii',8,12),'WEBP');
 // Tiny fallback for drivers that cannot compile the detailed skin shader.
-// Keep just the resting, closed-eye smile and ordinary blink of 45 full cels.
+// Keep just the resting, closed-eye smile and ordinary blink of 72 full cels.
 const cels = [381,431,507].map(frame=>{
   const img = g.images.find(x=>x.name==='Gaze | '+frame);
   return 'data:image/jpeg;base64,'+encode(view(img.bufferView));
 });
-const model = {version:12, blocks, pigment, shade:'data:image/png;base64,'+encode(shade),
+const model = {version:13, blocks, pigment, shade:'data:image/png;base64,'+encode(shade),
   cels, portrait:'data:image/webp;base64,'+encode(webp)};
 const file = gzipSync(JSON.stringify(model), {level:9});
 const filename = 'librarian.'+hash(file).slice(0,10)+'.bin';

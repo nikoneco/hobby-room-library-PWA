@@ -3,7 +3,7 @@
 // shelf edge, even for the PC drawers (the actual aisle ends beside them).
 const LibraryPoint = ((R,D) => {
   const {sin,cos,max,atan2}=Math;
-  const {add,scale,rotate,rot,mul}=R;
+  const {add,scale,rotate}=R;
   const {mix,phase,clamp}=D;
   const pulse=(t,center,width)=>Math.exp(-(((t-center)/width)**2));
   const right=yaw=>[cos(yaw),0,-sin(yaw)];
@@ -87,23 +87,21 @@ const LibraryPoint = ((R,D) => {
       nearEar:.282*flick(.343)+.097*flick(1.087),
       farEar:.082*flick(.436)+.224*flick(1.191),
       smile:nearby?0:f(1.376,1.481)*(1-f(1.6,1.742)),
-      elbow:f(.135,.694), fore:f(.248,.771), hand:f(.31,.829),
-      base:f(.465,.786), tip:f(.539,.838), arc:sin(Math.PI*f(.17,.76)),
+      sweep:f(.135,.694),
       reach, level
     };
     for (const key in g) {
       const gaze=['look','tilt','nod','nearEar','farEar'].includes(key);
-      const late=['tip','hand','tail','hair'].includes(key);
+      const late=key==='tail'||key==='hair';
       if (previous) {
+        // Let a partly open hand finish turning as the mark changes rows.
+        // Matching the faster torso blend can snap the index across the book.
         const blend=key==='smile'?phase(time,0,.133)
+          :key==='reach'?phase(time,0,.55)
           :gaze?phase(time,.062,.307):late?phase(time,.09,.52):phase(time,.046,.425);
         g[key]=mix(previous.state[key],g[key],blend);
       }
-      if (key!=='level') {
-        const close=key==='tip'||key==='base';
-        const drawBack=key==='hand'||key==='fore';
-        g[key]*=1-(close?phase(release,0,.55):drawBack?phase(release,.02,.91):release);
-      }
+      if(key!=='level')g[key]*=1-release;
     }
     return g;
   }
@@ -138,51 +136,6 @@ const LibraryPoint = ((R,D) => {
     return face;
   }
 
-  function arm(pose,g,goal,cam,aspect) {
-    const yaw=cam.yaw, atlas=pose.get('Atlas');
-    const base=rot(0,yaw);
-    const shoulder=add(atlas.p,rotate(atlas.q,[.046,-.016,-.001]));
-    const root=add(shoulder,rotate(base,[.009*g.elbow,.008*g.reach,.020*g.elbow]));
-    const m=D.projection(cam,aspect);
-    // In the camera's vertical plane, compensate for pitch and for the
-    // hand's depth. The pointing axis is solved again at the first knuckle.
-    const angleFrom=p=>{
-      const [u,v]=project(m,add(p,[0,.005,0]));
-      return atan2((goal[1]-v)/cos(cam.pitch),(goal[0]-u)*aspect);
-    };
-    const atan=angleFrom(root);
-    // Start in book space. Unwind the shoulder as the hand clears the spine.
-    let offset=mul(R.inverse(base),atlas.q);
-    if(offset[3]<0)offset=offset.map(n=>-n);
-    const local=(a,e,t)=>{
-      const q=R.norm(offset.map((n,i)=>mix(n,i===3?1:0,t)));
-      return mul(mul(base,q),rot(0,mix(a[0],e[0],t),mix(a[1],e[1],t)));
-    };
-    const bearing=atan*.48-.32;
-    const upper=local([-.772,-1.134],[-.405-.49*g.bend,bearing],g.elbow);
-    const elbow=add(root,rotate(upper,[.072,0,0]));
-    const angle=angleFrom(elbow);
-    const lower=local([-2.47,-.38],[-.156-.44*g.bend,angle+.024-.34*clamp(angle)],g.fore);
-    const wrist=add(elbow,rotate(lower,[.070,0,0]));
-    const aim=angleFrom(wrist);
-    const palm=local([-2.602,.099-.36*g.arc],[0,aim-.118],g.hand);
-    const knuckle=add(wrist,rotate(palm,[.018,.007,0]));
-    const direction=angleFrom(knuckle);
-    const index=mul(base,rot(0,mix(-2.6,0,g.hand),
-      mix(-1.21-.35*g.arc,direction,g.base)));
-    const distal=add(knuckle,rotate(index,[.013,0,0]));
-    const tip=mul(index,rot(0,0,-1.6*(1-g.tip)));
-    const finger=add(distal,rotate(tip,[.0142,0,0]));
-    const palette=new Float32Array(5*12);
-    for(const [i,[p,q]] of [[root,upper],[elbow,lower],[wrist,palm],[knuckle,index],[distal,tip]].entries()){
-      const [x,y,z,w]=q;
-      palette.set([1-2*(y*y+z*z),2*(x*y-z*w),2*(x*z+y*w),p[0],
-        2*(x*y+z*w),1-2*(x*x+z*z),2*(y*z-x*w),p[1],
-        2*(x*z-y*w),2*(y*z+x*w),1-2*(x*x+y*y),p[2]],i*12);
-    }
-    return {palette,root,elbow,wrist,knuckle,distal,finger};
-  }
-
   function point(target,plan,camera,aspect,time,options={}) {
     const {directory,previous,release=0,from,spread=1}=options;
     const layout=stage(target,camera,aspect,directory);
@@ -191,20 +144,18 @@ const LibraryPoint = ((R,D) => {
     const nearby=!!previous && Math.abs(target.row-previous.row)===1;
     const cue={time,t:previous ? time+.33 : time,previous,release,nearby};
     const state=channels(target.point[1],layout.elevation,cue);
-    const pose=plan.sample(options.walkTime??plan.end,state);
-    pose.face=attention(pose,layout,aspect,cue);
-    const goal=layout.goal;
+    const goal=layout.goal.slice();
     if(previous){
       const turn=phase(time,.06,.51);
       goal[0]=mix(previous.goal[0],goal[0],turn);
       goal[1]=mix(previous.goal[1],goal[1],turn);
     }
-    const hand=arm(pose,state,goal,cam,aspect);
-    const origin=project(D.projection(cam,aspect),add(hand.finger,[0,.005,0]));
     const beam=phase(time,previous?.47:.79,previous?.77:1.11);
     const spark=pulse(time,previous?.77:1.11,.127);
-    pose.point={state,goal,camera:cam,origin,hand,beam,spark,spread,
-      row:target.row,face:pose.face,glow:options.glow??1};
+    const point={state,goal,camera:cam,beam,spark,spread,row:target.row,glow:options.glow??1};
+    const pose=plan.sample(options.walkTime??plan.end,point,aspect);
+    pose.face=attention(pose,layout,aspect,cue);
+    point.face=pose.face;
     return pose;
   }
 

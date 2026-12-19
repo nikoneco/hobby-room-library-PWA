@@ -1,4 +1,4 @@
-// Shared WebGL 1/2 renderer for the baked v05 room and the skinned v12 reader.
+// Shared WebGL 1/2 renderer for the baked v05 room and the skinned v13 reader.
 // All room vertices are in world space. The gold frame uses the row's own basis.
 const LibraryRoomRenderer = (() => {
 'use strict';
@@ -61,6 +61,9 @@ function create(canvas, source, redraw) {
   if (!gl) throw new Error('WebGL unavailable');
   const uintIndices = webgl2 || gl.getExtension('OES_element_index_uint');
 
+  // v13 carries 46 joints, but no single draw uses more than 27.
+  // Keep the room vertex shader small even when the reader is disabled.
+  const localBones=27;
   const vertexSource = [
     webgl2 ? '#version 300 es' : '',
     webgl2 ? 'in vec3 position; in vec4 color; out mediump vec3 linearColor;' :
@@ -70,7 +73,7 @@ function create(canvas, source, redraw) {
     'uniform float lift;',
     webgl2 ? 'out mediump vec3 world;' : 'varying mediump vec3 world;',
     'uniform mat4 camera; uniform mediump int kind; uniform vec4 placement;',
-    'uniform vec4 pose['+(LibraryRig.bones.length*3)+'];',
+    'uniform vec4 pose['+(localBones*3)+'];',
     'vec3 joint(float i, vec4 p){',
     '  int k=int(i)*3;',
     '  return vec3(dot(pose[k],p), dot(pose[k+1],p), dot(pose[k+2],p));',
@@ -308,7 +311,7 @@ function create(canvas, source, redraw) {
   gl.clearColor(0,0,0,0);
   if (gl.getError() !== gl.NO_ERROR) throw new Error('Room buffers unavailable');
 
-  // The v12 skin material is expensive compared with the room shader.
+  // The v13 skin material is expensive compared with the room shader.
   // Compile it only for an enabled guide and run it only on the face.
   let disposed=false;
   async function faceMaterial(data) {
@@ -413,7 +416,7 @@ function create(canvas, source, redraw) {
 
   async function loadReader() {
     const data=source.mini();
-    if(data.version!==12)throw Error('Expected Luna v12');
+    if(data.version!==13)throw Error('Expected Luna v13');
     const material=await faceMaterial(data);
     function upload(data,target=gl.ARRAY_BUFFER) {
       const buffer=gl.createBuffer();
@@ -482,32 +485,41 @@ function create(canvas, source, redraw) {
       gl.enableVertexAttribArray(position);
       gl.enableVertexAttribArray(color);
     }
-    const pieces=[...data.blocks.filter(b=>b!==head),LibrarySleeve.geometry()].map(block=>{
-      const arm=block.ids instanceof Uint16Array;
-      const read=value=>arm?value:decodeBase64(value);
-      const raw=read(block.ids);
-      const vertices=read(block.xyz);
+    const pieces=data.blocks.filter(b=>b!==head).map(block=>{
+      const raw=decodeBase64(block.ids);
       const indices=new Uint16Array(raw.buffer,raw.byteOffset,raw.byteLength/2);
-      const free=arm?null:LibrarySleeve.freeHand(indices,vertices.byteLength/6,block.name);
+      const joints=decodeBase64(block.joints);
+      const slots=[],lookup=new Int16Array(256).fill(-1);
+      for(let i=0;i<joints.length;i++){
+        const id=joints[i];
+        if(id>=LibraryRig.bones.length)throw Error('Bad joint in '+block.name);
+        if(lookup[id]===-1){
+          lookup[id]=slots.length;
+          slots.push(id*12);
+        }
+        joints[i]=lookup[id];
+      }
+      if(slots.length>localBones)throw Error('Skin palette too large for '+block.name);
       return {
-        position:upload(vertices),color:upload(read(block.col)),
-        joints:upload(read(block.joints)),weights:upload(read(block.weights)),
-        delta:block.delta&&upload(read(block.delta)),
-        arm,indices:upload(indices,gl.ELEMENT_ARRAY_BUFFER),size:indices.length,
-        free:free&&upload(free,gl.ELEMENT_ARRAY_BUFFER),freeSize:free?.length
+        position:upload(decodeBase64(block.xyz)),color:upload(decodeBase64(block.col)),
+        joints:upload(joints),weights:upload(decodeBase64(block.weights)),
+        delta:block.delta&&upload(decodeBase64(block.delta)),
+        indices:upload(indices,gl.ELEMENT_ARRAY_BUFFER),size:indices.length,
+        slots,skin:new Float32Array(slots.length*12)
       };
     });
     function draw(pose,projection,alpha) {
-      gl.uniform4fv(palette,pose.palette);
       gl.uniform4f(paint,1,1,1,alpha);
       gl.uniform1i(mode,1);
       const flutter=.058*Math.sin(4*pose.time)+.088*(pose.jog||0)*Math.sin(15*pose.time);
       gl.uniform1f(lift,LibraryRig.clamp(.23+flutter+.35*pose.face.warmth+2.9*pose.hop));
       for(const piece of pieces){
-        if(piece.arm){
-          if(!pose.point)continue;
-          gl.uniform4fv(palette,pose.point.hand.palette);
+        const {skin,slots}=piece;
+        for(let i=0;i<slots.length;i++){
+          const first=slots[i];
+          for(let k=0;k<12;k++)skin[12*i+k]=pose.palette[first+k];
         }
+        gl.uniform4fv(palette,skin);
         attribute(jointAttr,piece.joints,4,gl.UNSIGNED_BYTE);
         attribute(weightAttr,piece.weights,4,gl.UNSIGNED_BYTE,true);
         attribute(position,piece.position,3,gl.SHORT);
@@ -517,9 +529,8 @@ function create(canvas, source, redraw) {
           gl.disableVertexAttribArray(morph);
           gl.vertexAttrib3f(morph,0,0,0);
         }
-        const released=pose.point && piece.free;
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,released || piece.indices);
-        gl.drawElements(gl.TRIANGLES,released ? piece.freeSize : piece.size,gl.UNSIGNED_SHORT,0);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,piece.indices);
+        gl.drawElements(gl.TRIANGLES,piece.size,gl.UNSIGNED_SHORT,0);
       }
       gl.uniform1i(mode,0);
       gl.disableVertexAttribArray(jointAttr);

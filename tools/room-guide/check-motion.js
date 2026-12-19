@@ -41,7 +41,7 @@ function checkPose(plan) {
   }
   assert.deepEqual(plan.sample(plan.apex).palette,at.palette,'scrubbing changed the pose');
 }
-assert.equal(R.bones.length,29);
+assert.equal(R.bones.length,46);
 const clip=M.plan();
 checkPose(clip);
 for(const key of keys){

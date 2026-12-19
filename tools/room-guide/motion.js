@@ -1,5 +1,5 @@
 // A distance-based gait. No frame history is required to scrub, skip or replay.
-const LibraryMotion = (R => {
+const LibraryMotion = ((R,finishPose) => {
   const {add,sub,scale,unit,len,dot,inverse,rotate,mul,rot,aim,soft,clamp}=R;
   const {PI,sin,cos,abs,round,ceil,min,max,atan2}=Math;
   const mix=(a,b,t)=>a+(b-a)*t;
@@ -285,7 +285,8 @@ const LibraryMotion = (R => {
       };
     }
 
-    function sample(t, gesture) {
+    function sample(t, point, aspect) {
+      const gesture=point?.state;
       t=clamp(t,0,end);
       const b=body(t),r=R.pose(),a=Math.floor(t*clock),k=t*clock-a;
       const h={};
@@ -343,7 +344,7 @@ const LibraryMotion = (R => {
           f*(perk-twitch-.058*b.up+.09*b.crouch)));
         // Sweep the left lock behind the lifted sleeve. Let both locks
         // hang down as the head bows towards the bottom shelf.
-        const sweep=gesture ? (f>0 ? .48*gesture.elbow+1.22*gesture.bend : 0)-gesture.nod : 0;
+        const sweep=gesture ? (f>0 ? .48*gesture.sweep+1.22*gesture.bend : 0)-gesture.nod : 0;
         r.set('Temple'+suffix,rot(-h.flap*.34-.019*b.w+sweep,.24*h.fringe,h.fringe*.5+f*.05*b.up));
       }
       // Long hair hangs under gravity when the face looks up. The side locks
@@ -370,7 +371,9 @@ const LibraryMotion = (R => {
       const blink=(c,hold=0)=>phase(c-.071,c,t)*(1-phase(c+hold,c+hold+.104,t));
       const joy=max(blink(apex-.079,.18),gesture?.smile || 0);
       const eyes=max(blink(walkEnd+.06),joy,walkEnd>3?blink(1.48):0,walkEnd>5?blink(3.84):0);
-      return {...r,feet:limbs,time:t,center:b.pos,yaw:b.y,progress:b.s/L,jog:b.jog,hop:b.hop,eyes,joy,face:travelFace(t,b)};
+      const pose={...r,feet:limbs,time:t,center:b.pos,yaw:b.y,progress:b.s/L,jog:b.jog,hop:b.hop,eyes,joy,face:travelFace(t,b)};
+      if(point)pose.point=point;
+      return finishPose(pose,aspect);
     }
     const trot=pace.speeds.findIndex(j=>j>.55);
     return {sample,path,walkEnd,turnEnd,takeoff,apex,land,end,delta,count,turnCount,step,begin,
@@ -378,5 +381,6 @@ const LibraryMotion = (R => {
         ['振り向き',walkEnd],['踏み切り',takeoff-.12],['ジャンプ',apex],['着地',land+.086],['余韻',end]]};
   }
   return {plan,pathFor,phase};
-})(typeof module!=='undefined'?require('./rig'):LibraryRig);
+})(typeof module!=='undefined'?require('./rig'):LibraryRig,
+   typeof module!=='undefined'?require('./luna-arm'):finishLunaPose);
 if(typeof module!=='undefined')module.exports=LibraryMotion;

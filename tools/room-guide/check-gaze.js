@@ -40,7 +40,7 @@ for(const [key,shelf] of Object.entries(map.shelves)){
       assert.equal(row.row,i+1);
       const first=at(row,.144);
       assert(first.face.x>.45 && first.eyes===0);
-      assert(first.point.state.look<.02 && first.point.state.hand===0);
+      assert(first.point.state.look<.02 && first.point.state.reach===0);
       assert(at(row,.354).face.warmth<.1);
       const meet=at(row,1.206);
       assert(meet.face.x<-.17 && meet.eyes===0 && meet.point.state.look>.2);
@@ -61,15 +61,21 @@ for(const [key,shelf] of Object.entries(map.shelves)){
     }
   }
 
-  // A second tap can arrive during a saccade, at full extension or while
-  // the eyes are closed. Test every pair, both ways, without frame history.
+  // Retarget during a saccade, mid-reach, at full extension or with eyes
+  // closed. Preserve the whole visible pose, including the finger and light.
   const at=(r,t,previous)=>P.point(r,plan,D.view(r,'shelf',1),1,t,{directory:true,previous});
   for(const from of rows)for(const to of rows)if(from!==to){
-    for(const time of [.085,.831,1.52]){
+    for(const time of [.085,.43,.831,1.52]){
       const a=at(from,time), b=at(to,0,a.point);
       for(const key in a.face)near(a.face[key],b.face[key]);
       near(a.eyes,b.eyes);near(a.joy,b.joy);
+      near(a.point.state.reach,b.point.state.reach);
+      assert(a.palette.every((v,i)=>Math.abs(v-b.palette[i])<1e-6),'retarget jumped at '+time);
       near(R.len(R.sub(a.point.hand.finger,b.point.hand.finger)),0);
+      for(const k of [0,1]){
+        near(a.point.origin[k],b.point.origin[k]);
+        near(a.point.goal[k],b.point.goal[k]);
+      }
       const ack=at(to,1.18,a.point);
       const adjacent=Math.abs(to.row-from.row)===1;
       assert.equal(ack.eyes<.01,adjacent);

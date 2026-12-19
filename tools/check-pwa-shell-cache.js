@@ -429,7 +429,7 @@ async function checkRoomAssets(worker) {
       const unpacked = require('node:zlib').gunzipSync(bytes);
       if (basename === 'librarian') {
         const model = JSON.parse(unpacked);
-        assert.equal(model.version, 12);
+        assert.equal(model.version, 13);
         assert.ok(model.blocks.some(b => b.name === 'Gaze' && b.delta && b.uv && b.normal));
         assert.ok(model.portrait.startsWith('data:image/webp;base64,'));
         assert.ok(model.shade.startsWith('data:image/png;base64,'));

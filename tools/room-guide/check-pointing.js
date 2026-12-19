@@ -4,17 +4,28 @@ const fs=require('node:fs');
 const path=require('node:path');
 const {gunzipSync}=require('node:zlib');
 const R=require('./rig'), D=require('./directions'), M=require('./motion');
-const P=require('./pointing'), S=require('./sleeve'), map=require('./map.json');
+const P=require('./pointing'), map=require('./map.json');
 const near=(a,b,tol=1e-6)=>assert(Math.abs(a-b)<tol,a+' differs from '+b);
 const gap=(a,b)=>R.len(R.sub(a,b));
+const aspects=[.43,.64,1,1.16,1.6,2.4];
+const arm=R.bones.slice(29);
+assert.equal(R.bones.length,46);
+assert.equal(R.index.Atlas,4);
+assert.deepEqual(arm.map(b=>b.name),[
+  'Shoulder.L','UpperArm.L','Forearm.L','Hand.L','Index1.L','Index2.L',
+  'Middle1.L','Middle2.L','Middle3.L','Ring1.L','Ring2.L','Ring3.L',
+  'Little1.L','Little2.L','Little3.L','Thumb1.L','Thumb2.L'
+]);
 
-// Check the shipped v12 mesh from the opposite direction to sleeve.js.
-// Of all Atlas-bound vertices the book, right arm and their trim must stay.
+// Use the shipped skin. Vertex ranges below are from Luna v13 rig.json,
+// so the checks need neither a local Blender project nor a GLB in CI.
 const dir=path.resolve(__dirname,'../../docs/assets/room');
 const readers=fs.readdirSync(dir).filter(name=>/^librarian\.[0-9a-f]+\.bin$/.test(name));
 assert.equal(readers.length,1);
-const {blocks,version}=JSON.parse(gunzipSync(fs.readFileSync(path.join(dir,readers[0]))));
-assert.equal(version,12);
+const {blocks,version,cels}=JSON.parse(gunzipSync(fs.readFileSync(path.join(dir,readers[0]))));
+assert.equal(version,13);
+assert.equal(cels.length,3);
+assert(cels.every(s=>s.startsWith('data:image/jpeg;base64,')) && new Set(cels).size===3);
 assert.deepEqual(blocks.map(b=>b.name),['Attire','Indigo','Embroidery','Locks','Fringe','Gaze']);
 for(const block of blocks){
   const bytes=field=>Buffer.from(block[field],'base64');
@@ -46,40 +57,68 @@ for(const block of blocks){
   assert.equal(joints.length,count*4);
   assert.equal(weights.length,count*4);
   assert(joints.every(j=>j<R.bones.length));
+  // The renderer assigns slots even to the zero-weight padding.
+  assert(new Set(joints).size<=27,block.name+' exceeds the WebGL joint budget');
   for(let i=0;i<weights.length;i+=4)
     assert.equal(weights[i]+weights[i+1]+weights[i+2]+weights[i+3],255);
+  function boundTo(first,length,...names){
+    assert(first+length<=count);
+    const used=new Set();
+    for(let i=4*first;i<4*(first+length);i++)if(weights[i])used.add(joints[i]);
+    assert.deepEqual(used,new Set(names.map(name=>R.index[name])),block.name+' at vertex '+first);
+  }
+  if(block.name==='Attire')boundTo(24622,734,'Atlas'); // book
+  if(block.name==='Embroidery'){
+    boundTo(9102,2245,'Shoulder.L','UpperArm.L','Forearm.L'); // left sleeve
+    boundTo(11347,1912,'UpperArm.L','Forearm.L'); // gold thread
+    boundTo(13259,1577,'Forearm.L'); // lace cuff
+    boundTo(14836,5230,'Atlas'); // right sleeve, trim and cuff
+    boundTo(20066,2660,...arm.slice(2).map(b=>b.name)); // left hand and fingers
+    boundTo(22726,2290,'Atlas'); // right grip
+    boundTo(25016,1195,'Atlas'); // book trim
+  }
 }
-for(const [name,triangles,keep] of [
-  ['Attire',1942,[[24539,25970]]],
-  ['Embroidery',3520,[[0,611],[3708,4880],[10252,11583]]]
-]){
-  const block=blocks.find(b=>b.name===name);
-  assert(block,'Missing '+name);
-  const decode=field=>Buffer.from(block[field],'base64');
-  const b=decode('ids'), ids=new Uint16Array(b.buffer,b.byteOffset,b.length/2);
-  const count=decode('xyz').length/6, joints=decode('joints');
-  const expected=ids.filter(i=>joints[4*i]!==R.index.Atlas || keep.some(([a,b])=>i>=a&&i<b));
-  const body=S.freeHand(ids,count,name);
-  assert.equal(ids.length-body.length,triangles*3);
-  assert.deepEqual(body,expected);
-  assert.throws(()=>S.freeHand(ids,count-1,name),/topology/);
-}
-for(const name of ['Indigo','Locks','Fringe','Gaze'])assert.equal(S.freeHand(null,0,name),null);
-const arm=S.geometry(), n=arm.xyz.length/3;
-assert.equal(arm.col.length,3*n);
-assert.equal(arm.joints.length,4*n);
-assert.equal(arm.weights.length,4*n);
-assert.equal(arm.ids.length%3,0);
-assert(arm.ids.every(i=>i<n));
-assert(arm.joints.every(i=>i<5));
-for(let i=0;i<n;i++)assert.equal(arm.weights.slice(4*i,4*i+4).reduce((a,b)=>a+b),255);
 
-let cases=0, rows=0;
+// Transform the GLB's IndexTip.L through the actual Index2.L skin matrix.
+// The marker lies 14.2 mm along +X in the miniature's bind space.
+function indexTip(pose){
+  const joint=R.index['Index2.L'], p=R.add(R.bones[joint].at,[.0142,0,0]);
+  const m=pose.palette.subarray(12*joint,12*joint+12);
+  return [0,4,8].map(i=>R.dot(m.subarray(i,i+3),p)+m[i+3]);
+}
+function checkPose(pose,aspect){
+  assert.equal(pose.palette.length,46*12);
+  assert(pose.palette.every(Number.isFinite));
+  for(const bone of arm){
+    const {p,q}=pose.get(bone.name);
+    near(Math.hypot(...q),1);
+    if(bone!==arm[0])near(gap(p,pose.world[bone.parent].p),R.len(bone.t));
+  }
+  if(!pose.point)return;
+  const {hand,camera,origin}=pose.point, tip=indexTip(pose);
+  near(gap(tip,hand.finger),0);
+  const screen=P.project(D.projection(camera,aspect),R.add(tip,[0,.005,0]));
+  near(screen[0],origin[0]);near(screen[1],origin[1]);
+}
+
+// PointMid frame 0 in book coordinates. The resting hand follows the
+// volume through the trot, jump, landing and return from a gesture.
+function checkHold(pose){
+  const book=pose.get('Atlas');
+  const relative=p=>R.rotate(R.inverse(book.q),R.sub(p,book.p));
+  near(gap(relative(pose.get('Hand.L').p),[.02864317,-.08597216,.08677216]),0,1e-5);
+  near(gap(relative(pose.get('Thumb2.L').p),[.01743615,-.07373210,.07702083]),0,1e-5);
+  near(gap(relative(indexTip(pose)),[-.01399361,-.07553837,.07427273]),0,1e-5);
+}
+
+let cases=0, rows=0, frames=0;
 function checkAim(target,aspect,camera,pose) {
   const {goal,origin,hand,camera:stage}=pose.point;
-  assert(pose.palette.every(Number.isFinite) && hand.palette.every(Number.isFinite));
+  checkPose(pose,aspect);
+  near(pose.point.state.reach,1);
   assert(pose.feet.every(f=>f.support));
   assert([...goal,...origin].every(n=>Math.abs(n)<1));
+  near(gap(hand.knuckle,pose.get('Index1.L').p),0);
   near(gap(hand.root,hand.elbow),.072);
   near(gap(hand.elbow,hand.wrist),.070);
   near(gap(hand.knuckle,hand.distal),.013);
@@ -101,11 +140,44 @@ function checkAim(target,aspect,camera,pose) {
   if(target.row===1 && target.key!=='PC横')assert(dy>0);
   cases++;
 }
+
+function continuity(sample,steps,aspect){
+  let previous, planted;
+  for(let i=0;i<=steps;i++){
+    const pose=sample(i/60);
+    checkPose(pose,aspect);
+    assert(pose.feet.every(f=>f.support));
+    planted??=pose.feet;
+    for(const [f,foot] of pose.feet.entries())near(gap(planted[f].ankle,foot.ankle),0);
+    if(!pose.point.state.reach)checkHold(pose);
+    if(previous){
+      assert(gap(previous.point.hand.finger,pose.point.hand.finger)<.04,'fingertip jump at frame '+i);
+      for(const {name} of arm){
+        const a=previous.get(name).q, b=pose.get(name).q;
+        // q and -q represent the same rotation. Limit changes to 30 degrees per frame.
+        const dot=a.reduce((sum,v,k)=>sum+v*b[k],0);
+        assert(Math.abs(dot)>Math.cos(Math.PI/12),name+' jumps at frame '+i);
+      }
+    }
+    previous=pose;
+    frames++;
+  }
+}
 for(const [key,shelf] of Object.entries(map.shelves)) {
   const find=level=>D.locate(map,{type:key==='PC横'?'pcside':'normal',groupSort:key,
     sectionSort:level.startsWith('下')?2:1,levelKey:level.slice(-1)});
   const unknown=find('?'), plan=M.plan(unknown.path,unknown.yaw,.225);
   assert(!P.perform(unknown,plan,plan.land+1.8,1).pose.point);
+  for(const t of [0,plan.walkEnd*.4,plan.turnEnd,plan.apex,plan.land,plan.end]){
+    const pose=plan.sample(t);
+    checkPose(pose);
+    checkHold(pose);
+    if(t===0){
+      // Both side locks start at identity before the one-time hair correction.
+      const q=pose.local[R.index['Temple.R']].q;
+      near(q[2],Math.sin(-10.9*Math.PI/360));
+    }
+  }
   const first=find(shelf.levels[0].key), last=find(shelf.levels.at(-1).key);
   const cam=D.view(first,'shelf',1);
   const at=(target,time,previous)=>P.point(target,plan,cam,1,time,{directory:true,previous});
@@ -117,7 +189,7 @@ for(const [key,shelf] of Object.entries(map.shelves)) {
   assert.equal(start.point.beam,0);
   assert.equal(raised.point.beam,1);
   const lead=at(first,.343).point.state, follow=at(first,1.191).point.state;
-  assert(lead.look>.2 && lead.elbow>lead.hand && lead.hand>lead.tip);
+  assert(lead.look>.2 && lead.reach>0 && lead.reach<.2);
   assert(lead.nearEar>.18 && follow.farEar>.16 && follow.farEar>follow.nearEar);
   assert(at(first,1.5).joy>.99);
   const before=P.perform(first,plan,plan.land+.31999,1);
@@ -126,18 +198,29 @@ for(const [key,shelf] of Object.entries(map.shelves)) {
   const end=P.perform(first,plan,plan.land+P.afterLanding,1);
   near(end.actor,0);
   near(end.camera.span,D.view(first,'row',1).span);
-  let prev;
-  for(let i=0;i<=120;i++){
-    const pose=at(last,i/60,raised.point);
-    for(const [f,foot] of pose.feet.entries())near(gap(start.feet[f].ankle,foot.ankle),0);
-    if(prev)assert(gap(prev.point.hand.finger,pose.point.hand.finger)<.04);
-    prev=pose;
+  const idle=plan.sample(plan.end);
+  assert(end.pose.palette.every((v,i)=>Math.abs(v-idle.palette[i])<1e-6),'return to the idle pose');
+  for(const aspect of aspects){
+    const camera=D.view(first,'shelf',aspect);
+    const cue=(target,t,previous,release)=>P.point(target,plan,camera,aspect,t,{directory:true,previous,release});
+    for(const target of [first,last]){
+      continuity(t=>cue(target,t),60,aspect);
+      continuity(t=>P.perform(target,plan,plan.land+.33+t,aspect).pose,202,aspect);
+    }
+    const high=cue(first,P.duration).point, low=cue(last,P.duration).point;
+    continuity(t=>cue(last,t,high),120,aspect);
+    continuity(t=>cue(first,t,low),60,aspect);
+    // A tap during the glance or early lift used to snap the distal joint.
+    const glance=cue(last,.085).point, lifting=cue(first,.33).point;
+    continuity(t=>cue(first,t,glance),33,aspect);
+    continuity(t=>cue(last,t,lifting),33,aspect);
+    continuity(t=>cue(first,2+t,null,D.phase(t,0,.734)),60,aspect);
   }
   for(const level of shelf.levels) {
     const target=find(level.key);
     assert.equal(target.level,level);
     rows++;
-    for(const aspect of [.43,.64,1,1.16,1.6,2.4]){
+    for(const aspect of aspects){
       const camera=D.view(target,'shelf',aspect);
       checkAim(target,aspect,camera,P.point(target,plan,camera,aspect,P.duration,{directory:true}));
       for(const sec of [1.75,2.55]){
@@ -148,4 +231,5 @@ for(const [key,shelf] of Object.entries(map.shelves)) {
   }
 }
 assert.equal(rows,57);
-console.log('Pointing OK:',rows,'rows,',cases,'projections, pinned feet, retarget, ear flicks and v12 arm');
+assert.equal(cases,57*aspects.length*3);
+console.log('Pointing OK:',rows,'rows,',cases,'projections,',frames,'frames, v13 grip, fingertip and pinned feet');

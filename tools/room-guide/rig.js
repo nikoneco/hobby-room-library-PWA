@@ -46,6 +46,25 @@ const LibraryRig = (() => {
   for (const f of ['Front','Back','Left','Right']) bone('Hem.'+f,'Skirt',0,.254,0);
   bone('Charms','Hips',.045,.284,.048);
   bone('Tassel','Gaze',.151,.515,.066);
+  // Luna v13. Use the joints and weights supplied by the asset, including the sleeve.
+  // bind() below is reserved for the legacy procedural mesh.
+  bone('Shoulder.L','Chest',0.017999999,0.368499994,0.0026);
+  bone('UpperArm.L','Shoulder.L',0.046000004,0.370959997,0.0046);
+  bone('Forearm.L','UpperArm.L',0.117999993,0.370959997,0.004600001);
+  bone('Hand.L','Forearm.L',0.187999994,0.370959997,0.004600001);
+  bone('Index1.L','Hand.L',0.206,0.377959996,0.004600001);
+  bone('Index2.L','Index1.L',0.218999997,0.377959996,0.004600001);
+  bone('Middle1.L','Hand.L',0.207100004,0.372720003,0.004600001);
+  bone('Middle2.L','Middle1.L',0.218850002,0.372720003,0.004600001);
+  bone('Middle3.L','Middle2.L',0.226382002,0.372720003,0.004600001);
+  bone('Ring1.L','Hand.L',0.206249997,0.367399991,0.004600001);
+  bone('Ring2.L','Ring1.L',0.217050001,0.367399991,0.004600001);
+  bone('Ring3.L','Ring2.L',0.2238428,0.367399991,0.004600001);
+  bone('Little1.L','Hand.L',0.203999996,0.362610012,0.004600001);
+  bone('Little2.L','Little1.L',0.213349998,0.362610012,0.004600001);
+  bone('Little3.L','Little2.L',0.219101205,0.362610012,0.004600001);
+  bone('Thumb1.L','Hand.L',0.193499997,0.37726,0.005450001);
+  bone('Thumb2.L','Thumb1.L',0.201299995,0.385060012,0.006450001);
 
   // Weights follow the volume instead of topology. Lace, embroidery, painted
   // strokes and the spline tips therefore follow the same fabric or lock.

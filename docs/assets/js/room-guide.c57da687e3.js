@@ -46,6 +46,25 @@ const LibraryRig = (() => {
   for (const f of ['Front','Back','Left','Right']) bone('Hem.'+f,'Skirt',0,.254,0);
   bone('Charms','Hips',.045,.284,.048);
   bone('Tassel','Gaze',.151,.515,.066);
+  // Luna v13. Use the joints and weights supplied by the asset, including the sleeve.
+  // bind() below is reserved for the legacy procedural mesh.
+  bone('Shoulder.L','Chest',0.017999999,0.368499994,0.0026);
+  bone('UpperArm.L','Shoulder.L',0.046000004,0.370959997,0.0046);
+  bone('Forearm.L','UpperArm.L',0.117999993,0.370959997,0.004600001);
+  bone('Hand.L','Forearm.L',0.187999994,0.370959997,0.004600001);
+  bone('Index1.L','Hand.L',0.206,0.377959996,0.004600001);
+  bone('Index2.L','Index1.L',0.218999997,0.377959996,0.004600001);
+  bone('Middle1.L','Hand.L',0.207100004,0.372720003,0.004600001);
+  bone('Middle2.L','Middle1.L',0.218850002,0.372720003,0.004600001);
+  bone('Middle3.L','Middle2.L',0.226382002,0.372720003,0.004600001);
+  bone('Ring1.L','Hand.L',0.206249997,0.367399991,0.004600001);
+  bone('Ring2.L','Ring1.L',0.217050001,0.367399991,0.004600001);
+  bone('Ring3.L','Ring2.L',0.2238428,0.367399991,0.004600001);
+  bone('Little1.L','Hand.L',0.203999996,0.362610012,0.004600001);
+  bone('Little2.L','Little1.L',0.213349998,0.362610012,0.004600001);
+  bone('Little3.L','Little2.L',0.219101205,0.362610012,0.004600001);
+  bone('Thumb1.L','Hand.L',0.193499997,0.37726,0.005450001);
+  bone('Thumb2.L','Thumb1.L',0.201299995,0.385060012,0.006450001);
 
   // Weights follow the volume instead of topology. Lace, embroidery, painted
   // strokes and the spline tips therefore follow the same fabric or lock.
@@ -106,8 +125,428 @@ const LibraryRig = (() => {
 if(typeof module!=='undefined')module.exports=LibraryRig;
 
 ;
+// Shelf identity comes from parseBookshelfPosition_ in the existing book detail.
+const LibraryDirections = (() => {
+  const clamp = v => Math.max(0, Math.min(1, v));
+  const mix = (a, b, t) => a + (b - a) * t;
+  const ease = t => t * t * t * (t * (6 * t - 15) + 10);
+  const phase = (t, from, to) => ease(clamp((t - from) / (to - from)));
+  const rad = Math.PI / 180;
+  const neighbors = {2:'3',3:'2',5:'6',6:'5',7:'8',8:'7'};
+  const heading = { 1: -9, 2: 79, 3: 78, 4: -13, 5: -78, 6: -79, 7: -8, 8: 10, PC横: -13 };
+  // The island hides the east aisle from the entrance. Look down the correct
+  // aisle first, then descend onto the bookcase's front, never its back.
+  const overview = {
+    1:[24,64], 2:[54,62], 3:[56,61], 4:[-27,39], 5:[-4,67],
+    6:[-11,67], 7:[-22,60], 8:[-19,58], PC横:[-28,65]
+  };
+
+  function locate(map, position) {
+    const pc = position.type === 'pcside';
+    const key = pc ? 'PC横' : position.type === 'normal' ? String(position.groupSort) : '';
+    if (!Object.hasOwn(heading, key)) return null;
+    const shelf = map?.shelves?.[key];
+    const vector = a => Array.isArray(a) && a.length===3 && a.every(Number.isFinite);
+    if (!vector(shelf?.front) || !vector(shelf.size_mm) || !shelf.size_mm.every(n=>n>0) ||
+        !Array.isArray(shelf.glb_route) || shelf.glb_route.length<2 || !shelf.glb_route.every(vector) ||
+        !Array.isArray(shelf.levels) || !shelf.levels.length ||
+        !shelf.levels.every(l=>vector(l?.glb_position) && Number.isFinite(l.clearance_mm) && l.clearance_mm>0)) {
+      return null;
+    }
+    const section = pc ? '' : ({ 1: '上', 2: '下' })[position.sectionSort];
+    const label = pc ? key : '①②③④⑤⑥⑦⑧'[Number(key) - 1];
+    const raw = String(position.levelKey ?? '').normalize('NFKC').trim();
+    // Do not deduce a level from an arbitrary string that happens to contain digits.
+    const number = /^([1-9]\d*)(?:段(?:目)?)?$/.exec(raw)?.[1];
+    const level = number && section !== undefined
+      ? shelf.levels.find(row => row.key === section + number) : null;
+    const all = shelf.levels;
+    const top = all[0].glb_position[1] + all[0].clearance_mm / 2000;
+    const bottom = all.at(-1).glb_position[1] - all.at(-1).clearance_mm / 2000;
+    const point = (level || all[0]).glb_position.slice();
+    if (!level) point[1] = (top + bottom) / 2;
+    const path = shelf.glb_route.slice();
+    // Stop 5 cm farther into the aisle at the PC to clear the overhanging
+    // desk accessories during the hair swing. Keep the survey coordinates.
+    if(pc){
+      const [x,y,z]=path.at(-1);
+      path[path.length-1]=[x-.05,y,z];
+    }
+    return {
+      key, shelf, level: level || null, section, point, top, bottom, ...route(path),
+      direction: [shelf.front[0], -shelf.front[1]], yaw: heading[key] * rad,
+      row: level ? all.indexOf(level) + 1 : 0,
+      unit: pc ? key : label + ' ' + (section ? section + '側ユニット' : '本棚'),
+      title: level ? '上から' + number + '段目' :
+        !raw || raw === '__unknown__' ? '段未登録' : '登録位置　' + position.levelKey,
+      name: pc ? key : '本棚 ' + label
+    };
+  }
+
+  const gap = (a,b) => Math.hypot(a[0]-b[0],a[2]-b[2]);
+  function route(path) {
+    const legs = path.slice(1).map((p,i) => gap(p,path[i]));
+    return {path, legs, distance:legs.reduce((a,b) => a+b,0)};
+  }
+
+  // Join aisle waypoints on the same side of a bookcase. The longest
+  // connector is shorter than the island is wide. Keep the authored paths
+  // from the entrance intact for the book-detail performance.
+  function redirect(target, from, destinations, departure) {
+    const nodes = new Map();
+    function node(p) {
+      const key = p.join(',');
+      if (!nodes.has(key)) nodes.set(key,{p, cost:Infinity, links:new Set()});
+      return nodes.get(key);
+    }
+    function link(a,b) { a.links.add(b); b.links.add(a); }
+    const start = node(from), end = node(target.path.at(-1));
+    start.cost = 0;
+    for (const {path} of destinations) {
+      for (let i=1; i<path.length; i++) {
+        const a=node(path[i-1]), b=node(path[i]);
+        link(a,b);
+        // A retarget can start midway along a long segment.
+        if (gap(a.p,from)+gap(from,b.p) < gap(a.p,b.p)+.006) {
+          link(start,a); link(start,b);
+        }
+      }
+    }
+    const open = new Set(nodes.values());
+    while (open.size) {
+      let u;
+      for (const n of open) if (!u || n.cost < u.cost) u=n;
+      if (u===end || !Number.isFinite(u.cost)) break;
+      open.delete(u);
+      for (const v of open) {
+        const d=gap(u.p,v.p);
+        if ((d<=.37 || u.links.has(v)) && u.cost+d < v.cost) {
+          v.cost=u.cost+d;
+          v.prev=u;
+        }
+      }
+    }
+    if (!Number.isFinite(end.cost) || end.cost<.01) return target;
+    const path=[];
+    for (let u=end; u; u=u.prev) path.unshift(u.p);
+    const leg=route(path);
+    const adjacent=leg.distance<.4 && !!departure?.key && neighbors[target.key]===departure.key;
+    return {...target,...leg,departure,adjacent};
+  }
+
+  function along(target, progress) {
+    if(progress>=1)return target.path.at(-1);
+    let d = target.distance * clamp(progress);
+    for (let i = 0; i < target.legs.length; i++) {
+      const length = target.legs[i];
+      if (length > 0 && d < length) {
+        const a = target.path[i], b = target.path[i+1];
+        return a.map((v, j) => mix(v, b[j], d / length));
+      }
+      d -= length;
+    }
+    return target.path.at(-1);
+  }
+
+  // Height is a vertical field of view in metres. Keep the target in the frame
+  // on both axes, even when a phone changes orientation during the flight.
+  function view(target, mode, aspect) {
+    const [x,y,z] = target.point;
+    const [nx,nz] = target.direction;
+    const height = target.shelf.size_mm[2] / 1000;
+    const width = target.shelf.size_mm[0] / 1000;
+    const shelf = { x: x - nx*.105, y: height*.51, z: z - nz*.105,
+      yaw: target.yaw, pitch: 12*rad, span: Math.max(height+0.60, 1.38/aspect), cut: 1 };
+    if (mode === 'room' || mode === 'origin') {
+      const [yaw,pitch]=overview[mode==='origin' ? '4' : target.key];
+      return {x:0, y:.91, z:0, yaw:yaw*rad, pitch:pitch*rad,
+        span:Math.max(pitch===39 ? 5.44 : 5.72, 6.10/aspect), cut:0};
+    }
+    if (!target.level || mode === 'shelf') return shelf;
+    return { x:x-nx*.042, y:Math.max(.32,Math.min(height-.23,y)), z:z-nz*.042,
+      yaw:target.yaw, pitch:(y < .46 ? 13 : 8)*rad,
+      span: Math.max(.88, target.level.clearance_mm*.0044, (width+.43)/aspect), cut:1 };
+  }
+
+  function tween(a, b, t) {
+    const cam = {};
+    for (const k of ['x','y','z','pitch','cut']) cam[k]=mix(a[k],b[k],t);
+    cam.yaw = a.yaw + Math.atan2(Math.sin(b.yaw-a.yaw), Math.cos(b.yaw-a.yaw))*t;
+    cam.span = Math.exp(mix(Math.log(a.span),Math.log(b.span),t));
+    return cam;
+  }
+
+  function mapOverview(aspect) {
+    return {x:0, y:.99, z:0, pitch:.83, yaw:-.31, span:Math.max(4.98,5.36/aspect), cut:0};
+  }
+
+  function flight(target, t, aspect, origin = view(target,'origin',aspect)) {
+    const room = view(target,'room',aspect);
+    const via = tween(origin,room,phase(t,.01,.53));
+    const camera = tween(via,view(target,'shelf',aspect),phase(t,.32,.82));
+    camera.cut = phase(t,.48,.74);
+    const final = tween(camera,view(target,'row',aspect),phase(t,.67,1));
+    return {camera:final, progress:phase(t,.025,.51), light:phase(t,.49,.74)};
+  }
+
+  // Hold the lens on the guide from the first turning step until the hem
+  // settles. Only then pull focus from the guide to the shelf and row.
+  function performance(target,plan,time,aspect,origin = view(target,'origin',aspect)) {
+    const pose=plan.sample(time);
+    const [x,,z]=pose.center;
+    const room=view(target,'room',aspect);
+    // A change of destination starts from the current aisle. The directory
+    // blends in from the last rendered frame, including a mid-stride turn.
+    const {departure,adjacent}=target;
+    const approach=phase(time,.08,Math.min(departure ? 4.7 : 2.55,plan.walkEnd*.74));
+    const local=departure ? 1-phase(target.distance,.42,1.55) : 0;
+    // Look past the PC rack from its open side on a return from shelf 1.
+    const eastYaw=target.key==='PC横' ? -.68 : .48;
+    const startYaw=departure ? mix(departure.yaw,eastYaw,phase(target.path[0][0],-.06,.51)) : origin.yaw;
+    const aerial=tween({...origin,yaw:startYaw},room,approach);
+    aerial.yaw=mix(aerial.yaw,target.yaw,local);
+    // The camera follows the route, never the individual footfalls. Look
+    // through a bend by averaging positions a little ahead of the reader.
+    const follow=departure ? 1 : phase(time,.056,Math.min(1.8,plan.walkEnd*.72));
+    const s=plan.path.length*pose.progress;
+    const behind=plan.path.point(s-.16), ahead=plan.path.point(s+.21), far=plan.path.point(s+.44);
+    const aim=(v,i)=>.13*behind[i]+.35*v+.34*ahead[i]+.18*far[i];
+    aerial.x=mix(aerial.x,aim(x,0),follow);
+    aerial.z=mix(aerial.z,aim(z,2),follow);
+    aerial.y=mix(aerial.y,.407,follow);
+    // Rise gently to see over the workstation as the path enters the
+    // east aisle. Keep a lower three-quarter view on the open floor.
+    const pitch=.352+.45*phase(aim(x,0),-.65,.61);
+    aerial.pitch=mix(aerial.pitch,adjacent ? .34 : pitch,follow);
+    const span=Math.max(1.88-.39*local,(1.4-.22*local)/aspect);
+    aerial.span=Math.exp(mix(Math.log(aerial.span),Math.log(span),follow));
+    const close={x,y:.391,z,yaw:target.yaw,pitch:.26,
+      span:Math.max(1.092,.848/aspect),cut:1};
+    const move=phase(time,Math.max(.16,plan.walkEnd-1.39),plan.turnEnd-.047);
+    const guided=tween(aerial,close,move);
+    guided.cut=adjacent ? 1 : phase(time,Math.max(.096,plan.walkEnd-1.46),plan.walkEnd+.025);
+    const from=plan.land+.39;
+    const actor=1-phase(time,from,from+.59);
+    const shelf=tween(guided,view(target,'shelf',aspect),phase(time,from,from+.95));
+    const camera=tween(shelf,view(target,'row',aspect),phase(time,from+.81,from+1.65));
+    return {camera,pose,progress:pose.progress,light:phase(time,from+.32,from+.77),actor};
+  }
+
+  function projection(cam, aspect) {
+    const x=Math.sin(cam.yaw), z=Math.cos(cam.yaw);
+    const a=Math.sin(cam.pitch), b=Math.cos(cam.pitch);
+    const u=2/(cam.span*aspect), v=2/cam.span;
+    const centerX=z*cam.x-x*cam.z;
+    const centerY=-a*(x*cam.x+z*cam.z)+b*cam.y;
+    return new Float32Array([
+      z*u, -x*a*v, -x*b/8, 0,
+      0, b*v, -a/8, 0,
+      -x*u, -z*a*v, -z*b/8, 0,
+      -centerX*u, -centerY*v, 0, 1
+    ]);
+  }
+  // Project the numbered nameplates. At a grazing angle the tops of two
+  // shelves can coincide. Separate their hit areas in screen pixels only.
+  function mapPins(shelves,camera,w,h,buttonWidth){
+    const m=projection(camera,w/h);
+    const project=([x,y,z])=>({
+      u:(1+x*m[0]+y*m[4]+z*m[8]+m[12])*w/2,
+      v:(1-x*m[1]-y*m[5]-z*m[9]-m[13])*h/2
+    });
+    const points=shelves.map(t=>{
+      const pc=t.key==='PC横';
+      return project([t.point[0]-(pc?.095:0),t.shelf.size_mm[2]/1000+(pc?0:.06),
+        t.point[2]+({2:-.075,6:-.075,3:.08,5:.08}[t.key]||0)]);
+    });
+    const gap=Math.max(21,Math.min(.071*w,43))+1;
+    const pad=gap/2+2;
+    for(let pass=0;pass<6;pass++){
+      for(const p of points){
+        const corner=buttonWidth ? 1-phase(p.u,9+buttonWidth+pad,49+buttonWidth+pad) : 0;
+        p.v=Math.max(p.v,pad+49*corner);
+      }
+      let clear=true;
+      for(let i=1;i<points.length;i++)for(let j=0;j<i;j++){
+        const a=points[i],b=points[j];
+        const du=a.u-b.u,dv=a.v-b.v,len=Math.hypot(du,dv);
+        if(len>=gap-.01)continue;
+        clear=false;
+        const dx=len>0?(gap-len)*du/(2*len):gap/2;
+        const dy=len>0?(gap-len)*dv/(2*len):0;
+        a.u+=dx;a.v+=dy;b.u-=dx;b.v-=dy;
+      }
+      if(clear)break;
+    }
+    // Floor labels disappear behind the numbered shelves when seen from
+    // the back. They should never obscure a selectable pin.
+    function landmark(position){
+      const p=project(position);
+      const free=Math.min(...points.map(q=>Math.hypot(Math.max(0,Math.abs(q.u-p.u)-8),q.v-p.v)));
+      p.opacity=phase(free,gap/2+7,gap/2+16);
+      return p;
+    }
+    return {points,entrance:landmark([-1.52,.03,1.34]),cabinet:landmark([.175,.07,1.27])};
+  }
+  return { locate, redirect, neighbors, along, view, mapOverview, mapPins, tween, flight, performance, projection, phase, ease, clamp, mix };
+})();
+if (typeof module !== 'undefined') module.exports = LibraryDirections;
+
+;
+// Luna v13, generated from PointLow / PointMid / PointHigh.
+const LunaArmKeys = [
+  [0,[18000,-18460,-1000,0,0,0,100000,14,-25386,-52037,81533,39181,-60690,9561,68485,26674,-51717,8346,80896],[18000,-18460,-1000,0,0,0,100000,14,-25386,-52037,81533,39181,-60690,9561,68485,26674,-51717,8346,80896],[18000,-18460,-1000,0,0,0,100000,14,-25386,-52037,81533,39181,-60690,9561,68485,26674,-51717,8346,80896],[67,-9758,686,99520,0,3141,0,99951,-30,-9671,-313,99531,0,2443,0,99970,0,873,0,99996,-55,-10453,-521,99451,0,2530,0,99968,0,873,0,99996,-218,-11405,-1899,99329,0,2312,0,99973,0,873,0,99996,14571,-4658,-4220,98733,-152,8714,-1739,99604]],
+  [12,[18000,-18460,-1000,0,0,0,100000,-190,-27177,-49139,82745,39187,-61133,6117,68481,27062,-49186,10725,82057],[18000,-18460,-1000,0,0,0,100000,-190,-27177,-49139,82745,39187,-61133,6117,68481,27062,-49186,10725,82057],[18000,-18460,-1000,0,0,0,100000,-190,-27177,-49139,82745,39187,-61133,6117,68481,27062,-49186,10725,82057],[67,-9758,686,99520,0,3141,0,99951,-30,-9671,-313,99531,0,2443,0,99970,0,873,0,99996,-55,-10453,-521,99451,0,2530,0,99968,0,873,0,99996,-218,-11405,-1899,99329,0,2312,0,99973,0,873,0,99996,14571,-4658,-4220,98733,-152,8714,-1739,99604]],
+  [16,[18096,-18422,-943,-1,-553,117,99998,-1279,-28063,-47996,83110,39143,-60479,4466,69211,26875,-48589,11677,82344],[18096,-18422,-943,-1,-528,167,99998,-1289,-28087,-48049,83071,39171,-60443,4459,69227,26882,-48602,11704,82330],[18096,-18422,-943,-1,-503,217,99999,-1299,-28110,-48103,83032,39198,-60409,4452,69242,26888,-48614,11729,82318],[67,-9758,685,99520,0,3141,0,99951,-30,-10000,-303,99498,0,1953,0,99981,0,579,0,99998,-55,-10509,-520,99445,0,2450,0,99970,0,832,0,99997,-218,-11405,-1899,99329,0,2312,0,99973,0,873,0,99996,14921,-4976,-4398,98657,-233,8464,-2029,99620]],
+  [19,[18341,-18324,-795,-8,-1970,417,99980,-3268,-27810,-47771,83270,38846,-59433,3143,70348,26507,-47763,11494,82970],[18341,-18324,-795,-11,-1881,595,99981,-3304,-27890,-47962,83132,38928,-59322,3126,70397,26527,-47807,11567,82928],[18341,-18324,-795,-14,-1792,774,99981,-3341,-27970,-48151,82994,39007,-59213,3111,70446,26545,-47851,11637,82887],[74,-10846,678,99408,0,3141,0,99951,-28,-13183,-211,99127,0,-2802,0,99961,0,-2269,0,99974,-61,-12985,-466,99152,0,-1123,0,99994,0,-954,0,99995,-251,-12988,-1914,99134,0,107,0,100000,0,5,0,100000,16540,-6455,-5235,98272,-603,7247,-3351,99679]],
+  [22,[18674,-18191,-596,-32,-3890,822,99921,-5647,-26872,-47772,83449,38074,-58347,1605,71718,26148,-44872,10646,84790],[18674,-18191,-596,-44,-3714,1175,99924,-5718,-27021,-48150,83179,38210,-58148,1584,71808,26180,-44964,10757,84718],[18674,-18191,-596,-54,-3537,1527,99926,-5789,-27169,-48526,82907,38343,-57950,1564,71897,26210,-45056,10867,84645],[107,-15879,663,98729,0,-1431,0,99990,-8,-19023,-43,98174,0,-11559,0,99330,0,-7523,0,99717,-65,-18469,-348,98279,0,-9068,0,99588,0,-4931,0,99878,-354,-17777,-1959,98387,0,-6590,0,99783,0,-2633,0,99965,19010,-8727,-6546,97568,-1154,5225,-5278,99717]],
+  [25,[19031,-18048,-382,-75,-5951,1257,99815,-7858,-25495,-47673,83759,37000,-57387,500,73058,25805,-40107,9995,87325],[19031,-18048,-382,-102,-5681,1796,99822,-7963,-25712,-48251,83350,37173,-57109,481,73188,25845,-40252,10124,87232],[19031,-18048,-382,-127,-5411,2335,99826,-8069,-25929,-48823,82939,37339,-56836,465,73316,25881,-40396,10249,87140],[156,-23656,639,97159,0,-13186,0,99127,47,-26589,172,96400,0,-22918,0,97339,0,-14390,0,98959,-50,-26003,-186,96560,0,-20020,0,97976,0,-10452,0,99452,-517,-24854,-2015,96840,0,-16537,0,98623,0,-6572,0,99784,21794,-11326,-8077,96600,-1739,2721,-7271,99683]],
+  [28,[19350,-17920,-190,-128,-7790,1644,99682,-9597,-24305,-47128,84238,35972,-55940,1168,74669,25171,-36305,9976,89157],[19350,-17920,-190,-175,-7437,2349,99695,-9737,-24587,-47887,83711,36178,-55602,1164,74821,25229,-36481,10040,89061],[19350,-17920,-190,-217,-7083,3055,99702,-9871,-24867,-48626,83185,36336,-55301,1169,74967,25259,-36658,10133,88969],[210,-32639,609,94521,0,-28931,0,95724,150,-34934,402,93699,0,-35362,0,93539,0,-22056,0,97537,-1,-34599,-4,93824,0,-32485,0,94576,0,-16855,0,98569,-728,-33248,-2064,94286,0,-28354,0,95896,0,-11329,0,99356,24435,-13850,-9589,95494,-2236,144,-8915,99577]],
+  [31,[19642,-17803,-15,-190,-9467,1996,99531,-10859,-23304,-46047,84963,34955,-54159,2740,76403,24404,-32972,10016,90648],[19642,-17803,-15,-259,-9038,2853,99550,-11027,-23642,-46970,84340,35171,-53826,2817,76536,24488,-33150,9762,90588],[19642,-17803,-15,-321,-8607,3710,99559,-11185,-23974,-47868,83719,35272,-53561,2903,76673,24493,-33350,9738,90515],[260,-41335,573,91055,0,-45218,0,89193,295,-43137,617,90215,0,-47394,0,88056,0,-29708,0,95485,84,-43283,174,90147,0,-44934,0,89336,0,-23473,0,97206,-968,-41989,-2092,90728,0,-40596,0,91389,0,-16417,0,98643,26627,-16019,-10894,94423,-2575,-2131,-10021,99441]],
+  [34,[19952,-17679,171,-268,-11251,2370,99336,-11671,-21978,-44488,86032,33741,-52549,4297,77985,23608,-28513,10021,92354],[19952,-17679,171,-366,-10740,3387,99363,-11851,-22379,-45571,85335,33857,-52321,4531,78075,23658,-28695,9394,92351],[19952,-17679,171,-453,-10228,4405,99377,-12028,-22764,-46643,84626,33851,-52155,4784,78173,23618,-28918,9144,92317],[299,-48424,540,87491,0,-58952,0,80776,462,-50382,793,86376,0,-57735,0,81649,0,-36584,0,93068,195,-51177,327,85912,0,-56004,0,82847,0,-29661,0,95500,-1214,-50180,-2092,86465,0,-51906,0,85474,0,-21354,0,97694,28228,-17678,-11881,93539,-2753,-3872,-10611,99322]],
+  [37,[20274,-17550,365,-364,-13097,2754,99100,-11875,-19943,-42753,87370,32349,-51740,5718,79018,22855,-22756,9838,94144],[20274,-17550,365,-497,-12501,3937,99136,-12019,-20417,-43951,86643,32191,-51764,6202,79030,22762,-22928,9051,94204],[20274,-17550,365,-615,-11904,5121,99155,-12190,-20874,-45176,85877,32015,-51771,6715,79055,22645,-23150,8460,94232],[321,-52804,516,84920,0,-68046,0,73278,620,-55993,917,82847,0,-65477,0,75583,0,-42003,0,90751,310,-57556,441,81774,0,-64682,0,76264,0,-34818,0,93743,-1439,-57066,-2069,82080,0,-61206,0,79081,0,-25673,0,96648,29470,-19039,-12669,92782,-2827,-5272,-10876,99227]],
+  [40,[20600,-17420,560,-475,-14959,3141,98824,-11496,-17137,-40919,88881,30818,-51251,7525,79793,22000,-16166,9554,95726],[20600,-17420,560,-648,-14278,4490,98871,-11544,-17697,-42170,88177,30233,-51658,8402,79667,21660,-16276,9134,95826],[20600,-17420,560,-803,-13595,5842,98896,-11656,-18259,-43473,87412,29736,-51970,9343,79547,21380,-16451,8187,95944],[324,-53705,508,84353,0,-71325,0,70091,729,-59422,987,80421,0,-70060,0,71355,0,-45362,0,89120,403,-61859,512,78569,0,-70349,0,71071,0,-38395,0,92335,-1612,-62064,-2036,78367,0,-67781,0,73524,0,-28934,0,95723,30550,-20317,-13372,92060,-2819,-6535,-10884,99151]],
+  [43,[20923,-17291,754,-600,-16793,3519,98515,-10946,-14030,-39114,90296,29665,-49805,10019,80865,21216,-8602,9040,96923],[20923,-17291,754,-818,-16028,5032,98575,-10841,-14670,-40346,89663,28631,-50663,11523,80503,20620,-8501,9494,97017],[20923,-17291,754,-1013,-15259,6548,98607,-10832,-15374,-41619,88962,27670,-51353,13132,80155,20079,-8544,8789,97194],[321,-53381,509,84558,0,-70965,0,70456,760,-60327,1004,79744,0,-71246,0,70171,0,-46254,0,88660,444,-63606,539,77161,0,-72597,0,68772,0,-39875,0,91706,-1708,-64709,-2012,76196,0,-71183,0,70235,0,-30711,0,95167,31405,-21453,-13942,91428,-2727,-7581,-10622,99107]],
+  [46,[21233,-17167,940,-733,-18555,3880,98184,-10591,-10970,-37643,91381,28910,-47283,12565,82284,20500,-977,7607,97575],[21233,-17167,940,-1000,-17709,5550,98258,-10265,-11662,-38775,90858,27523,-48628,15006,81564,19734,-440,9014,97617],[21233,-17167,940,-1239,-16858,7224,98296,-10085,-12549,-39901,90270,26159,-49595,17531,80924,18966,-177,9111,97761],[357,-52610,577,85039,0,-68912,0,72465,766,-60507,1008,79607,0,-71481,0,69931,0,-46432,0,88567,450,-63846,542,76962,0,-72903,0,68448,0,-40079,0,91617,-1726,-65185,-2007,75789,0,-71788,0,69616,0,-31036,0,95062,32018,-22414,-14356,90920,-2570,-8374,-10124,99100]],
+  [49,[21525,-17050,1115,-870,-20203,4216,97843,-10609,-8208,-36694,92052,28337,-44013,14750,83919,19768,5774,5138,97722],[21525,-17050,1115,-1188,-19280,6032,97931,-9995,-8913,-37637,91674,26745,-45865,18431,82713,18957,6875,7113,97687],[21525,-17050,1115,-1471,-18352,7852,97976,-9599,-10046,-38485,91246,25181,-46871,22026,81755,18092,7622,8435,97690],[437,-49882,759,86666,0,-63114,0,77567,769,-60591,1009,79543,0,-71591,0,69819,0,-46516,0,88523,453,-63959,544,76869,0,-73047,0,68295,0,-40175,0,91575,-1732,-65338,-2005,75657,0,-71982,0,69416,0,-31140,0,95028,32404,-23187,-14617,90547,-2376,-8917,-9468,99122]],
+  [52,[21789,-16944,1274,-1005,-21693,4517,97509,-10818,-5484,-36301,92386,27445,-40943,16656,85399,18824,11022,1745,97576],[21789,-16944,1274,-1371,-20702,6465,97610,-9840,-6225,-36900,92211,25762,-43427,21709,83541,18068,12785,3683,97450],[21789,-16944,1274,-1698,-19702,8417,97663,-9122,-7699,-37221,92044,24175,-44096,26343,82324,17205,14039,6660,97276],[523,-45548,1022,89017,0,-56711,0,82364,769,-60592,1009,79543,0,-71592,0,69818,0,-46516,0,88523,453,-63961,544,76867,0,-73050,0,68291,0,-40178,0,91574,-1732,-65343,-2005,75652,0,-71989,0,69409,0,-31144,0,95027,32608,-23772,-14750,90300,-2178,-9245,-8769,99161]],
+  [55,[22019,-16852,1412,-1130,-22985,4777,97199,-10799,-2245,-36321,92516,25995,-38532,19020,86474,17565,15650,-4414,97093],[22019,-16852,1412,-1541,-21933,6838,97313,-9436,-3089,-36451,92589,24595,-41724,25659,83641,17136,18500,-1640,96755],[22019,-16852,1412,-1909,-20872,8905,97373,-8261,-5080,-35866,92842,23269,-41264,31331,82305,16449,20133,4051,96476],[588,-40669,1321,91345,0,-49766,0,86737,768,-60567,1009,79561,0,-71560,0,69851,0,-46492,0,88535,452,-63936,544,76887,0,-73018,0,68325,0,-40156,0,91583,-1731,-65318,-2005,75674,0,-71957,0,69442,0,-31127,0,95032,32690,-24183,-14797,90153,-2008,-9418,-8146,99201]],
+  [58,[22211,-16776,1526,-1238,-24054,4991,96928,-10817,846,-36691,92391,24217,-36191,21504,87415,16048,19570,-12014,95995],[22211,-16776,1526,-1690,-22952,7145,97053,-9021,-62,-36242,92764,23570,-39645,29950,83521,16263,23343,-7723,95556],[22211,-16776,1526,-2093,-21840,9307,97119,-7290,-2746,-34398,93574,22935,-37456,36490,82095,16078,25301,1026,95396],[598,-34673,1617,93781,0,-42054,0,90728,767,-60527,1008,79592,0,-71508,0,69904,0,-46453,0,88556,451,-63895,543,76921,0,-72966,0,68381,0,-40121,0,91599,-1730,-65277,-2006,75709,0,-71905,0,69495,0,-31099,0,95041,32711,-24536,-14797,90050,-1835,-9517,-7506,99246]],
+  [61,[22395,-16702,1637,-1348,-25082,5195,96654,-11116,3578,-37302,92044,22419,-33830,23645,88283,14513,22507,-18910,94474],[22395,-16702,1637,-1839,-23932,7439,96791,-8820,2593,-36131,92790,22770,-36510,33747,83724,15489,26321,-13000,94331],[22395,-16702,1637,-2278,-22771,9691,96863,-6420,-819,-32816,94240,23100,-32687,40888,82013,16042,28674,-1812,94431],[533,-27054,1896,96251,0,-34103,0,94005,765,-60477,1007,79630,0,-71443,0,69971,0,-46403,0,88582,450,-63844,542,76964,0,-72900,0,68451,0,-40077,0,91618,-1728,-65225,-2006,75754,0,-71840,0,69563,0,-31063,0,95053,32679,-24858,-14756,89980,-1654,-9559,-6822,99294]],
+  [64,[22577,-16629,1746,-1461,-26096,5395,96373,-11650,5971,-38057,91544,21043,-31487,25188,89058,13357,24041,-23243,93292],[22577,-16629,1746,-1993,-24898,7728,96521,-8729,4838,-35888,92803,22000,-32071,36546,84569,14764,26543,-16260,93878],[22577,-16629,1746,-2469,-23687,10069,96599,-5556,753,-31016,94903,23123,-27426,44188,82223,15963,29542,-4068,94106],[433,-19183,2216,98117,0,-26525,0,96418,763,-60422,1006,79672,0,-71370,0,70045,0,-46348,0,88611,448,-63787,541,77012,0,-72828,0,68528,0,-40029,0,91639,-1725,-65168,-2007,75803,0,-71768,0,69638,0,-31025,0,95066,32602,-25142,-14680,89942,-1471,-9550,-6132,99343]],
+  [67,[22750,-16560,1850,-1572,-27051,5583,96097,-12147,8383,-38891,90938,20132,-28596,26134,89967,12671,23403,-24093,93334],[22750,-16560,1850,-2145,-25809,7998,96257,-8434,7081,-35375,92884,20705,-26198,38819,85896,13820,23321,-17458,94659],[22750,-16560,1850,-2656,-24552,10423,96341,-4319,2208,-28595,95702,21946,-21312,46664,82986,15164,27090,-5615,94893],[321,-12554,2535,99176,0,-19478,0,98085,761,-60366,1005,79714,0,-71298,0,70119,0,-46293,0,88639,447,-63730,541,77059,0,-72755,0,68606,0,-39980,0,91660,-1723,-65112,-2008,75852,0,-71695,0,69712,0,-30986,0,95078,32494,-25381,-14579,89930,-1296,-9503,-5477,99388]],
+  [70,[22905,-16498,1943,-1674,-27908,5750,95840,-12563,10461,-39518,90394,18633,-25313,25938,91320,11634,22788,-23284,93826],[22905,-16498,1943,-2285,-26625,8239,96010,-7824,8777,-34042,93289,18752,-19183,39119,88035,12393,19537,-16856,95815],[22905,-16498,1943,-2830,-25326,10739,96100,-2589,3359,-25281,96659,20176,-14565,47246,84549,13866,24009,-5716,95909],[239,-8482,2810,99600,0,-12514,0,99214,759,-60316,1004,79752,0,-71232,0,70185,0,-46244,0,88665,446,-63678,540,77102,0,-72689,0,68676,0,-39936,0,91679,-1721,-65060,-2008,75896,0,-71630,0,69780,0,-30950,0,95090,32374,-25573,-14469,89937,-1139,-9434,-4899,99427]],
+  [74,[23071,-16431,2043,-1788,-28824,5928,95555,-12879,12316,-39630,90066,15840,-20606,23744,93599,9776,22205,-20560,94809],[23071,-16431,2043,-2440,-27498,8496,95738,-6096,10220,-30419,94515,15440,-10164,34862,91885,9969,15525,-13461,97357],[23071,-16431,2043,-3023,-26153,11076,95834,429,4666,-19695,97929,17504,-6545,44314,87676,11781,20653,-3524,97068],[137,-4478,3047,99853,0,-6105,0,99813,758,-60266,1003,79790,0,-71167,0,70252,0,-46194,0,88691,445,-63626,539,77144,0,-72623,0,68745,0,-39892,0,91699,-1720,-65008,-2009,75940,0,-71564,0,69847,0,-30915,0,95101,32232,-25750,-14341,89958,-980,-9343,-4322,99464]],
+  [78,[23175,-16390,2105,-1861,-29392,6038,95374,-12828,13043,-38885,90296,12709,-16401,19987,95760,7758,21971,-17140,95725],[23175,-16390,2105,-2539,-28039,8654,95564,-3510,11214,-25464,95987,12021,-4340,26485,95578,7559,13943,-8351,98380],[23175,-16390,2105,-3145,-26666,11284,95664,3389,5881,-14257,98746,15246,-1688,38974,90806,9988,19193,90,97631],[60,-1940,3072,99934,0,-3016,0,99954,757,-60246,1003,79805,0,-71141,0,70277,0,-46175,0,88701,444,-63606,539,77161,0,-72597,0,68772,0,-39875,0,91706,-1719,-64988,-2009,75957,0,-71539,0,69873,0,-30902,0,95106,32156,-25830,-14273,89973,-902,-9293,-4047,99481]],
+  [82,[23199,-16381,2119,-1878,-29524,6063,95331,-12699,12872,-38219,90622,10340,-14211,17315,96909,6266,22526,-15120,96045],[23199,-16381,2119,-2562,-28164,8691,95523,-1939,11534,-22528,96725,9941,-2491,20973,97237,6165,14639,-5064,98600],[23199,-16381,2119,-3174,-26785,11332,95625,4744,6381,-11715,98993,14368,-137,35971,92193,9275,19570,2602,97592],[48,-1570,3053,99941,0,-2094,0,99978,757,-60246,1003,79805,0,-71141,0,70277,0,-46175,0,88701,444,-63606,539,77161,0,-72597,0,68772,0,-39875,0,91706,-1719,-64988,-2009,75957,0,-71539,0,69873,0,-30902,0,95106,32153,-25833,-14270,89973,-899,-9290,-4035,99482]],
+  [88,[23146,-16401,2088,-1841,-29236,6008,95424,-12562,12203,-38048,90805,9574,-13740,16360,97221,5783,22868,-15101,95998],[23146,-16401,2088,-2512,-27891,8611,95612,-1914,11169,-22654,96739,9700,-2569,21187,97213,6011,15325,-5096,98504],[23146,-16401,2088,-3111,-26526,11227,95711,4735,6037,-11791,99006,14459,-91,36224,92080,9335,20056,2755,97484],[48,-1570,3053,99941,0,-2094,0,99978,757,-60246,1003,79805,0,-71141,0,70277,0,-46175,0,88701,444,-63606,539,77161,0,-72597,0,68772,0,-39875,0,91706,-1719,-64988,-2009,75957,0,-71539,0,69873,0,-30902,0,95106,32153,-25833,-14270,89973,-899,-9290,-4035,99482]],
+  [94,[23061,-16436,2037,-1781,-28769,5917,95573,-12342,11411,-38026,90948,9653,-13500,15968,97312,5825,22538,-15543,96003],[23061,-16436,2037,-2431,-27446,8481,95754,-1934,10586,-22987,96725,9858,-2641,21702,97082,6116,15093,-5991,98483],[23061,-16435,2037,-3011,-26104,11056,95850,4649,5484,-12059,99009,14548,-114,36831,91825,9421,19910,1735,97529],[48,-1570,3053,99941,0,-2094,0,99978,757,-60246,1003,79805,0,-71141,0,70277,0,-46175,0,88701,444,-63606,539,77161,0,-72597,0,68772,0,-39875,0,91706,-1719,-64988,-2009,75957,0,-71539,0,69873,0,-30902,0,95106,32153,-25833,-14270,89973,-899,-9290,-4035,99482]]
+];
+if(typeof module!=='undefined')module.exports=LunaArmKeys;
+
+;
+// Apply only the v13 left arm. The existing map owns gaze, motion, camera and timing.
+// Input rotations are rest-space deformations (rig.js), not GLB joint-local TRS.
+function createLunaArm(R,D,keys) {
+  const {add,scale,rotate,mul,norm,unit,cross,dot,clamp,soft}=R;
+  const joints=R.bones.slice(29).map(b=>b.name);
+  if(joints.length!==17 || joints[0]!=='Shoulder.L' || joints[5]!=='Index2.L')
+    throw Error('Append Luna v13 joints 29…45 to rig.js first');
+  const X=[1,0,0], shoe=[0,.005,0];
+  const mix=(a,b,t)=>a.map((x,i)=>x+t*(b[i]-x));
+  const blend=(a,b,t)=>norm(mix(a,a.reduce((s,v,i)=>s+v*b[i],0)<0?b.map(v=>-v):b,t));
+  const quat=(row,i)=>norm(row.slice(i,i+4));
+  // The map already eases reach. Spend more of each short cue on turning the palm
+  // and opening the fingers, while fitting the still lead and tail into less time.
+  const times=keys.map(([frame])=>{
+    const t=frame/94;
+    return D.ease(t+.57*(t*t*(3-2*t)-t));
+  });
+  function sample(reach,slope) {
+    const i=times.findIndex(t=>t>=reach),a=keys[Math.max(0,i-1)],b=keys[i];
+    const dt=i?(reach-times[i-1])/(times[i]-times[i-1]):0;
+    const lo=slope<0?1:2, f=slope<0?1+slope:slope;
+    const pos=k=>mix(k[lo].slice(0,3),k[lo+1].slice(0,3),f);
+    const offset=scale(mix(pos(a),pos(b),dt),1e-6);
+    const local=joints.map((_,j)=>{
+      const k=3+j*4;
+      const pick=row=>j<4?blend(quat(row[lo],k),quat(row[lo+1],k),f):quat(row[4],(j-4)*4);
+      return blend(pick(a),pick(b),dt);
+    });
+    return {offset,local,frame:a[0]+dt*(b[0]-a[0])};
+  }
+  return function applyLunaArm(pose,aspect) {
+    const atlas=pose.get('Atlas'), point=pose.point;
+    const reach=point?clamp(point.state.reach):0;
+    let slope=0, project, turn, error;
+    if(point){
+      const m=D.projection(point.camera,aspect), goal=point.goal;
+      const right=[m[0]*aspect,m[4]*aspect,m[8]*aspect], up=[m[1],m[5],m[9]];
+      const axis=unit(cross(right,up));
+      project=p=>[dot(right,add(p,shoe))/aspect+m[12],dot(up,add(p,shoe))+m[13]];
+      // Rotate about the line of sight. This preserves depth and forearm roll.
+      error=(p,q)=>{
+        const [x,y]=project(p), dx=(goal[0]-x)*aspect, dy=goal[1]-y;
+        const v=rotate(q,X), u=dot(v,right), w=dot(v,up);
+        return Math.atan2(u*dy-w*dx,u*dx+w*dy);
+      };
+      const angle=error(atlas.p,atlas.q);
+      slope=clamp(angle/(angle<0 ? .62 : .89),-1,1);
+      turn=(q,theta)=>mul([...scale(axis,Math.sin(theta/2)),Math.cos(theta/2)],q);
+    }
+    const {offset,local,frame}=sample(reach,slope);
+    pose.worldAt(joints[0],mul(atlas.q,local[0]),add(atlas.p,rotate(atlas.q,offset)));
+    for(let j=1;j<=3;j++)pose.set(joints[j],local[j]);
+    const settle=soft(62,94,frame);
+    if(settle>0){
+      const palm=pose.get('Hand.L');
+      const residual=settle*error(palm.p,palm.q);
+      // Leave a small gap under the ribbon at the highest shelves. The wrist and
+      // index compensate below, so the projected fingertip still points at the shelf.
+      const high=soft(.67,1.10,error(atlas.p,atlas.q))*soft(.84,1.43,point.state.level);
+      const dip=settle*high*clamp(.063*point.camera.span,.16,.30);
+      pose.worldAt(joints[1],turn(pose.get(joints[1]).q,residual*.24-dip));
+      const fore=pose.get(joints[2]);
+      pose.worldAt(joints[2],turn(fore.q,residual*.56-dip));
+      pose.set(joints[3],local[3]);
+      const wrist=pose.get(joints[3]);
+      pose.worldAt(joints[3],turn(wrist.q,settle*error(wrist.p,wrist.q)*.87));
+    }
+    for(let j=4;j<joints.length;j++)pose.set(joints[j],local[j]);
+    if(!point)return pose;
+    if(settle>0){
+      const knuckle=pose.get('Index1.L'), palm=pose.get('Hand.L').q;
+      const aim=turn(palm,error(knuckle.p,palm));
+      pose.worldAt('Index1.L',blend(knuckle.q,aim,settle));
+      pose.set('Index2.L',blend(local[5],R.identity,settle));
+    }
+    // Equivalent to the GLB's non-skinned IndexTip.L marker in deformation space.
+    const distal=pose.get('Index2.L');
+    const finger=add(distal.p,rotate(distal.q,[.0142,0,0]));
+    const [root,elbow,wrist,knuckle]=joints.slice(1,5).map(name=>pose.get(name).p);
+    point.hand={root,elbow,wrist,knuckle,distal:distal.p,finger};
+    point.origin=project(finger);
+    return pose;
+  };
+}
+
+// Luna v13. Apply once per fresh pose after the guide arm.
+function adjustHair(pose,R){
+  const g=pose.point?.state;
+  const reach=g?.reach||0,lead=Math.max(reach,g?.hug||0);
+  const high=reach*R.soft(.91,1.50,g?.level||0);
+  const low=reach*R.soft(.68,.24,g?.level||0);
+  const d=Math.PI/180;
+  const add=(name,p,y=0,r=0)=>pose.set(name,R.mul(pose.local[R.index[name]].q,R.rot(p*d,y*d,r*d)));
+  add('Temple.R',7*lead,0,-10.9-1.6*lead);
+  add('Temple.L',6.5+11.5*lead+5*reach+6*low,0,5*(1-lead)-6*high);
+  add('Tassel',11*reach,0,-11*reach-16*high);
+  // Open space above the cuffs, then let the lower lengths fall back down.
+  // Refresh each tip after the parent rotation, keeping its local swing.
+  const lift=6.33-1.98*reach+2*low;
+  add('Mantle',lift);
+  for(const side of ['','.L','.R']){
+    add('Wave'+side,-.85*lift+(side==='.L'?11*reach+4*low:0));
+    add('Tip'+side,0);
+  }
+  return pose;
+}
+
+// Complete each newly sampled pose exactly once, including walking and idle.
+// The arm projects the fingertip with the shoe offset already included.
+const finishLunaPose = ((R,D,keys) => {
+  const applyArm=createLunaArm(R,D,keys);
+  return (pose,aspect)=>{
+    applyArm(pose,aspect);
+    return adjustHair(pose,R);
+  };
+})(typeof module!=='undefined'?require('./rig'):LibraryRig,
+   typeof module!=='undefined'?require('./directions'):LibraryDirections,
+   typeof module!=='undefined'?require('./luna-arm-keys'):LunaArmKeys);
+if(typeof module!=='undefined')module.exports=finishLunaPose;
+
+;
 // A distance-based gait. No frame history is required to scrub, skip or replay.
-const LibraryMotion = (R => {
+const LibraryMotion = ((R,finishPose) => {
   const {add,sub,scale,unit,len,dot,inverse,rotate,mul,rot,aim,soft,clamp}=R;
   const {PI,sin,cos,abs,round,ceil,min,max,atan2}=Math;
   const mix=(a,b,t)=>a+(b-a)*t;
@@ -393,7 +832,8 @@ const LibraryMotion = (R => {
       };
     }
 
-    function sample(t, gesture) {
+    function sample(t, point, aspect) {
+      const gesture=point?.state;
       t=clamp(t,0,end);
       const b=body(t),r=R.pose(),a=Math.floor(t*clock),k=t*clock-a;
       const h={};
@@ -451,7 +891,7 @@ const LibraryMotion = (R => {
           f*(perk-twitch-.058*b.up+.09*b.crouch)));
         // Sweep the left lock behind the lifted sleeve. Let both locks
         // hang down as the head bows towards the bottom shelf.
-        const sweep=gesture ? (f>0 ? .48*gesture.elbow+1.22*gesture.bend : 0)-gesture.nod : 0;
+        const sweep=gesture ? (f>0 ? .48*gesture.sweep+1.22*gesture.bend : 0)-gesture.nod : 0;
         r.set('Temple'+suffix,rot(-h.flap*.34-.019*b.w+sweep,.24*h.fringe,h.fringe*.5+f*.05*b.up));
       }
       // Long hair hangs under gravity when the face looks up. The side locks
@@ -478,7 +918,9 @@ const LibraryMotion = (R => {
       const blink=(c,hold=0)=>phase(c-.071,c,t)*(1-phase(c+hold,c+hold+.104,t));
       const joy=max(blink(apex-.079,.18),gesture?.smile || 0);
       const eyes=max(blink(walkEnd+.06),joy,walkEnd>3?blink(1.48):0,walkEnd>5?blink(3.84):0);
-      return {...r,feet:limbs,time:t,center:b.pos,yaw:b.y,progress:b.s/L,jog:b.jog,hop:b.hop,eyes,joy,face:travelFace(t,b)};
+      const pose={...r,feet:limbs,time:t,center:b.pos,yaw:b.y,progress:b.s/L,jog:b.jog,hop:b.hop,eyes,joy,face:travelFace(t,b)};
+      if(point)pose.point=point;
+      return finishPose(pose,aspect);
     }
     const trot=pace.speeds.findIndex(j=>j>.55);
     return {sample,path,walkEnd,turnEnd,takeoff,apex,land,end,delta,count,turnCount,step,begin,
@@ -486,370 +928,9 @@ const LibraryMotion = (R => {
         ['振り向き',walkEnd],['踏み切り',takeoff-.12],['ジャンプ',apex],['着地',land+.086],['余韻',end]]};
   }
   return {plan,pathFor,phase};
-})(typeof module!=='undefined'?require('./rig'):LibraryRig);
+})(typeof module!=='undefined'?require('./rig'):LibraryRig,
+   typeof module!=='undefined'?require('./luna-arm'):finishLunaPose);
 if(typeof module!=='undefined')module.exports=LibraryMotion;
-
-;
-// Shelf identity comes from parseBookshelfPosition_ in the existing book detail.
-const LibraryDirections = (() => {
-  const clamp = v => Math.max(0, Math.min(1, v));
-  const mix = (a, b, t) => a + (b - a) * t;
-  const ease = t => t * t * t * (t * (6 * t - 15) + 10);
-  const phase = (t, from, to) => ease(clamp((t - from) / (to - from)));
-  const rad = Math.PI / 180;
-  const neighbors = {2:'3',3:'2',5:'6',6:'5',7:'8',8:'7'};
-  const heading = { 1: -9, 2: 79, 3: 78, 4: -13, 5: -78, 6: -79, 7: -8, 8: 10, PC横: -13 };
-  // The island hides the east aisle from the entrance. Look down the correct
-  // aisle first, then descend onto the bookcase's front, never its back.
-  const overview = {
-    1:[24,64], 2:[54,62], 3:[56,61], 4:[-27,39], 5:[-4,67],
-    6:[-11,67], 7:[-22,60], 8:[-19,58], PC横:[-28,65]
-  };
-
-  function locate(map, position) {
-    const pc = position.type === 'pcside';
-    const key = pc ? 'PC横' : position.type === 'normal' ? String(position.groupSort) : '';
-    if (!Object.hasOwn(heading, key)) return null;
-    const shelf = map?.shelves?.[key];
-    const vector = a => Array.isArray(a) && a.length===3 && a.every(Number.isFinite);
-    if (!vector(shelf?.front) || !vector(shelf.size_mm) || !shelf.size_mm.every(n=>n>0) ||
-        !Array.isArray(shelf.glb_route) || shelf.glb_route.length<2 || !shelf.glb_route.every(vector) ||
-        !Array.isArray(shelf.levels) || !shelf.levels.length ||
-        !shelf.levels.every(l=>vector(l?.glb_position) && Number.isFinite(l.clearance_mm) && l.clearance_mm>0)) {
-      return null;
-    }
-    const section = pc ? '' : ({ 1: '上', 2: '下' })[position.sectionSort];
-    const label = pc ? key : '①②③④⑤⑥⑦⑧'[Number(key) - 1];
-    const raw = String(position.levelKey ?? '').normalize('NFKC').trim();
-    // Do not deduce a level from an arbitrary string that happens to contain digits.
-    const number = /^([1-9]\d*)(?:段(?:目)?)?$/.exec(raw)?.[1];
-    const level = number && section !== undefined
-      ? shelf.levels.find(row => row.key === section + number) : null;
-    const all = shelf.levels;
-    const top = all[0].glb_position[1] + all[0].clearance_mm / 2000;
-    const bottom = all.at(-1).glb_position[1] - all.at(-1).clearance_mm / 2000;
-    const point = (level || all[0]).glb_position.slice();
-    if (!level) point[1] = (top + bottom) / 2;
-    const path = shelf.glb_route.slice();
-    // Stop 5 cm farther into the aisle at the PC to clear the overhanging
-    // desk accessories during the hair swing. Keep the survey coordinates.
-    if(pc){
-      const [x,y,z]=path.at(-1);
-      path[path.length-1]=[x-.05,y,z];
-    }
-    return {
-      key, shelf, level: level || null, section, point, top, bottom, ...route(path),
-      direction: [shelf.front[0], -shelf.front[1]], yaw: heading[key] * rad,
-      row: level ? all.indexOf(level) + 1 : 0,
-      unit: pc ? key : label + ' ' + (section ? section + '側ユニット' : '本棚'),
-      title: level ? '上から' + number + '段目' :
-        !raw || raw === '__unknown__' ? '段未登録' : '登録位置　' + position.levelKey,
-      name: pc ? key : '本棚 ' + label
-    };
-  }
-
-  const gap = (a,b) => Math.hypot(a[0]-b[0],a[2]-b[2]);
-  function route(path) {
-    const legs = path.slice(1).map((p,i) => gap(p,path[i]));
-    return {path, legs, distance:legs.reduce((a,b) => a+b,0)};
-  }
-
-  // Join aisle waypoints on the same side of a bookcase. The longest
-  // connector is shorter than the island is wide. Keep the authored paths
-  // from the entrance intact for the book-detail performance.
-  function redirect(target, from, destinations, departure) {
-    const nodes = new Map();
-    function node(p) {
-      const key = p.join(',');
-      if (!nodes.has(key)) nodes.set(key,{p, cost:Infinity, links:new Set()});
-      return nodes.get(key);
-    }
-    function link(a,b) { a.links.add(b); b.links.add(a); }
-    const start = node(from), end = node(target.path.at(-1));
-    start.cost = 0;
-    for (const {path} of destinations) {
-      for (let i=1; i<path.length; i++) {
-        const a=node(path[i-1]), b=node(path[i]);
-        link(a,b);
-        // A retarget can start midway along a long segment.
-        if (gap(a.p,from)+gap(from,b.p) < gap(a.p,b.p)+.006) {
-          link(start,a); link(start,b);
-        }
-      }
-    }
-    const open = new Set(nodes.values());
-    while (open.size) {
-      let u;
-      for (const n of open) if (!u || n.cost < u.cost) u=n;
-      if (u===end || !Number.isFinite(u.cost)) break;
-      open.delete(u);
-      for (const v of open) {
-        const d=gap(u.p,v.p);
-        if ((d<=.37 || u.links.has(v)) && u.cost+d < v.cost) {
-          v.cost=u.cost+d;
-          v.prev=u;
-        }
-      }
-    }
-    if (!Number.isFinite(end.cost) || end.cost<.01) return target;
-    const path=[];
-    for (let u=end; u; u=u.prev) path.unshift(u.p);
-    const leg=route(path);
-    const adjacent=leg.distance<.4 && !!departure?.key && neighbors[target.key]===departure.key;
-    return {...target,...leg,departure,adjacent};
-  }
-
-  function along(target, progress) {
-    if(progress>=1)return target.path.at(-1);
-    let d = target.distance * clamp(progress);
-    for (let i = 0; i < target.legs.length; i++) {
-      const length = target.legs[i];
-      if (length > 0 && d < length) {
-        const a = target.path[i], b = target.path[i+1];
-        return a.map((v, j) => mix(v, b[j], d / length));
-      }
-      d -= length;
-    }
-    return target.path.at(-1);
-  }
-
-  // Height is a vertical field of view in metres. Keep the target in the frame
-  // on both axes, even when a phone changes orientation during the flight.
-  function view(target, mode, aspect) {
-    const [x,y,z] = target.point;
-    const [nx,nz] = target.direction;
-    const height = target.shelf.size_mm[2] / 1000;
-    const width = target.shelf.size_mm[0] / 1000;
-    const shelf = { x: x - nx*.105, y: height*.51, z: z - nz*.105,
-      yaw: target.yaw, pitch: 12*rad, span: Math.max(height+0.60, 1.38/aspect), cut: 1 };
-    if (mode === 'room' || mode === 'origin') {
-      const [yaw,pitch]=overview[mode==='origin' ? '4' : target.key];
-      return {x:0, y:.91, z:0, yaw:yaw*rad, pitch:pitch*rad,
-        span:Math.max(pitch===39 ? 5.44 : 5.72, 6.10/aspect), cut:0};
-    }
-    if (!target.level || mode === 'shelf') return shelf;
-    return { x:x-nx*.042, y:Math.max(.32,Math.min(height-.23,y)), z:z-nz*.042,
-      yaw:target.yaw, pitch:(y < .46 ? 13 : 8)*rad,
-      span: Math.max(.88, target.level.clearance_mm*.0044, (width+.43)/aspect), cut:1 };
-  }
-
-  function tween(a, b, t) {
-    const cam = {};
-    for (const k of ['x','y','z','pitch','cut']) cam[k]=mix(a[k],b[k],t);
-    cam.yaw = a.yaw + Math.atan2(Math.sin(b.yaw-a.yaw), Math.cos(b.yaw-a.yaw))*t;
-    cam.span = Math.exp(mix(Math.log(a.span),Math.log(b.span),t));
-    return cam;
-  }
-
-  function mapOverview(aspect) {
-    return {x:0, y:.99, z:0, pitch:.83, yaw:-.31, span:Math.max(4.98,5.36/aspect), cut:0};
-  }
-
-  function flight(target, t, aspect, origin = view(target,'origin',aspect)) {
-    const room = view(target,'room',aspect);
-    const via = tween(origin,room,phase(t,.01,.53));
-    const camera = tween(via,view(target,'shelf',aspect),phase(t,.32,.82));
-    camera.cut = phase(t,.48,.74);
-    const final = tween(camera,view(target,'row',aspect),phase(t,.67,1));
-    return {camera:final, progress:phase(t,.025,.51), light:phase(t,.49,.74)};
-  }
-
-  // Hold the lens on the guide from the first turning step until the hem
-  // settles. Only then pull focus from the guide to the shelf and row.
-  function performance(target,plan,time,aspect,origin = view(target,'origin',aspect)) {
-    const pose=plan.sample(time);
-    const [x,,z]=pose.center;
-    const room=view(target,'room',aspect);
-    // A change of destination starts from the current aisle. The directory
-    // blends in from the last rendered frame, including a mid-stride turn.
-    const {departure,adjacent}=target;
-    const approach=phase(time,.08,Math.min(departure ? 4.7 : 2.55,plan.walkEnd*.74));
-    const local=departure ? 1-phase(target.distance,.42,1.55) : 0;
-    // Look past the PC rack from its open side on a return from shelf 1.
-    const eastYaw=target.key==='PC横' ? -.68 : .48;
-    const startYaw=departure ? mix(departure.yaw,eastYaw,phase(target.path[0][0],-.06,.51)) : origin.yaw;
-    const aerial=tween({...origin,yaw:startYaw},room,approach);
-    aerial.yaw=mix(aerial.yaw,target.yaw,local);
-    // The camera follows the route, never the individual footfalls. Look
-    // through a bend by averaging positions a little ahead of the reader.
-    const follow=departure ? 1 : phase(time,.056,Math.min(1.8,plan.walkEnd*.72));
-    const s=plan.path.length*pose.progress;
-    const behind=plan.path.point(s-.16), ahead=plan.path.point(s+.21), far=plan.path.point(s+.44);
-    const aim=(v,i)=>.13*behind[i]+.35*v+.34*ahead[i]+.18*far[i];
-    aerial.x=mix(aerial.x,aim(x,0),follow);
-    aerial.z=mix(aerial.z,aim(z,2),follow);
-    aerial.y=mix(aerial.y,.407,follow);
-    // Rise gently to see over the workstation as the path enters the
-    // east aisle. Keep a lower three-quarter view on the open floor.
-    const pitch=.352+.45*phase(aim(x,0),-.65,.61);
-    aerial.pitch=mix(aerial.pitch,adjacent ? .34 : pitch,follow);
-    const span=Math.max(1.88-.39*local,(1.4-.22*local)/aspect);
-    aerial.span=Math.exp(mix(Math.log(aerial.span),Math.log(span),follow));
-    const close={x,y:.391,z,yaw:target.yaw,pitch:.26,
-      span:Math.max(1.092,.848/aspect),cut:1};
-    const move=phase(time,Math.max(.16,plan.walkEnd-1.39),plan.turnEnd-.047);
-    const guided=tween(aerial,close,move);
-    guided.cut=adjacent ? 1 : phase(time,Math.max(.096,plan.walkEnd-1.46),plan.walkEnd+.025);
-    const from=plan.land+.39;
-    const actor=1-phase(time,from,from+.59);
-    const shelf=tween(guided,view(target,'shelf',aspect),phase(time,from,from+.95));
-    const camera=tween(shelf,view(target,'row',aspect),phase(time,from+.81,from+1.65));
-    return {camera,pose,progress:pose.progress,light:phase(time,from+.32,from+.77),actor};
-  }
-
-  function projection(cam, aspect) {
-    const x=Math.sin(cam.yaw), z=Math.cos(cam.yaw);
-    const a=Math.sin(cam.pitch), b=Math.cos(cam.pitch);
-    const u=2/(cam.span*aspect), v=2/cam.span;
-    const centerX=z*cam.x-x*cam.z;
-    const centerY=-a*(x*cam.x+z*cam.z)+b*cam.y;
-    return new Float32Array([
-      z*u, -x*a*v, -x*b/8, 0,
-      0, b*v, -a/8, 0,
-      -x*u, -z*a*v, -z*b/8, 0,
-      -centerX*u, -centerY*v, 0, 1
-    ]);
-  }
-  // Project the numbered nameplates. At a grazing angle the tops of two
-  // shelves can coincide. Separate their hit areas in screen pixels only.
-  function mapPins(shelves,camera,w,h,buttonWidth){
-    const m=projection(camera,w/h);
-    const project=([x,y,z])=>({
-      u:(1+x*m[0]+y*m[4]+z*m[8]+m[12])*w/2,
-      v:(1-x*m[1]-y*m[5]-z*m[9]-m[13])*h/2
-    });
-    const points=shelves.map(t=>{
-      const pc=t.key==='PC横';
-      return project([t.point[0]-(pc?.095:0),t.shelf.size_mm[2]/1000+(pc?0:.06),
-        t.point[2]+({2:-.075,6:-.075,3:.08,5:.08}[t.key]||0)]);
-    });
-    const gap=Math.max(21,Math.min(.071*w,43))+1;
-    const pad=gap/2+2;
-    for(let pass=0;pass<6;pass++){
-      for(const p of points){
-        const corner=buttonWidth ? 1-phase(p.u,9+buttonWidth+pad,49+buttonWidth+pad) : 0;
-        p.v=Math.max(p.v,pad+49*corner);
-      }
-      let clear=true;
-      for(let i=1;i<points.length;i++)for(let j=0;j<i;j++){
-        const a=points[i],b=points[j];
-        const du=a.u-b.u,dv=a.v-b.v,len=Math.hypot(du,dv);
-        if(len>=gap-.01)continue;
-        clear=false;
-        const dx=len>0?(gap-len)*du/(2*len):gap/2;
-        const dy=len>0?(gap-len)*dv/(2*len):0;
-        a.u+=dx;a.v+=dy;b.u-=dx;b.v-=dy;
-      }
-      if(clear)break;
-    }
-    // Floor labels disappear behind the numbered shelves when seen from
-    // the back. They should never obscure a selectable pin.
-    function landmark(position){
-      const p=project(position);
-      const free=Math.min(...points.map(q=>Math.hypot(Math.max(0,Math.abs(q.u-p.u)-8),q.v-p.v)));
-      p.opacity=phase(free,gap/2+7,gap/2+16);
-      return p;
-    }
-    return {points,entrance:landmark([-1.52,.03,1.34]),cabinet:landmark([.175,.07,1.27])};
-  }
-  return { locate, redirect, neighbors, along, view, mapOverview, mapPins, tween, flight, performance, projection, phase, ease, clamp, mix };
-})();
-if (typeof module !== 'undefined') module.exports = LibraryDirections;
-
-;
-// In v12 the atlas and both arms share a single bone. Only the disconnected
-// left-arm islands below are replaced by the articulated arm while pointing.
-const LibrarySleeve = (() => {
-  const cuts = new Map([
-    // Sleeve and cuff, then three gold buttons.
-    ['Attire',{count:37219,islands:[[25970,26935],[30768,30798]]}],
-    // Palm and fingers, then the sleeve embroidery and scalloped lace.
-    ['Embroidery',{count:12880,islands:[[611,1204],[11583,12880]]}]
-  ]);
-  function freeHand(indices,vertexCount,name) {
-    const cut=cuts.get(name);
-    if (!cut) return null;
-    if (vertexCount !== cut.count) throw Error('Unexpected v12 reader topology: '+name);
-    const remove = new Uint8Array(vertexCount);
-    for (const [a,b] of cut.islands) remove.fill(1,a,b);
-    const keep = new Uint16Array(indices.length);
-    let size = 0;
-    for (let i=0; i<indices.length; i+=3) {
-      const a=indices[i], b=indices[i+1], c=indices[i+2];
-      if (remove[a]!==remove[b] || remove[b]!==remove[c]) throw Error('Joined reader geometry');
-      if (!remove[a]) {
-        keep[size++]=a;
-        keep[size++]=b;
-        keep[size++]=c;
-      }
-    }
-    return keep.subarray(0,size);
-  }
-
-  // Each piece is in its joint's local millimetres, longitudinal axis +X.
-  // Closed rings at the elbow and knuckles preserve their volume when bent.
-  function geometry() {
-    const xyz=[], col=[], ids=[], joints=[], weights=[];
-    const silk=[242,224,218], snow=[255,244,231], velvet=[29,26,47];
-    const gold=[236,183,100], skin=[255,218,200], blush=[255,203,188];
-    const {sin,cos,PI}=Math;
-    function lathe(joint, color, rings, y=0,z=0, depth=1, pleat=0, n=14) {
-      let prev;
-      for (const [x,r,tint=1] of rings) {
-        const start=xyz.length/3;
-        for (let i=0;i<n;i++) {
-          const a=i*PI*2/n, fold=pleat*cos(6*a+x*.094);
-          const dy=cos(a),dz=sin(a), radius=r*(1+fold);
-          xyz.push(x*40,(y+dy*radius)*40,(z+dz*radius*depth)*40);
-          const tone=(.93+.062*dy+.035*Math.abs(dz)+fold*.65)*tint;
-          col.push(...color.map((v,c)=>Math.min(255,Math.round(v*tone + (c===2?12:0)*(1-tone)))));
-          joints.push(joint,0,0,0);
-          weights.push(255,0,0,0);
-          const j=(i+1)%n;
-          if (prev!==undefined) ids.push(prev+i,start+i,start+j,prev+i,start+j,prev+j);
-        }
-        prev=start;
-      }
-    }
-    function oval(joint,color,x,y,z,a,b,c) {
-      lathe(joint,color,Array.from({length:9},(_,i)=>{
-        const u=i*PI/8;
-        return [x-a*cos(u),b*sin(u),.94+.06*sin(u)];
-      }),y,z,c/b,0,12);
-    }
-    // Puff sleeve, fitted forearm, scalloped lace, double gold piping.
-    lathe(0,silk,[[-14,0],[-12,11],[-6,17],[6,19.3],[13,18.7],[22,16.4],
-      [40,15],[53,15.5,.96],[58,16],[63,15,.9],[71,16.6],[76,15.8],[84,10,.93],[87,0]],0,0,.96,.041,24);
-    lathe(1,silk,[[-15,0],[-12,10,.93],[-5,16.5],[2,17],[13,15.4],
-      [24,14.2,.97],[34,14.8],[41,14.2],[47,13.3,.92],[51,11],[55,10.5],[56,0]],0,0,.96,.056,24);
-    for (const z of [-13,13]) {
-      for (let i=0;i<4;i++) oval(1,gold,14+i*6,6-i*2.8,z,1.45,1.5,.95);
-      oval(1,gold,29,7,z,4,1,1);
-      oval(1,gold,29,7,z,1,3.7,1);
-    }
-    lathe(1,velvet,[[48,0],[48,13.4],[52,13.1],[63,12.1],[65,12.4],[65,0]]);
-    for(const x of [49.5,62.6]) {
-      const r=x<55?13.6:12.8;
-      lathe(1,gold,[[x-1, r-.4],[x,r],[x+1,r-.4]]);
-    }
-    for (const z of [-12.7,12.7]) oval(1,gold,56,0,z,2.8,2.8,1.25);
-    lathe(1,snow,[[64,10.7],[67,12],[70,13],[71,12.6],[71,0]],0,0,.96,.125,24);
-    // The thumb lies across the curled fingers. The index has two independent
-    // hinges, so that it can unfold after the wrist has cleared the book.
-    oval(2,skin,9,0,0,17,11.8,9.7);
-    for(let i=0;i<3;i++){
-      oval(2,skin,20-i*1.4,1.8-i*5.35,1,9-i*.45,4.5,7.8);
-    }
-    oval(2,blush,13,5,6,11.2,4.9,5.1);
-    oval(2,skin,19.7,4.5,6.6,6.5,4.4,4.1);
-    lathe(3,skin,[[-5,0],[-3,4.8],[1,5.5],[12.8,4.65],[15,3.9],[17,0]]);
-    lathe(4,skin,[[-4,0],[-2,4],[1,4.7],[9,4.2],[12,3.6],[13.6,2.2],[14.2,0]]);
-    return {tex:-1,xyz:new Int16Array(xyz),col:new Uint8Array(col),ids:new Uint16Array(ids),
-      joints:new Uint8Array(joints),weights:new Uint8Array(weights)};
-  }
-  return {freeHand,geometry};
-})();
-if (typeof module!=='undefined') module.exports=LibrarySleeve;
 
 ;
 // A presentation shot for the shelf cutaway. The reader and the cabinet
@@ -857,7 +938,7 @@ if (typeof module!=='undefined') module.exports=LibrarySleeve;
 // shelf edge, even for the PC drawers (the actual aisle ends beside them).
 const LibraryPoint = ((R,D) => {
   const {sin,cos,max,atan2}=Math;
-  const {add,scale,rotate,rot,mul}=R;
+  const {add,scale,rotate}=R;
   const {mix,phase,clamp}=D;
   const pulse=(t,center,width)=>Math.exp(-(((t-center)/width)**2));
   const right=yaw=>[cos(yaw),0,-sin(yaw)];
@@ -941,23 +1022,21 @@ const LibraryPoint = ((R,D) => {
       nearEar:.282*flick(.343)+.097*flick(1.087),
       farEar:.082*flick(.436)+.224*flick(1.191),
       smile:nearby?0:f(1.376,1.481)*(1-f(1.6,1.742)),
-      elbow:f(.135,.694), fore:f(.248,.771), hand:f(.31,.829),
-      base:f(.465,.786), tip:f(.539,.838), arc:sin(Math.PI*f(.17,.76)),
+      sweep:f(.135,.694),
       reach, level
     };
     for (const key in g) {
       const gaze=['look','tilt','nod','nearEar','farEar'].includes(key);
-      const late=['tip','hand','tail','hair'].includes(key);
+      const late=key==='tail'||key==='hair';
       if (previous) {
+        // Let a partly open hand finish turning as the mark changes rows.
+        // Matching the faster torso blend can snap the index across the book.
         const blend=key==='smile'?phase(time,0,.133)
+          :key==='reach'?phase(time,0,.55)
           :gaze?phase(time,.062,.307):late?phase(time,.09,.52):phase(time,.046,.425);
         g[key]=mix(previous.state[key],g[key],blend);
       }
-      if (key!=='level') {
-        const close=key==='tip'||key==='base';
-        const drawBack=key==='hand'||key==='fore';
-        g[key]*=1-(close?phase(release,0,.55):drawBack?phase(release,.02,.91):release);
-      }
+      if(key!=='level')g[key]*=1-release;
     }
     return g;
   }
@@ -992,51 +1071,6 @@ const LibraryPoint = ((R,D) => {
     return face;
   }
 
-  function arm(pose,g,goal,cam,aspect) {
-    const yaw=cam.yaw, atlas=pose.get('Atlas');
-    const base=rot(0,yaw);
-    const shoulder=add(atlas.p,rotate(atlas.q,[.046,-.016,-.001]));
-    const root=add(shoulder,rotate(base,[.009*g.elbow,.008*g.reach,.020*g.elbow]));
-    const m=D.projection(cam,aspect);
-    // In the camera's vertical plane, compensate for pitch and for the
-    // hand's depth. The pointing axis is solved again at the first knuckle.
-    const angleFrom=p=>{
-      const [u,v]=project(m,add(p,[0,.005,0]));
-      return atan2((goal[1]-v)/cos(cam.pitch),(goal[0]-u)*aspect);
-    };
-    const atan=angleFrom(root);
-    // Start in book space. Unwind the shoulder as the hand clears the spine.
-    let offset=mul(R.inverse(base),atlas.q);
-    if(offset[3]<0)offset=offset.map(n=>-n);
-    const local=(a,e,t)=>{
-      const q=R.norm(offset.map((n,i)=>mix(n,i===3?1:0,t)));
-      return mul(mul(base,q),rot(0,mix(a[0],e[0],t),mix(a[1],e[1],t)));
-    };
-    const bearing=atan*.48-.32;
-    const upper=local([-.772,-1.134],[-.405-.49*g.bend,bearing],g.elbow);
-    const elbow=add(root,rotate(upper,[.072,0,0]));
-    const angle=angleFrom(elbow);
-    const lower=local([-2.47,-.38],[-.156-.44*g.bend,angle+.024-.34*clamp(angle)],g.fore);
-    const wrist=add(elbow,rotate(lower,[.070,0,0]));
-    const aim=angleFrom(wrist);
-    const palm=local([-2.602,.099-.36*g.arc],[0,aim-.118],g.hand);
-    const knuckle=add(wrist,rotate(palm,[.018,.007,0]));
-    const direction=angleFrom(knuckle);
-    const index=mul(base,rot(0,mix(-2.6,0,g.hand),
-      mix(-1.21-.35*g.arc,direction,g.base)));
-    const distal=add(knuckle,rotate(index,[.013,0,0]));
-    const tip=mul(index,rot(0,0,-1.6*(1-g.tip)));
-    const finger=add(distal,rotate(tip,[.0142,0,0]));
-    const palette=new Float32Array(5*12);
-    for(const [i,[p,q]] of [[root,upper],[elbow,lower],[wrist,palm],[knuckle,index],[distal,tip]].entries()){
-      const [x,y,z,w]=q;
-      palette.set([1-2*(y*y+z*z),2*(x*y-z*w),2*(x*z+y*w),p[0],
-        2*(x*y+z*w),1-2*(x*x+z*z),2*(y*z-x*w),p[1],
-        2*(x*z-y*w),2*(y*z+x*w),1-2*(x*x+y*y),p[2]],i*12);
-    }
-    return {palette,root,elbow,wrist,knuckle,distal,finger};
-  }
-
   function point(target,plan,camera,aspect,time,options={}) {
     const {directory,previous,release=0,from,spread=1}=options;
     const layout=stage(target,camera,aspect,directory);
@@ -1045,20 +1079,18 @@ const LibraryPoint = ((R,D) => {
     const nearby=!!previous && Math.abs(target.row-previous.row)===1;
     const cue={time,t:previous ? time+.33 : time,previous,release,nearby};
     const state=channels(target.point[1],layout.elevation,cue);
-    const pose=plan.sample(options.walkTime??plan.end,state);
-    pose.face=attention(pose,layout,aspect,cue);
-    const goal=layout.goal;
+    const goal=layout.goal.slice();
     if(previous){
       const turn=phase(time,.06,.51);
       goal[0]=mix(previous.goal[0],goal[0],turn);
       goal[1]=mix(previous.goal[1],goal[1],turn);
     }
-    const hand=arm(pose,state,goal,cam,aspect);
-    const origin=project(D.projection(cam,aspect),add(hand.finger,[0,.005,0]));
     const beam=phase(time,previous?.47:.79,previous?.77:1.11);
     const spark=pulse(time,previous?.77:1.11,.127);
-    pose.point={state,goal,camera:cam,origin,hand,beam,spark,spread,
-      row:target.row,face:pose.face,glow:options.glow??1};
+    const point={state,goal,camera:cam,beam,spark,spread,row:target.row,glow:options.glow??1};
+    const pose=plan.sample(options.walkTime??plan.end,point,aspect);
+    pose.face=attention(pose,layout,aspect,cue);
+    point.face=pose.face;
     return pose;
   }
 
@@ -1280,7 +1312,7 @@ const LibraryOrbit=(D=>{
 if(typeof module!=='undefined')module.exports=LibraryOrbit;
 
 ;
-// Shared WebGL 1/2 renderer for the baked v05 room and the skinned v12 reader.
+// Shared WebGL 1/2 renderer for the baked v05 room and the skinned v13 reader.
 // All room vertices are in world space. The gold frame uses the row's own basis.
 const LibraryRoomRenderer = (() => {
 'use strict';
@@ -1343,6 +1375,9 @@ function create(canvas, source, redraw) {
   if (!gl) throw new Error('WebGL unavailable');
   const uintIndices = webgl2 || gl.getExtension('OES_element_index_uint');
 
+  // v13 carries 46 joints, but no single draw uses more than 27.
+  // Keep the room vertex shader small even when the reader is disabled.
+  const localBones=27;
   const vertexSource = [
     webgl2 ? '#version 300 es' : '',
     webgl2 ? 'in vec3 position; in vec4 color; out mediump vec3 linearColor;' :
@@ -1352,7 +1387,7 @@ function create(canvas, source, redraw) {
     'uniform float lift;',
     webgl2 ? 'out mediump vec3 world;' : 'varying mediump vec3 world;',
     'uniform mat4 camera; uniform mediump int kind; uniform vec4 placement;',
-    'uniform vec4 pose['+(LibraryRig.bones.length*3)+'];',
+    'uniform vec4 pose['+(localBones*3)+'];',
     'vec3 joint(float i, vec4 p){',
     '  int k=int(i)*3;',
     '  return vec3(dot(pose[k],p), dot(pose[k+1],p), dot(pose[k+2],p));',
@@ -1590,7 +1625,7 @@ function create(canvas, source, redraw) {
   gl.clearColor(0,0,0,0);
   if (gl.getError() !== gl.NO_ERROR) throw new Error('Room buffers unavailable');
 
-  // The v12 skin material is expensive compared with the room shader.
+  // The v13 skin material is expensive compared with the room shader.
   // Compile it only for an enabled guide and run it only on the face.
   let disposed=false;
   async function faceMaterial(data) {
@@ -1695,7 +1730,7 @@ function create(canvas, source, redraw) {
 
   async function loadReader() {
     const data=source.mini();
-    if(data.version!==12)throw Error('Expected Luna v12');
+    if(data.version!==13)throw Error('Expected Luna v13');
     const material=await faceMaterial(data);
     function upload(data,target=gl.ARRAY_BUFFER) {
       const buffer=gl.createBuffer();
@@ -1764,32 +1799,41 @@ function create(canvas, source, redraw) {
       gl.enableVertexAttribArray(position);
       gl.enableVertexAttribArray(color);
     }
-    const pieces=[...data.blocks.filter(b=>b!==head),LibrarySleeve.geometry()].map(block=>{
-      const arm=block.ids instanceof Uint16Array;
-      const read=value=>arm?value:decodeBase64(value);
-      const raw=read(block.ids);
-      const vertices=read(block.xyz);
+    const pieces=data.blocks.filter(b=>b!==head).map(block=>{
+      const raw=decodeBase64(block.ids);
       const indices=new Uint16Array(raw.buffer,raw.byteOffset,raw.byteLength/2);
-      const free=arm?null:LibrarySleeve.freeHand(indices,vertices.byteLength/6,block.name);
+      const joints=decodeBase64(block.joints);
+      const slots=[],lookup=new Int16Array(256).fill(-1);
+      for(let i=0;i<joints.length;i++){
+        const id=joints[i];
+        if(id>=LibraryRig.bones.length)throw Error('Bad joint in '+block.name);
+        if(lookup[id]===-1){
+          lookup[id]=slots.length;
+          slots.push(id*12);
+        }
+        joints[i]=lookup[id];
+      }
+      if(slots.length>localBones)throw Error('Skin palette too large for '+block.name);
       return {
-        position:upload(vertices),color:upload(read(block.col)),
-        joints:upload(read(block.joints)),weights:upload(read(block.weights)),
-        delta:block.delta&&upload(read(block.delta)),
-        arm,indices:upload(indices,gl.ELEMENT_ARRAY_BUFFER),size:indices.length,
-        free:free&&upload(free,gl.ELEMENT_ARRAY_BUFFER),freeSize:free?.length
+        position:upload(decodeBase64(block.xyz)),color:upload(decodeBase64(block.col)),
+        joints:upload(joints),weights:upload(decodeBase64(block.weights)),
+        delta:block.delta&&upload(decodeBase64(block.delta)),
+        indices:upload(indices,gl.ELEMENT_ARRAY_BUFFER),size:indices.length,
+        slots,skin:new Float32Array(slots.length*12)
       };
     });
     function draw(pose,projection,alpha) {
-      gl.uniform4fv(palette,pose.palette);
       gl.uniform4f(paint,1,1,1,alpha);
       gl.uniform1i(mode,1);
       const flutter=.058*Math.sin(4*pose.time)+.088*(pose.jog||0)*Math.sin(15*pose.time);
       gl.uniform1f(lift,LibraryRig.clamp(.23+flutter+.35*pose.face.warmth+2.9*pose.hop));
       for(const piece of pieces){
-        if(piece.arm){
-          if(!pose.point)continue;
-          gl.uniform4fv(palette,pose.point.hand.palette);
+        const {skin,slots}=piece;
+        for(let i=0;i<slots.length;i++){
+          const first=slots[i];
+          for(let k=0;k<12;k++)skin[12*i+k]=pose.palette[first+k];
         }
+        gl.uniform4fv(palette,skin);
         attribute(jointAttr,piece.joints,4,gl.UNSIGNED_BYTE);
         attribute(weightAttr,piece.weights,4,gl.UNSIGNED_BYTE,true);
         attribute(position,piece.position,3,gl.SHORT);
@@ -1799,9 +1843,8 @@ function create(canvas, source, redraw) {
           gl.disableVertexAttribArray(morph);
           gl.vertexAttrib3f(morph,0,0,0);
         }
-        const released=pose.point && piece.free;
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,released || piece.indices);
-        gl.drawElements(gl.TRIANGLES,released ? piece.freeSize : piece.size,gl.UNSIGNED_SHORT,0);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,piece.indices);
+        gl.drawElements(gl.TRIANGLES,piece.size,gl.UNSIGNED_SHORT,0);
       }
       gl.uniform1i(mode,0);
       gl.disableVertexAttribArray(jointAttr);
