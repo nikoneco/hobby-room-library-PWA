@@ -76,7 +76,8 @@ function directory(host, asset, fallback, groups = []) {
     group = pin && groups.find(g => g.key === pin.dataset.mapGroup);
     const nextTarget = targets.get(pin);
     const from = !quiet() && nextTarget && presence() && last?.pose;
-    target = from ? D.redirect(nextTarget, from.center, targets.values()) : nextTarget;
+    target = from ? D.redirect(nextTarget, from.center, targets.values(),
+      {key:last.target?.key,yaw:last.camera.yaw}) : nextTarget;
     plan = target && presence() ? LibraryMotion.plan(target.path, target.yaw, .225, from?.yaw) : null;
     start = (quiet() || !target || (from && target===nextTarget)) ? undefined : null;
     setView(Boolean(target),.78);
@@ -119,7 +120,7 @@ function directory(host, asset, fallback, groups = []) {
       const from = blend.from;
       const next = camera;
       camera = D.tween(from.camera,next,t);
-      if (from.target && from.target!==target && from.camera.cut>0) {
+      if (from.target && from.target!==target && from.camera.cut>0 && !target?.adjacent) {
         // Keep the old cutaway until the rest of the room is visible again.
         // Otherwise choosing a distant shelf makes the old one vanish instantly.
         const reveal = D.phase(t,0,.5);

@@ -1521,7 +1521,7 @@
 
 ;// Small Pages entry point. The GAS UI can keep using the original flat map.
 (() => {
-  const files = {"shelves":"./assets/room/shelves.e129822e08.bin","librarian":"./assets/room/librarian.b3b7157646.bin","code":"./assets/js/room-guide.1aab1af2b2.js"};
+  const files = {"shelves":"./assets/room/shelves.e129822e08.bin","librarian":"./assets/room/librarian.b3b7157646.bin","code":"./assets/js/room-guide.14b55cc447.js"};
   const sessions = new Map();
   const asset = {
     room: () => room,

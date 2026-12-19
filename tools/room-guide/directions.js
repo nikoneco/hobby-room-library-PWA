@@ -5,6 +5,7 @@ const LibraryDirections = (() => {
   const ease = t => t * t * t * (t * (6 * t - 15) + 10);
   const phase = (t, from, to) => ease(clamp((t - from) / (to - from)));
   const rad = Math.PI / 180;
+  const neighbors = {2:'3',3:'2',5:'6',6:'5',7:'8',8:'7'};
   const heading = { 1: -9, 2: 79, 3: 78, 4: -13, 5: -78, 6: -79, 7: -8, 8: 10, PC横: -13 };
   // The island hides the east aisle from the entrance. Look down the correct
   // aisle first, then descend onto the bookcase's front, never its back.
@@ -64,7 +65,7 @@ const LibraryDirections = (() => {
   // Join aisle waypoints on the same side of a bookcase. The longest
   // connector is shorter than the island is wide. Keep the authored paths
   // from the entrance intact for the book-detail performance.
-  function redirect(target, from, destinations) {
+  function redirect(target, from, destinations, departure) {
     const nodes = new Map();
     function node(p) {
       const key = p.join(',');
@@ -101,7 +102,9 @@ const LibraryDirections = (() => {
     if (!Number.isFinite(end.cost) || end.cost<.01) return target;
     const path=[];
     for (let u=end; u; u=u.prev) path.unshift(u.p);
-    return {...target,...route(path)};
+    const leg=route(path);
+    const adjacent=leg.distance<.4 && !!departure?.key && neighbors[target.key]===departure.key;
+    return {...target,...leg,departure,adjacent};
   }
 
   function along(target, progress) {
@@ -165,18 +168,36 @@ const LibraryDirections = (() => {
     const pose=plan.sample(time);
     const [x,,z]=pose.center;
     const room=view(target,'room',aspect);
-    const approach=phase(time,.10,plan.walkEnd*.83);
-    const aerial=tween(origin,room,approach);
-    const follow=phase(time,.19,Math.min(1.7,plan.walkEnd*.64));
-    aerial.x=x*.79*follow;
-    aerial.z=z*.79*follow;
-    aerial.y=mix(aerial.y,.53,follow);
-    aerial.span=mix(aerial.span,Math.max(2.68,2.26/aspect),follow);
+    // A change of destination starts from the current aisle. The directory
+    // blends in from the last rendered frame, including a mid-stride turn.
+    const {departure,adjacent}=target;
+    const approach=phase(time,.08,Math.min(departure ? 4.7 : 2.55,plan.walkEnd*.74));
+    const local=departure ? 1-phase(target.distance,.42,1.55) : 0;
+    // Look past the PC rack from its open side on a return from shelf 1.
+    const eastYaw=target.key==='PC横' ? -.68 : .48;
+    const startYaw=departure ? mix(departure.yaw,eastYaw,phase(target.path[0][0],-.06,.51)) : origin.yaw;
+    const aerial=tween({...origin,yaw:startYaw},room,approach);
+    aerial.yaw=mix(aerial.yaw,target.yaw,local);
+    // The camera follows the route, never the individual footfalls. Look
+    // through a bend by averaging positions a little ahead of the reader.
+    const follow=departure ? 1 : phase(time,.056,Math.min(1.8,plan.walkEnd*.72));
+    const s=plan.path.length*pose.progress;
+    const behind=plan.path.point(s-.16), ahead=plan.path.point(s+.21), far=plan.path.point(s+.44);
+    const aim=(v,i)=>.13*behind[i]+.35*v+.34*ahead[i]+.18*far[i];
+    aerial.x=mix(aerial.x,aim(x,0),follow);
+    aerial.z=mix(aerial.z,aim(z,2),follow);
+    aerial.y=mix(aerial.y,.407,follow);
+    // Rise gently to see over the workstation as the path enters the
+    // east aisle. Keep a lower three-quarter view on the open floor.
+    const pitch=.352+.45*phase(aim(x,0),-.65,.61);
+    aerial.pitch=mix(aerial.pitch,adjacent ? .34 : pitch,follow);
+    const span=Math.max(1.88-.39*local,(1.4-.22*local)/aspect);
+    aerial.span=Math.exp(mix(Math.log(aerial.span),Math.log(span),follow));
     const close={x,y:.391,z,yaw:target.yaw,pitch:.26,
       span:Math.max(1.092,.848/aspect),cut:1};
-    const move=phase(time,plan.walkEnd-1.14,plan.turnEnd-.03);
+    const move=phase(time,Math.max(.16,plan.walkEnd-1.39),plan.turnEnd-.047);
     const guided=tween(aerial,close,move);
-    guided.cut=phase(time,plan.walkEnd-1.08,plan.walkEnd+.10);
+    guided.cut=adjacent ? 1 : phase(time,Math.max(.096,plan.walkEnd-1.46),plan.walkEnd+.025);
     const from=plan.land+.39;
     const actor=1-phase(time,from,from+.59);
     const shelf=tween(guided,view(target,'shelf',aspect),phase(time,from,from+.95));
@@ -197,6 +218,6 @@ const LibraryDirections = (() => {
       -centerX*u, -centerY*v, 0, 1
     ]);
   }
-  return { locate, redirect, along, view, mapOverview, tween, flight, performance, projection, phase, ease, clamp, mix };
+  return { locate, redirect, neighbors, along, view, mapOverview, tween, flight, performance, projection, phase, ease, clamp, mix };
 })();
 if (typeof module !== 'undefined') module.exports = LibraryDirections;

@@ -163,14 +163,70 @@ const LibraryMotion = (R => {
     };
     return {length,point,direction};
   }
+  // Lay down alternating footprints in metres before assigning any times.
+  // Long open stretches invite a trot. Braking begins before the bend so
+  // the inside foot can take a shorter step, even on rerouted journeys.
+  function gait(path,repeat,begin) {
+    const L=path.length;
+    const distance=repeat ? soft(1.15,2.03,L) : soft(2.15,2.65,L);
+    function bend(s) {
+      const ahead=path.direction(s+.29), now=path.direction(s+.047);
+      return soft(.24,1.22,abs(ahead-now)+abs(now-path.direction(s-.151)));
+    }
+    function jog(s) {
+      return distance*phase(.112,.678,s)*phase(.142,.785,L-s)*(1-.87*bend(s));
+    }
+    // Integrate the reciprocal step length. Redistribute the remainder
+    // across all steps so the last one lands on the exact shelf mark.
+    const N=ceil(L/.018), beats=[0];
+    for(let i=0;i<N;i++){
+      const s=(i+.5)*L/N;
+      beats.push(beats[i]+(L/N)/(.157+.039*jog(s)-.018*bend(s)));
+    }
+    const count=max(2,round(beats[N])), stops=[0];
+    for(let i=1,j=1;i<count;i++){
+      const at=i*beats[N]/count;
+      while(beats[j]<at)j++;
+      stops.push((j-1+(at-beats[j-1])/(beats[j]-beats[j-1]))*L/N);
+    }
+    stops.push(L);
+    const times=[begin], lengths=[], speeds=stops.map(jog);
+    for(let i=0;i<=count;i++){
+      const s=stops[i], stride=((stops[i+1]??L)-(stops[i-1]??0))*.5;
+      const brisk=speeds[i];
+      const seconds=max(.17,.243-.073*brisk+.012*bend(s),stride/1.107);
+      lengths.push(seconds);
+      times.push(times[i]+seconds);
+    }
+
+    // Match cadence on both sides of every beat. Quadratic weights blend
+    // adjacent footfalls under the pelvis without moving the planted foot.
+    function at(t) {
+      let i=0;
+      while(i<count && t>=times[i+1])i++;
+      const dt=lengths[i],u=clamp((t-times[i])/dt);
+      const enter=2*dt/(dt+(lengths[i-1]??dt));
+      const leave=2*dt/(dt+(lengths[i+1]??dt));
+      const k=u+u*(1-u)*((enter-1)*(1-u)-(leave-1)*u);
+      // Spread the change of posture over the same footfalls as the
+      // change in speed. A sharp corner must not jerk the book forward.
+      const blend=values=>values[i]+.5*((values[i+1]??values[i])-values[i])*k*k
+        +.5*((values[i-1]??values[i])-values[i])*(1-k)**2;
+      return {u:i+k,s:blend(stops),jog:blend(speeds)};
+    }
+    return {count,times,stops,at,speeds};
+  }
+
   const demo=[[-1.10,0,.40],[-.64,0,.38],[-.29,0,.26],[0,0,0]];
   function plan(points=demo, facing=0, gaze=.085, initialYaw) {
     const path=pathFor(points),L=path.length;
-    const count=max(3,round(L/.162)),stride=L/count;
     const entry=path.direction(0);
     const pivot=initialYaw===undefined ? 0 : angle(initialYaw,entry);
     const pivots=abs(pivot)>.04 ? ceil(abs(pivot)/.79)+1 : 0;
-    const step=.265, begin=.22+.15*pivots, walkEnd=begin+(count+1)*step;
+    const begin=.18+.15*pivots;
+    const pace=gait(path,initialYaw!==undefined,begin);
+    const {count,times,stops}=pace;
+    const step=times[1]-begin, walkEnd=times.at(-1);
     const incoming=path.direction(L),delta=angle(incoming,facing);
     const turnCount=max(2,ceil(abs(delta)/.76)+1);
     const turnTime=.165*turnCount+.09,turnEnd=walkEnd+turnTime;
@@ -188,10 +244,14 @@ const LibraryMotion = (R => {
       list.push({t:.045+i*.15,dt:.147,from:list.at(-1)?.to||startFoot(f),to:at(0,yaw,f),size:.42,pivot:true});
     }
     for(let n=0;n<=count;n++){
-      const f=(n%2?-1:1)*first,s=min(L,(n+1)*stride);
+      const f=(n%2?-1:1)*first,s=stops[n+1]??L;
       const list=feet[f];
-      list.push({t:begin+n*step,dt:step*.93,from:list.at(-1)?.to||startFoot(f),
-        to:at(s,path.direction(s),f),size:n===0||n===count?.74:1});
+      // At a walk both shoes share the floor briefly. During a trot the
+      // trailing shoe pushes off just before the leading shoe touches down.
+      const dt=times[n+1]-times[n], jog=pace.speeds[n];
+      list.push({t:times[n]+dt*(.018-.136*jog),dt:dt*(.913+.309*jog),jog,
+        from:list.at(-1)?.to||startFoot(f),to:at(s,path.direction(s),f),
+        size:n===0||n===count?.74:1});
     }
     for(let i=0;i<turnCount;i++){
       const f=(i%2?-1:1)*(delta>0?1:-1), list=feet[f];
@@ -209,12 +269,15 @@ const LibraryMotion = (R => {
         to=move.to;
         if(t>=move.t+move.dt)continue;
         const u=(t-move.t)/move.dt;
-        const k=phase(.035,.96,u),bow=sin(PI*u)**2;
+        const run=move.jog||0;
+        const k=mix(phase(.026,.957,u),soft(.018,.982,u),.5+.42*run);
+        const bow=sin(PI*u)**2;
         const yaw=mix(move.from.yaw,to.yaw,k);
         const outside=f*(move.pivot?.011:.0055)*bow;
         to={pos:add(lerp(move.from.pos,to.pos,k),turn([outside,0,0],yaw)),yaw};
-        pitch=move.size*(.365*pulse(u,.26,.20)-.155*pulse(u,.776,.158))*soft(0,.12,u)*soft(1,.94,u);
-        height=.036*move.size*sin(PI*clamp((u-.073)/.846))**2;
+        pitch=move.size*((.365+.255*run)*pulse(u,.25,.195)-.155*pulse(u,.786,.156))
+          *soft(0,.125,u)*soft(1,.93,u);
+        height=(.032+.023*run)*move.size*sin(PI*clamp((u-.04)/.921))**2;
         roll=f*.038*bow;
         support=false;break;
       }
@@ -236,8 +299,7 @@ const LibraryMotion = (R => {
     }
 
     function body(t) {
-      const u=clamp((t-begin)/step,0,count+1);
-      const s=stride*(u<1?.5*u*u:u>count?count-.5*(count+1-u)**2:u-.5);
+      const {u,s,jog}=pace.at(t);
       const w=soft(0,.85,u)*soft(count+1,count+.15,u);
       const wave=PI*u, sway=first*cos(wave),load=first*sin(wave);
       const beat=.5-.5*cos(2*wave);
@@ -258,20 +320,25 @@ const LibraryMotion = (R => {
       const settle=pulse(landTime,.52,.11);
       const crouch=prep+.97*squat;
       const carry=sin(2*PI*t*.61)*.0017;
-      const weight=-load*w*.0105 + .006*swivel*sin(PI*turnCount*tf)*Math.sign(delta);
-      const dy=.0102*beat*w-.004*(w+swivel)+.004*swivel*sin(turnCount*PI*tf)**2+
+      const prepare=phase(begin-.16,begin+.01,t)*(1-phase(begin+.01,begin+.134,t));
+      const weight=-load*w*(.012-.004*jog)-first*.009*prepare+
+        .006*swivel*sin(PI*turnCount*tf)*Math.sign(delta);
+      // Stay lower at full stride so the leading knee is still flexed
+      // when its heel lands, including the long outside step at a bend.
+      const bounce=mix(.0102*beat-.0055,.001-.021*beat,jog);
+      const dy=bounce*w-.006*prepare-.004*swivel+.004*swivel*sin(turnCount*PI*tf)**2+
         hop-.027*crouch+.0055*rise-.002*settle+carry;
-      const pitch=.058*w+.145*crouch-.095*up+.027*swivel;
-      const hipTurn=.081*sway*w;
-      const bank=.035*w*load-.053*corner;
-      const nod=.037*w*sin(wave*2-.68)+.13*prep-.062*up+.155*pulse(landTime,.145,.10)-.044*rise;
+      const pitch=.055*w+.155*jog+.052*prepare+.145*crouch-.095*up+.027*swivel;
+      const hipTurn=(.081+.036*jog)*sway*w;
+      const bank=.035*w*load-(.064+.045*jog)*corner;
+      const nod=.028*w*sin(wave*2-.68)+.046*jog+.13*prep-.062*up+.155*pulse(landTime,.145,.10)-.044*rise;
       const invitation=soft(turnEnd-.35,turnEnd+.105,t);
       const tilt=.105*pulse(t,apex+.051,.195)+.078*phase(land+.15,land+.61,t);
       const headPitch=-.106+( .106-gaze)*invitation+nod;
       const headYaw=y+look-.045*sway*w+.035*sin(PI*tf)*Math.sign(delta);
-      const chestYaw=y+look*.43-.082*sway*w;
+      const chestYaw=y+look*.43-(.082+.045*jog)*sway*w;
       const headRoll=.037*load*w-.092*look+tilt+.018*sin(t*3);
-      return {s,y,w,weight,dy,hop,up,crouch,rise,beat,load,sway,wave,pitch,bank,swivel,
+      return {s,y,w,jog,weight,dy,hop,up,crouch,rise,beat,load,sway,wave,pitch,bank,swivel,
         pos:path.point(s),hipYaw:y+hipTurn,chestYaw,headYaw,headRoll,headPitch};
     }
 
@@ -296,8 +363,8 @@ const LibraryMotion = (R => {
       const tail=spring('tail',tw,1.98,.73);
       const side=spring('side',-dx*.47-.023*velocity+.015*b.load*b.w,2.4,.63);
       const hem=spring('hem',b.hipYaw,2.41,.64);
-      const flow=spring('flow',.064*b.w+.016*abs(velocity)-.137*vertical,2.61,.67);
-      const flap=spring('flap',-.12*vertical+.063*b.crouch,3.4,.53);
+      const flow=spring('flow',.064*b.w+.204*b.jog+.016*abs(velocity)-.137*vertical,2.61,.67);
+      const flap=spring('flap',-.12*vertical+.063*b.crouch+.074*b.jog,3.4,.53);
       const drag=spring('drag',-.032*velocity-.41*dx,3.22,.66);
       tracks.push({tw,tail,side,flow,hem,flap,drag,
         follow:spring('follow',side,2.9,.62),
@@ -356,9 +423,11 @@ const LibraryMotion = (R => {
       r.worldAt('Chest',rot(b.pitch,b.chestYaw,b.bank));
       r.worldAt('Gaze',rot(b.headPitch,b.headYaw,b.headRoll));
       const lift=.007*b.crouch+.006*b.up-.0027*b.w*sin(2*b.wave-.5);
+      // Tuck the atlas in as she gathers speed, steadying it on the rise.
       const hug=gesture?.hug || 0;
-      r.set('Atlas',rot(-.072*b.up-.02*b.crouch-.054*hug,.025*b.w*b.load+.08*hug,.046*b.up-.063*hug),
-        [-.002*hug,lift+.006*hug,b.crouch*.005-.003*hug]);
+      const tuck=b.jog*(.87+.13*b.beat);
+      r.set('Atlas',rot(-.072*b.up-.02*b.crouch-.054*hug-.119*tuck,.025*b.w*b.load+.08*hug,.046*b.up-.063*hug-.074*tuck),
+        [-.002*hug,lift+.006*hug+.011*tuck,b.crouch*.005-.003*hug-.004*tuck]);
       const limbs=[];
       for(const f of [-1,1]){
         const suffix=f>0?'.L':'.R',footprint=foot(t,f);
@@ -378,7 +447,7 @@ const LibraryMotion = (R => {
         limbs.push(footprint);
         const twitch=.125*pulse(t,land+.254+f*.033,.068)-.056*pulse(t,land+.35,.086);
         const perk=gesture ? (f>0 ? gesture.nearEar : gesture.farEar) : 0;
-        r.set('Ear'+suffix,rot(h.ear-.057*b.crouch+.54*perk,-f*.23*perk,
+        r.set('Ear'+suffix,rot(h.ear-.057*b.crouch+.54*perk-.104*b.jog,-f*.23*perk,
           f*(perk-twitch-.058*b.up+.09*b.crouch)));
         // Sweep the left lock behind the lifted sleeve. Let both locks
         // hang down as the head bows towards the bottom shelf.
@@ -398,7 +467,7 @@ const LibraryMotion = (R => {
           trailing*.16,h.follow*.53+f*(.026*b.swivel+.105*h.tip)));
       }
       r.set('Skirt',rot(.02*b.w,clamp(h.hem-b.hipYaw,-.26,.26),h.drag*.29));
-      const swish=.055*b.w*sin(b.wave-.78);
+      const swish=(.055*b.w+.042*b.jog)*sin(b.wave-.78);
       const flare=h.flap*.86+.058*b.swivel+.032*b.w;
       r.set('Hem.Front',rot(-flare-.079*b.beat*b.w,0,h.drag*.41+swish*.37));
       r.set('Hem.Back',rot(flare+.026*b.w,0,h.drag*.47-swish*.47));
@@ -409,10 +478,12 @@ const LibraryMotion = (R => {
       const blink=(c,hold=0)=>phase(c-.071,c,t)*(1-phase(c+hold,c+hold+.104,t));
       const joy=max(blink(apex-.079,.18),gesture?.smile || 0);
       const eyes=max(blink(walkEnd+.06),joy,walkEnd>3?blink(1.48):0,walkEnd>5?blink(3.84):0);
-      return {...r,feet:limbs,time:t,center:b.pos,yaw:b.y,progress:b.s/L,hop:b.hop,eyes,joy,face:travelFace(t,b)};
+      return {...r,feet:limbs,time:t,center:b.pos,yaw:b.y,progress:b.s/L,jog:b.jog,hop:b.hop,eyes,joy,face:travelFace(t,b)};
     }
+    const trot=pace.speeds.findIndex(j=>j>.55);
     return {sample,path,walkEnd,turnEnd,takeoff,apex,land,end,delta,count,turnCount,step,begin,
-      marks:[['出発',0],['小走り',begin+step],['振り向き',walkEnd],['踏み切り',takeoff-.12],['ジャンプ',apex],['着地',land+.086],['余韻',end]]};
+      marks:[['出発',0],trot<0?['歩行',begin+step]:['小走り',times[trot]],
+        ['振り向き',walkEnd],['踏み切り',takeoff-.12],['ジャンプ',apex],['着地',land+.086],['余韻',end]]};
   }
   return {plan,pathFor,phase};
 })(typeof module!=='undefined'?require('./rig'):LibraryRig);
@@ -426,6 +497,7 @@ const LibraryDirections = (() => {
   const ease = t => t * t * t * (t * (6 * t - 15) + 10);
   const phase = (t, from, to) => ease(clamp((t - from) / (to - from)));
   const rad = Math.PI / 180;
+  const neighbors = {2:'3',3:'2',5:'6',6:'5',7:'8',8:'7'};
   const heading = { 1: -9, 2: 79, 3: 78, 4: -13, 5: -78, 6: -79, 7: -8, 8: 10, PC横: -13 };
   // The island hides the east aisle from the entrance. Look down the correct
   // aisle first, then descend onto the bookcase's front, never its back.
@@ -485,7 +557,7 @@ const LibraryDirections = (() => {
   // Join aisle waypoints on the same side of a bookcase. The longest
   // connector is shorter than the island is wide. Keep the authored paths
   // from the entrance intact for the book-detail performance.
-  function redirect(target, from, destinations) {
+  function redirect(target, from, destinations, departure) {
     const nodes = new Map();
     function node(p) {
       const key = p.join(',');
@@ -522,7 +594,9 @@ const LibraryDirections = (() => {
     if (!Number.isFinite(end.cost) || end.cost<.01) return target;
     const path=[];
     for (let u=end; u; u=u.prev) path.unshift(u.p);
-    return {...target,...route(path)};
+    const leg=route(path);
+    const adjacent=leg.distance<.4 && !!departure?.key && neighbors[target.key]===departure.key;
+    return {...target,...leg,departure,adjacent};
   }
 
   function along(target, progress) {
@@ -586,18 +660,36 @@ const LibraryDirections = (() => {
     const pose=plan.sample(time);
     const [x,,z]=pose.center;
     const room=view(target,'room',aspect);
-    const approach=phase(time,.10,plan.walkEnd*.83);
-    const aerial=tween(origin,room,approach);
-    const follow=phase(time,.19,Math.min(1.7,plan.walkEnd*.64));
-    aerial.x=x*.79*follow;
-    aerial.z=z*.79*follow;
-    aerial.y=mix(aerial.y,.53,follow);
-    aerial.span=mix(aerial.span,Math.max(2.68,2.26/aspect),follow);
+    // A change of destination starts from the current aisle. The directory
+    // blends in from the last rendered frame, including a mid-stride turn.
+    const {departure,adjacent}=target;
+    const approach=phase(time,.08,Math.min(departure ? 4.7 : 2.55,plan.walkEnd*.74));
+    const local=departure ? 1-phase(target.distance,.42,1.55) : 0;
+    // Look past the PC rack from its open side on a return from shelf 1.
+    const eastYaw=target.key==='PC横' ? -.68 : .48;
+    const startYaw=departure ? mix(departure.yaw,eastYaw,phase(target.path[0][0],-.06,.51)) : origin.yaw;
+    const aerial=tween({...origin,yaw:startYaw},room,approach);
+    aerial.yaw=mix(aerial.yaw,target.yaw,local);
+    // The camera follows the route, never the individual footfalls. Look
+    // through a bend by averaging positions a little ahead of the reader.
+    const follow=departure ? 1 : phase(time,.056,Math.min(1.8,plan.walkEnd*.72));
+    const s=plan.path.length*pose.progress;
+    const behind=plan.path.point(s-.16), ahead=plan.path.point(s+.21), far=plan.path.point(s+.44);
+    const aim=(v,i)=>.13*behind[i]+.35*v+.34*ahead[i]+.18*far[i];
+    aerial.x=mix(aerial.x,aim(x,0),follow);
+    aerial.z=mix(aerial.z,aim(z,2),follow);
+    aerial.y=mix(aerial.y,.407,follow);
+    // Rise gently to see over the workstation as the path enters the
+    // east aisle. Keep a lower three-quarter view on the open floor.
+    const pitch=.352+.45*phase(aim(x,0),-.65,.61);
+    aerial.pitch=mix(aerial.pitch,adjacent ? .34 : pitch,follow);
+    const span=Math.max(1.88-.39*local,(1.4-.22*local)/aspect);
+    aerial.span=Math.exp(mix(Math.log(aerial.span),Math.log(span),follow));
     const close={x,y:.391,z,yaw:target.yaw,pitch:.26,
       span:Math.max(1.092,.848/aspect),cut:1};
-    const move=phase(time,plan.walkEnd-1.14,plan.turnEnd-.03);
+    const move=phase(time,Math.max(.16,plan.walkEnd-1.39),plan.turnEnd-.047);
     const guided=tween(aerial,close,move);
-    guided.cut=phase(time,plan.walkEnd-1.08,plan.walkEnd+.10);
+    guided.cut=adjacent ? 1 : phase(time,Math.max(.096,plan.walkEnd-1.46),plan.walkEnd+.025);
     const from=plan.land+.39;
     const actor=1-phase(time,from,from+.59);
     const shelf=tween(guided,view(target,'shelf',aspect),phase(time,from,from+.95));
@@ -618,7 +710,7 @@ const LibraryDirections = (() => {
       -centerX*u, -centerY*v, 0, 1
     ]);
   }
-  return { locate, redirect, along, view, mapOverview, tween, flight, performance, projection, phase, ease, clamp, mix };
+  return { locate, redirect, neighbors, along, view, mapOverview, tween, flight, performance, projection, phase, ease, clamp, mix };
 })();
 if (typeof module !== 'undefined') module.exports = LibraryDirections;
 
@@ -1043,6 +1135,8 @@ function create(canvas, source, redraw) {
     webgl2 ? 'in mediump vec2 st;' : 'varying mediump vec2 st;',
     webgl2 ? 'in mediump vec3 linearColor; out vec4 pixel;' : 'varying mediump vec3 linearColor;',
     'uniform mediump vec3 expression;',
+    'uniform vec4 aisle;',
+    'uniform vec2 depthFade;',
     webgl2 ? 'in mediump vec3 skin;' : 'varying mediump vec3 skin;',
     webgl2 ? 'vec3 paintAt(vec2 v){return texture(pigment,v).rgb;}' :
       'vec3 paintAt(vec2 v){return texture2D(pigment,v).rgb;}',
@@ -1169,6 +1263,14 @@ function create(canvas, source, redraw) {
     '    srgb=expression.x*expression.z>0. ? blink(tex) : srgb*tex;',
     '  }',
     '  vec4 value = kind==3 ? paint : vec4(srgb*paint.rgb, paint.a);',
+    // Fade the part of a lamp, chair or shelf that crosses in front of
+    // the guide. Keep objects behind her and the rest of the room intact.
+    '  if(kind==0 && depthFade.y>0.) {',
+    '    vec2 d=abs(gl_FragCoord.xy-aisle.xy)*aisle.w;',
+    '    d.y=max(0.,d.y-aisle.z);',
+    '    float front=smoothstep(-.006,.013,depthFade.x-gl_FragCoord.z);',
+    '    value.a*=1.-depthFade.y*front*(1.-smoothstep(.196,.418,length(d)));',
+    '  }',
     webgl2 ? '  pixel = value;' : '  gl_FragColor = value;',
     '}',
   ].join('\n');
@@ -1249,6 +1351,8 @@ function create(canvas, source, redraw) {
   const palette = gl.getUniformLocation(program,'pose[0]');
   const expression = gl.getUniformLocation(program,'expression');
   const focus = gl.getUniformLocation(program,'focus');
+  const aisle = gl.getUniformLocation(program,'aisle');
+  const depthFade = gl.getUniformLocation(program,'depthFade');
   const placement = gl.getUniformLocation(program, 'placement');
   const ornaments = gl.createBuffer();
   // Keep the backing store stable. Resizing an active WebGL surface can leave
@@ -1372,9 +1476,9 @@ function create(canvas, source, redraw) {
 
   // Draw only the nearest surface when fading a group of opaque objects.
   // Otherwise the many overlapping book pages would remain almost opaque.
-  function opacity(alpha, fn) {
+  function opacity(alpha, fn, partial=false) {
     if (alpha <= .001) return;
-    if (alpha < .999) {
+    if (alpha < .999 || partial) {
       gl.colorMask(false,false,false,false);
       fn();
       gl.colorMask(true,true,true,true);
@@ -1516,18 +1620,18 @@ function create(canvas, source, redraw) {
     const {clientWidth:w,clientHeight:h}=canvas;
     if(!w||!h)return;
     gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
-    gl.uniformMatrix4fv(matrix,false,D.projection(camera,w/h));
+    const projection=D.projection(camera,w/h);
+    gl.uniformMatrix4fv(matrix,false,projection);
     gl.uniform1i(mode,0);
     const cut=camera.cut;
     const side = Math.sin(camera.yaw);
-    const neighbors = {2:'3',3:'2',5:'6',6:'5',7:'8',8:'7'};
     const fade=[], east=[];
     const surroundings=1-light*D.mix(.28,.59,cut);
     for(const item of items){
       if(item.part==='cabinet'||item.part==='tool_board') continue;
       if(item.part==='wall_east'){east.push(item);continue;}
       if(!target || item.part==='desk'||item.part==='decor'||item.shelf &&
-         item.shelf!==target.key && item.shelf!==neighbors[target.key]){
+         item.shelf!==target.key && item.shelf!==D.neighbors[target.key]){
         fade.push(item);
         continue;
       }
@@ -1597,10 +1701,18 @@ function create(canvas, source, redraw) {
     gl.uniform1i(mode,0);
     // A partially transparent desk must not write an opaque silhouette
     // into the depth buffer before the guide behind it is drawn.
+    const moving=!!(guideVisible && pose && !point && visibility>.001 && cut<.999);
+    if (moving) {
+      const at=i=>.5*(1+x*projection[i]+.365*projection[i+4]+z*projection[i+8]+projection[i+12]);
+      const width=gl.drawingBufferWidth,height=gl.drawingBufferHeight;
+      gl.uniform4f(aisle,at(0)*width,at(1)*height,.194*Math.cos(camera.pitch),camera.span/height);
+      gl.uniform2f(depthFade,at(2),.948*visibility);
+    }
     opacity(1-cut,()=>{
       gl.uniform4f(paint,1,1,1,1-cut);
       for(const item of fade) mesh(item);
-    });
+    },moving);
+    if(moving)gl.uniform2f(depthFade,0,0);
   }
   function portrait(camera,pose){
     if (gl.isContextLost())throw new Error('WebGL context lost');
@@ -2158,7 +2270,8 @@ function directory(host, asset, fallback, groups = []) {
     group = pin && groups.find(g => g.key === pin.dataset.mapGroup);
     const nextTarget = targets.get(pin);
     const from = !quiet() && nextTarget && presence() && last?.pose;
-    target = from ? D.redirect(nextTarget, from.center, targets.values()) : nextTarget;
+    target = from ? D.redirect(nextTarget, from.center, targets.values(),
+      {key:last.target?.key,yaw:last.camera.yaw}) : nextTarget;
     plan = target && presence() ? LibraryMotion.plan(target.path, target.yaw, .225, from?.yaw) : null;
     start = (quiet() || !target || (from && target===nextTarget)) ? undefined : null;
     setView(Boolean(target),.78);
@@ -2201,7 +2314,7 @@ function directory(host, asset, fallback, groups = []) {
       const from = blend.from;
       const next = camera;
       camera = D.tween(from.camera,next,t);
-      if (from.target && from.target!==target && from.camera.cut>0) {
+      if (from.target && from.target!==target && from.camera.cut>0 && !target?.adjacent) {
         // Keep the old cutaway until the rest of the room is visible again.
         // Otherwise choosing a distant shelf makes the old one vanish instantly.
         const reveal = D.phase(t,0,.5);

@@ -93,6 +93,8 @@ function create(canvas, source, redraw) {
     webgl2 ? 'in mediump vec2 st;' : 'varying mediump vec2 st;',
     webgl2 ? 'in mediump vec3 linearColor; out vec4 pixel;' : 'varying mediump vec3 linearColor;',
     'uniform mediump vec3 expression;',
+    'uniform vec4 aisle;',
+    'uniform vec2 depthFade;',
     webgl2 ? 'in mediump vec3 skin;' : 'varying mediump vec3 skin;',
     webgl2 ? 'vec3 paintAt(vec2 v){return texture(pigment,v).rgb;}' :
       'vec3 paintAt(vec2 v){return texture2D(pigment,v).rgb;}',
@@ -219,6 +221,14 @@ function create(canvas, source, redraw) {
     '    srgb=expression.x*expression.z>0. ? blink(tex) : srgb*tex;',
     '  }',
     '  vec4 value = kind==3 ? paint : vec4(srgb*paint.rgb, paint.a);',
+    // Fade the part of a lamp, chair or shelf that crosses in front of
+    // the guide. Keep objects behind her and the rest of the room intact.
+    '  if(kind==0 && depthFade.y>0.) {',
+    '    vec2 d=abs(gl_FragCoord.xy-aisle.xy)*aisle.w;',
+    '    d.y=max(0.,d.y-aisle.z);',
+    '    float front=smoothstep(-.006,.013,depthFade.x-gl_FragCoord.z);',
+    '    value.a*=1.-depthFade.y*front*(1.-smoothstep(.196,.418,length(d)));',
+    '  }',
     webgl2 ? '  pixel = value;' : '  gl_FragColor = value;',
     '}',
   ].join('\n');
@@ -299,6 +309,8 @@ function create(canvas, source, redraw) {
   const palette = gl.getUniformLocation(program,'pose[0]');
   const expression = gl.getUniformLocation(program,'expression');
   const focus = gl.getUniformLocation(program,'focus');
+  const aisle = gl.getUniformLocation(program,'aisle');
+  const depthFade = gl.getUniformLocation(program,'depthFade');
   const placement = gl.getUniformLocation(program, 'placement');
   const ornaments = gl.createBuffer();
   // Keep the backing store stable. Resizing an active WebGL surface can leave
@@ -422,9 +434,9 @@ function create(canvas, source, redraw) {
 
   // Draw only the nearest surface when fading a group of opaque objects.
   // Otherwise the many overlapping book pages would remain almost opaque.
-  function opacity(alpha, fn) {
+  function opacity(alpha, fn, partial=false) {
     if (alpha <= .001) return;
-    if (alpha < .999) {
+    if (alpha < .999 || partial) {
       gl.colorMask(false,false,false,false);
       fn();
       gl.colorMask(true,true,true,true);
@@ -566,18 +578,18 @@ function create(canvas, source, redraw) {
     const {clientWidth:w,clientHeight:h}=canvas;
     if(!w||!h)return;
     gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
-    gl.uniformMatrix4fv(matrix,false,D.projection(camera,w/h));
+    const projection=D.projection(camera,w/h);
+    gl.uniformMatrix4fv(matrix,false,projection);
     gl.uniform1i(mode,0);
     const cut=camera.cut;
     const side = Math.sin(camera.yaw);
-    const neighbors = {2:'3',3:'2',5:'6',6:'5',7:'8',8:'7'};
     const fade=[], east=[];
     const surroundings=1-light*D.mix(.28,.59,cut);
     for(const item of items){
       if(item.part==='cabinet'||item.part==='tool_board') continue;
       if(item.part==='wall_east'){east.push(item);continue;}
       if(!target || item.part==='desk'||item.part==='decor'||item.shelf &&
-         item.shelf!==target.key && item.shelf!==neighbors[target.key]){
+         item.shelf!==target.key && item.shelf!==D.neighbors[target.key]){
         fade.push(item);
         continue;
       }
@@ -647,10 +659,18 @@ function create(canvas, source, redraw) {
     gl.uniform1i(mode,0);
     // A partially transparent desk must not write an opaque silhouette
     // into the depth buffer before the guide behind it is drawn.
+    const moving=!!(guideVisible && pose && !point && visibility>.001 && cut<.999);
+    if (moving) {
+      const at=i=>.5*(1+x*projection[i]+.365*projection[i+4]+z*projection[i+8]+projection[i+12]);
+      const width=gl.drawingBufferWidth,height=gl.drawingBufferHeight;
+      gl.uniform4f(aisle,at(0)*width,at(1)*height,.194*Math.cos(camera.pitch),camera.span/height);
+      gl.uniform2f(depthFade,at(2),.948*visibility);
+    }
     opacity(1-cut,()=>{
       gl.uniform4f(paint,1,1,1,1-cut);
       for(const item of fade) mesh(item);
-    });
+    },moving);
+    if(moving)gl.uniform2f(depthFade,0,0);
   }
   function portrait(camera,pose){
     if (gl.isContextLost())throw new Error('WebGL context lost');

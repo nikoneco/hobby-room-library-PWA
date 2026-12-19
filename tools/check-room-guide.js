@@ -393,6 +393,7 @@ checkLevelDirectory();
   assert.equal(opened[4].liftSource,buttons[2]);
 }
 require('./room-guide/check-motion');
+require('./room-guide/check-pace');
 require('./room-guide/check-pointing');
 require('./room-guide/check-gaze');
 console.log('room guide checks ok: shelf-to-shelf routes, retargeting, motion, cleanup, fallback and ID navigation');
