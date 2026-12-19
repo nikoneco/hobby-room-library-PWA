@@ -2903,7 +2903,8 @@ body.sandbox-redesign #searchContainer.shrink .button-group > button {
 }
 .series-box {
   position: relative;
-  width: min(98%, calc(var(--tile-cover-height, 210px) * var(--case-ratio)));
+  /* Scale every set to the widest case in the same grid, even in narrow columns. */
+  width: min(calc(98% * var(--case-fit)), calc(var(--tile-cover-height, 210px) * var(--case-ratio)));
   aspect-ratio: var(--case-ratio);
   isolation: isolate;
 }
@@ -2922,8 +2923,9 @@ body.sandbox-redesign #searchContainer.shrink .button-group > button {
 }
 .series-box-top {
   inset: 0 0 auto;
-  height: 14.5%;
-  clip-path: polygon(0 57%, calc(100% - var(--case-face)) 0, 100% 41%, var(--case-face) 100%);
+  height: 14.12%;
+  clip-path: polygon(0 58.333%, calc(100% - var(--case-face)) calc(58.333% - var(--case-rise)),
+    100% calc(100% - var(--case-rise)), var(--case-face) 100%);
   background-image: linear-gradient(124deg, #fff4, #fff1 75%);
 }
 .series-box-front {

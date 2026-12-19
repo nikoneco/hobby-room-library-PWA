@@ -2016,15 +2016,23 @@ function createSeriesBox_(img, title, ownedCount) {
   const colors = ['#263458', '#593854', '#55303a', '#144639', '#51412a', '#144663', '#833c27'];
   let hash = 0;
   for (const letter of title) hash = (Math.imul(hash, 31) + letter.codePointAt(0)) >>> 0;
-  const spines = Math.max(2, Math.min(15, Math.floor(ownedCount) || 2));
-  const depth = 52 + spines * 4;
+  // Each volume adds the same projected width. Long sets show a sample of
+  // spines while the card and the volume picker keep the full inventory.
+  const maxSpines = 10;
+  const spineWidth = 11;
+  const spines = Math.max(2, Math.min(maxSpines, Math.floor(ownedCount) || 2));
+  const maxDepth = maxSpines * spineWidth;
+  const depth = spines * spineWidth;
   const width = 202 + depth;
   const stage = document.createElement('span');
   stage.className = 'series-box-stage';
   stage.style.setProperty('--case-cloth', colors[hash % colors.length]);
   stage.style.setProperty('--case-ratio', String(width / 340));
+  stage.style.setProperty('--case-fit', String(width / (202 + maxDepth)));
   stage.style.setProperty('--case-face', (202 / width * 100) + '%');
-  stage.style.setProperty('--case-skew', -Math.atan(28 / depth) + 'rad');
+  // The lid spans 48 units vertically: 20 for the front tilt and up to 28 for depth.
+  stage.style.setProperty('--case-rise', (28 / 48 * depth / maxDepth * 100) + '%');
+  stage.style.setProperty('--case-skew', -Math.atan(28 / maxDepth) + 'rad');
   stage.style.setProperty('--case-stripe', (100 / spines) + '%');
   stage.innerHTML = `
     <span class="series-box">
@@ -2052,12 +2060,11 @@ function createSeriesBox_(img, title, ownedCount) {
     canvas.height = 182;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    const step = depth / spines;
-    const slice = Math.min(cover.naturalWidth, cover.naturalHeight * step / canvas.height);
+    const slice = Math.min(cover.naturalWidth, cover.naturalHeight * spineWidth / canvas.height);
     for (let i = 0; i < spines; i++) {
       // Stagger the jacket samples so adjacent spines don't form a squeezed face.
       const x = (cover.naturalWidth - slice) * ((0.5 + i * 0.618) % 1);
-      ctx.drawImage(cover, x, 0, slice, cover.naturalHeight, i * step, 0, step + 0.5, canvas.height);
+      ctx.drawImage(cover, x, 0, slice, cover.naturalHeight, i * spineWidth, 0, spineWidth + 0.5, canvas.height);
     }
     side.appendChild(canvas);
   }

@@ -1174,15 +1174,27 @@ assertEqual(groupedSearchPresentation.entries[0].representativeBook.title, 'ãƒ•ã
     assertEqual(frame.children[0], cover, 'the box keeps the existing representative image');
     assertEqual(foil.textContent, title, 'foil lettering uses unparsed text');
     box.finishCover(cover, { label: 'Hanmoto600' });
-    assertEqual(draws.length, 15, 'spine decoration is bounded even for long series');
+    assertEqual(draws.length, 10, 'spine decoration is bounded even for long series');
     assert(draws.every(image => image === cover), 'spines sample only the displayed jacket');
     assertEqual(side.children.length, 1, 'the spine strip uses one canvas');
     box.finishCover(cover, { label: 'NO_IMAGE', detail: 'SensitiveHidden' });
     assertEqual(side.children.length, 0, 'hidden covers leave no spine artwork');
     box.finishCover(cover, { generated: true });
-    assertEqual(draws.length, 15, 'hidden and generated covers are never sampled');
-    sandbox.createSeriesBox_(cover, title, 2).finishCover(cover, { label: 'Manual' });
-    assertEqual(draws.length, 17, 'a two-volume series gets exactly two spines');
+    assertEqual(draws.length, 10, 'hidden and generated covers are never sampled');
+
+    // Test both the height-limited and narrow, width-limited tile layouts.
+    function spineSize(stage) {
+      const value = name => parseFloat(stage.style.getPropertyValue(name));
+      const fraction = (1 - value('--case-face') / 100) * value('--case-stripe') / 100;
+      return ['--case-ratio', '--case-fit'].map(name => (value(name) * fraction).toFixed(6));
+    }
+    for (const count of [2, 3, 5, 8, 9, 10, 11, 100]) {
+      const sample = sandbox.createSeriesBox_(cover, title, count);
+      const previous = draws.length;
+      sample.finishCover(cover, { label: 'Manual' });
+      assertEqual(draws.length - previous, Math.min(count, 10), 'only visible spines are drawn');
+      assertEqual(spineSize(sample.stage).join(','), spineSize(box.stage).join(','), 'constant spine thickness for ' + count + ' books');
+    }
   } finally {
     sandbox.document.createElement = originalCreateElement;
   }
