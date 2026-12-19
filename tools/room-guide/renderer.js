@@ -68,6 +68,7 @@ function create(canvas, source, redraw) {
     webgl2 ? 'in vec2 texCoord; out mediump vec2 st;' : 'attribute vec2 texCoord; varying mediump vec2 st;',
     webgl2 ? 'in vec4 joints, weights;' : 'attribute vec4 joints, weights;',
     webgl2 ? 'in vec3 lids; out mediump vec3 skin;' : 'attribute vec3 lids; varying mediump vec3 skin;',
+    webgl2 ? 'out mediump vec3 world;' : 'varying mediump vec3 world;',
     'uniform mat4 camera; uniform mediump int kind; uniform vec4 placement;',
     'uniform vec4 pose['+(LibraryRig.bones.length*3)+'];',
     'vec3 joint(float i, vec4 p){',
@@ -75,6 +76,12 @@ function create(canvas, source, redraw) {
     '  return vec3(dot(pose[k],p), dot(pose[k+1],p), dot(pose[k+2],p));',
     '}',
     'void main() {',
+    '  world = position;',
+    '  if(kind==4){',
+    '    gl_Position=camera*vec4(-1.137,1.5,-.285,1.);',
+    '    gl_Position.xy+=position.xy*placement.xy;',
+    '    return;',
+    '  }',
     '  st=texCoord; linearColor = color.rgb; skin=lids;',
     '  if(kind==1 || kind==2){',
     '    vec4 p=vec4(position/40000.0,1.0);',
@@ -95,6 +102,81 @@ function create(canvas, source, redraw) {
     'uniform mediump vec3 expression;',
     'uniform vec4 aisle;',
     'uniform vec2 depthFade;',
+    webgl2 ? 'in mediump vec3 world;' : 'varying mediump vec3 world;',
+    `
+    uniform vec4 ambient, sky, horizon, sun;
+    uniform float closeUp;
+
+    // The moon and stars are separate geometry directly on the inner pane.
+    // Replace the whole pane in daylight, retaining both frame and curtains.
+    vec3 windowView(vec3 base){
+      float h=clamp((world.y-.815)/1.2,0.,1.);
+      vec3 air=mix(horizon.rgb,sky.rgb,smoothstep(.14,1.12,h));
+      vec2 d=world.zy-vec2(.16+horizon.w*1.52,1.23+sun.w*.79);
+      float r=length(d);
+      vec3 solar=air+sun.rgb*(.36/(1.+36.*r*r));
+      solar=mix(solar,vec3(1.,.982,.83),1.-smoothstep(.106,.117,r));
+      vec3 stars=mix(air,base,smoothstep(.42,.81,base.g));
+      return mix(stars,solar,sky.w);
+    }
+
+    float pool(vec3 d){return 1./(1.+dot(d,d));}
+    vec3 roomLight(vec3 base){
+      vec3 p=world;
+      if(p.x>2.04 && p.x<2.064 && p.y>.814 && p.y<2.016 && p.z>-.691 && p.z<1.071)
+        return windowView(base);
+
+      // Project back to the only window, behind the PC. The higher midday
+      // sun shortens the patch of light. Its edges soften across the room.
+      float reach=max(0.,2.05-p.x);
+      vec2 pane=vec2(p.z-.19-reach*horizon.w,p.y+reach*sun.w-1.415);
+      float blur=.025+.039*reach;
+      float beam=(1.-smoothstep(.64-blur,.64+blur,abs(pane.x)))*
+                 (1.-smoothstep(.56-blur,.56+blur,abs(pane.y)));
+      // Soft penumbrae from the monitors, the nearer chair back and
+      // the island. Reuse the same ray as the pane, including at sunset.
+      if(beam>.001){
+        float z=pane.x+.19+.20*horizon.w;
+        float h=pane.y+1.415-.20*sun.w;
+        float pc=smoothstep(.05,.21,z)*(1.-smoothstep(.95,1.05,z))*
+                 (1.-smoothstep(1.33-blur,1.42+blur,h));
+        float chairZ=p.z-(.91-p.x)*horizon.w;
+        float chairY=p.y+(.91-p.x)*sun.w;
+        float chair=(1.-smoothstep(.13,.34,abs(chairZ-.55)))*
+                    (1.-smoothstep(.95,1.28,chairY))*smoothstep(.04,.24,.91-p.x);
+        float island=(1.-smoothstep(-.29,-.14,p.z+p.x*horizon.w))*
+                     (1.-smoothstep(-.62,-.44,p.x));
+        beam*=1.-.76*max(island,max(chair,pc*smoothstep(.18,.38,reach)));
+      }
+      float shade=smoothstep(-.62,-.14,p.z)*(1.-smoothstep(1.12,1.4,p.z));
+      float spill=shade*pool(vec3(.71*reach,.77*(p.y-1.24),p.z-.16));
+      // Brass floor lamp, and the cooler light from the monitor after dusk.
+      vec3 l=p-vec3(-1.137,1.50,-.285);
+      float bulb=pool(l*vec3(2.45,1.6,2.45));
+      float desk=pool((p-vec3(1.69,1.06,.59))*vec3(2.9,3.4,2.5));
+      float floorMask=1.-smoothstep(.02,.10,abs(p.y));
+      float poolLight=1.-smoothstep(.11,1.17,length(l.xz));
+      float daylight=sky.w;
+      vec3 tint=ambient.rgb;
+      vec3 sunlight=sun.rgb*(beam*(.18+.58*daylight)+spill*(.13+.28*daylight));
+      vec3 lamplight=vec3(1.,.54,.17)*ambient.w*(bulb*1.42+floorMask*poolLight*.91);
+      vec3 blue=vec3(.14,.64,1.)*(1.-daylight)*desk*.87;
+      // Warm bounce on the dark floor and cool shadows under the furniture.
+      vec3 glow=sunlight+lamplight+blue;
+      vec3 lit=base*tint;
+      lit+=(1.-lit)*glow*(.33*base+vec3(.16+.23*floorMask));
+      lit+=vec3(1.,.59,.18)*ambient.w*.24*bulb*bulb;
+      if(floorMask>.0){
+        float book=length(max(abs(p.xz-vec2(-.15,-.835))-vec2(.30,.625),0.));
+        float wall=min(p.z+1.43,2.05-p.x);
+        float contact=min(length(l.xz)-.13,min(wall,min(book,p.z+1.09+max(0.,p.x+1.15))));
+        lit*=1.-.30*floorMask*(1.-smoothstep(.0,.16,contact));
+        lit=mix(lit,base*tint,.72*smoothstep(.5,.85,base.r));
+      }
+      // Preserve spine contrast and paper colour as we approach a row.
+      return mix(lit,base*(.77+.23*tint)+.035*glow,closeUp);
+    }
+    `,
     webgl2 ? 'in mediump vec3 skin;' : 'varying mediump vec3 skin;',
     webgl2 ? 'vec3 paintAt(vec2 v){return texture(pigment,v).rgb;}' :
       'vec3 paintAt(vec2 v){return texture2D(pigment,v).rgb;}',
@@ -220,7 +302,12 @@ function create(canvas, source, redraw) {
     '    if(expression.z>0.) tex=expressionAt(tex);',
     '    srgb=expression.x*expression.z>0. ? blink(tex) : srgb*tex;',
     '  }',
+    '  if(kind==0)srgb=roomLight(srgb);',
     '  vec4 value = kind==3 ? paint : vec4(srgb*paint.rgb, paint.a);',
+    '  if(kind==4){',
+    '    float glow=max(0.,1.-length(world.xy));',
+    '    value=vec4(paint.rgb,paint.a*glow*glow*glow);',
+    '  }',
     // Fade the part of a lamp, chair or shelf that crosses in front of
     // the guide. Keep objects behind her and the rest of the room intact.
     '  if(kind==0 && depthFade.y>0.) {',
@@ -311,6 +398,20 @@ function create(canvas, source, redraw) {
   const focus = gl.getUniformLocation(program,'focus');
   const aisle = gl.getUniformLocation(program,'aisle');
   const depthFade = gl.getUniformLocation(program,'depthFade');
+  const closeUp = gl.getUniformLocation(program,'closeUp');
+  const lights = ['ambient','sky','horizon','sun'].map(key=>[key,gl.getUniformLocation(program,key)]);
+  let clockMinute,lighting;
+  function illuminate(cut) {
+    const now=new Date();
+    const minute=now.getHours()*60+now.getMinutes();
+    if(clockMinute!==minute){
+      lighting=LibraryLighting.sample(minute/60);
+      for(const [name,location] of lights)gl.uniform4fv(location,lighting[name]);
+      canvas.style.background=lighting.backdrop;
+      clockMinute=minute;
+    }
+    gl.uniform1f(closeUp,cut);
+  }
   const placement = gl.getUniformLocation(program, 'placement');
   const ornaments = gl.createBuffer();
   // Keep the backing store stable. Resizing an active WebGL surface can leave
@@ -582,12 +683,14 @@ function create(canvas, source, redraw) {
     gl.uniformMatrix4fv(matrix,false,projection);
     gl.uniform1i(mode,0);
     const cut=camera.cut;
+    illuminate(cut);
     const side = Math.sin(camera.yaw);
-    const fade=[], east=[];
+    const fade=[], east=[], north=[];
     const surroundings=1-light*D.mix(.28,.59,cut);
     for(const item of items){
       if(item.part==='cabinet'||item.part==='tool_board') continue;
       if(item.part==='wall_east'){east.push(item);continue;}
+      if(item.part==='wall_north'){north.push(item);continue;}
       if(!target || item.part==='desk'||item.part==='decor'||item.shelf &&
          item.shelf!==target.key && item.shelf!==D.neighbors[target.key]){
         fade.push(item);
@@ -600,6 +703,11 @@ function create(canvas, source, redraw) {
       mesh(item);
     }
     const wallAlpha=1-D.phase(side,-.28,.01);
+    const backAlpha=D.phase(Math.cos(camera.yaw),-.08,.26);
+    opacity(backAlpha,()=>{
+      gl.uniform4f(paint,surroundings,surroundings,surroundings,backAlpha);
+      for(const item of north) mesh(item);
+    });
     opacity(wallAlpha,()=>{
       gl.uniform4f(paint,surroundings,surroundings,surroundings,wallAlpha);
       for(const item of east) mesh(item);
@@ -671,6 +779,21 @@ function create(canvas, source, redraw) {
       for(const item of fade) mesh(item);
     },moving);
     if(moving)gl.uniform2f(depthFade,0,0);
+    // Small depth-tested, camera-facing halo around the brass floor lamp.
+    const halo=lighting.ambient[3]*(1-cut);
+    if(halo>.01){
+      gl.uniform1i(mode,4);
+      gl.uniform4f(placement,1.13*h/w/camera.span,1.13/camera.span,0,0);
+      gl.disableVertexAttribArray(color);
+      gl.depthMask(false);
+      gl.enable(gl.BLEND);
+      gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+      ink([-1,-1,0,1,-1,0,1,1,0,-1,-1,0,1,1,0,-1,1,0],[1,.56,.14],.84*halo);
+      gl.disable(gl.BLEND);
+      gl.depthMask(true);
+      gl.enableVertexAttribArray(color);
+      gl.uniform1i(mode,0);
+    }
   }
   function portrait(camera,pose){
     if (gl.isContextLost())throw new Error('WebGL context lost');

@@ -218,6 +218,48 @@ const LibraryDirections = (() => {
       -centerX*u, -centerY*v, 0, 1
     ]);
   }
-  return { locate, redirect, neighbors, along, view, mapOverview, tween, flight, performance, projection, phase, ease, clamp, mix };
+  // Project the numbered nameplates. At a grazing angle the tops of two
+  // shelves can coincide. Separate their hit areas in screen pixels only.
+  function mapPins(shelves,camera,w,h,buttonWidth){
+    const m=projection(camera,w/h);
+    const project=([x,y,z])=>({
+      u:(1+x*m[0]+y*m[4]+z*m[8]+m[12])*w/2,
+      v:(1-x*m[1]-y*m[5]-z*m[9]-m[13])*h/2
+    });
+    const points=shelves.map(t=>{
+      const pc=t.key==='PC横';
+      return project([t.point[0]-(pc?.095:0),t.shelf.size_mm[2]/1000+(pc?0:.06),
+        t.point[2]+({2:-.075,6:-.075,3:.08,5:.08}[t.key]||0)]);
+    });
+    const gap=Math.max(21,Math.min(.071*w,43))+1;
+    const pad=gap/2+2;
+    for(let pass=0;pass<6;pass++){
+      for(const p of points){
+        const corner=buttonWidth ? 1-phase(p.u,9+buttonWidth+pad,49+buttonWidth+pad) : 0;
+        p.v=Math.max(p.v,pad+49*corner);
+      }
+      let clear=true;
+      for(let i=1;i<points.length;i++)for(let j=0;j<i;j++){
+        const a=points[i],b=points[j];
+        const du=a.u-b.u,dv=a.v-b.v,len=Math.hypot(du,dv);
+        if(len>=gap-.01)continue;
+        clear=false;
+        const dx=len>0?(gap-len)*du/(2*len):gap/2;
+        const dy=len>0?(gap-len)*dv/(2*len):0;
+        a.u+=dx;a.v+=dy;b.u-=dx;b.v-=dy;
+      }
+      if(clear)break;
+    }
+    // Floor labels disappear behind the numbered shelves when seen from
+    // the back. They should never obscure a selectable pin.
+    function landmark(position){
+      const p=project(position);
+      const free=Math.min(...points.map(q=>Math.hypot(Math.max(0,Math.abs(q.u-p.u)-8),q.v-p.v)));
+      p.opacity=phase(free,gap/2+7,gap/2+16);
+      return p;
+    }
+    return {points,entrance:landmark([-1.52,.03,1.34]),cabinet:landmark([.175,.07,1.27])};
+  }
+  return { locate, redirect, neighbors, along, view, mapOverview, mapPins, tween, flight, performance, projection, phase, ease, clamp, mix };
 })();
 if (typeof module !== 'undefined') module.exports = LibraryDirections;

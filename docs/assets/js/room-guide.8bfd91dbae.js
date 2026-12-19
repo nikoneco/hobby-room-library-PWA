@@ -710,7 +710,49 @@ const LibraryDirections = (() => {
       -centerX*u, -centerY*v, 0, 1
     ]);
   }
-  return { locate, redirect, neighbors, along, view, mapOverview, tween, flight, performance, projection, phase, ease, clamp, mix };
+  // Project the numbered nameplates. At a grazing angle the tops of two
+  // shelves can coincide. Separate their hit areas in screen pixels only.
+  function mapPins(shelves,camera,w,h,buttonWidth){
+    const m=projection(camera,w/h);
+    const project=([x,y,z])=>({
+      u:(1+x*m[0]+y*m[4]+z*m[8]+m[12])*w/2,
+      v:(1-x*m[1]-y*m[5]-z*m[9]-m[13])*h/2
+    });
+    const points=shelves.map(t=>{
+      const pc=t.key==='PC横';
+      return project([t.point[0]-(pc?.095:0),t.shelf.size_mm[2]/1000+(pc?0:.06),
+        t.point[2]+({2:-.075,6:-.075,3:.08,5:.08}[t.key]||0)]);
+    });
+    const gap=Math.max(21,Math.min(.071*w,43))+1;
+    const pad=gap/2+2;
+    for(let pass=0;pass<6;pass++){
+      for(const p of points){
+        const corner=buttonWidth ? 1-phase(p.u,9+buttonWidth+pad,49+buttonWidth+pad) : 0;
+        p.v=Math.max(p.v,pad+49*corner);
+      }
+      let clear=true;
+      for(let i=1;i<points.length;i++)for(let j=0;j<i;j++){
+        const a=points[i],b=points[j];
+        const du=a.u-b.u,dv=a.v-b.v,len=Math.hypot(du,dv);
+        if(len>=gap-.01)continue;
+        clear=false;
+        const dx=len>0?(gap-len)*du/(2*len):gap/2;
+        const dy=len>0?(gap-len)*dv/(2*len):0;
+        a.u+=dx;a.v+=dy;b.u-=dx;b.v-=dy;
+      }
+      if(clear)break;
+    }
+    // Floor labels disappear behind the numbered shelves when seen from
+    // the back. They should never obscure a selectable pin.
+    function landmark(position){
+      const p=project(position);
+      const free=Math.min(...points.map(q=>Math.hypot(Math.max(0,Math.abs(q.u-p.u)-8),q.v-p.v)));
+      p.opacity=phase(free,gap/2+7,gap/2+16);
+      return p;
+    }
+    return {points,entrance:landmark([-1.52,.03,1.34]),cabinet:landmark([.175,.07,1.27])};
+  }
+  return { locate, redirect, neighbors, along, view, mapOverview, mapPins, tween, flight, performance, projection, phase, ease, clamp, mix };
 })();
 if (typeof module !== 'undefined') module.exports = LibraryDirections;
 
@@ -1040,6 +1082,203 @@ const LibraryPoint = ((R,D) => {
 if(typeof module!=='undefined')module.exports=LibraryPoint;
 
 ;
+// Colours are in display space, like the room's baked vertex colours after
+// conversion. The window and floor lamp are anchored in v05 model coordinates.
+const LibraryLighting = (() => {
+  // Local hour, ambient, sky, horizon, direct light, slope, drift, sun, lamp.
+  // Only the sky changes at twilight. The indoor light is already coming on.
+  const keys=[
+    [4.5, '969ed8','0b1644','364c8b','192969',.46, .00,0,1],
+    [5.8, 'c2bddb','665990','f9a58a','ed8161',.40,-.13,.42,.73],
+    [7.5, 'fff2e1','72badc','ffe4ae','ffe1a2',.49,-.15,1,.12],
+    [12.5,'f2fbff','489ada','c4f3ff','b3ecff',.88, .01,1,.02],
+    [15,  'fff5e6','59a2da','ffe6be','ffe0ac',.73, .08,1,.06],
+    [17.75,'ffbfaa','91588a','ffb356','ff883e',.46, .2,1,.61],
+    [18.6,'c3a9d2','352d69','fa8277','d65c58',.40,.16,.43,.94],
+    [19.6,'9faee4','10245c','4a70a4','233878',.43,.03,0,1],
+    [22,  '969ed8','0b1644','364c8b','192969',.46, .00,0,1]
+  ];
+  for(const key of keys)for(let i=1;i<=4;i++){
+    key[i]=key[i].match(/../g).map(v=>parseInt(v,16)/255);
+  }
+
+  function sample(hour) {
+    const i=keys.findIndex(k=>hour<=k[0]);
+    const end=keys[Math.max(0,i)],start=keys[Math.max(0,i-1)];
+    const t=i<=0?0:(hour-start[0])/(end[0]-start[0]);
+    const f=t*t*(3-2*t);
+    const mix=(x,y)=>x+f*(y-x);
+    const rgb=k=>start[k].map((x,j)=>mix(x,end[k][j]));
+    const [ambient,sky,horizon,sun]=[1,2,3,4].map(rgb);
+    const [slope,drift,day,lamp]=[5,6,7,8].map(k=>mix(start[k],end[k]));
+    const css=values=>'rgb('+values.map(x=>Math.round(x*255)).join(',')+')';
+    const rim=css(horizon.map((x,j)=>x*.29+sky[j]*.23+.054));
+    const edge=css(sky.map((x,j)=>x*.18+.032));
+    return {ambient:[...ambient,lamp],sky:[...sky,day],horizon:[...horizon,drift],sun:[...sun,slope],
+      backdrop:'radial-gradient(ellipse at 64% 24%, '+rim+', '+edge+' 93%)'};
+  }
+
+  // A stationary view only needs a redraw on a minute boundary. No frames
+  // run in a closed or background tab, including after a PWA is suspended.
+  function watch(refresh) {
+    let timer;
+    function arm(){
+      clearTimeout(timer);
+      if(!document.hidden)timer=setTimeout(update,60000-Date.now()%60000);
+    }
+    function update(){
+      arm();
+      if(!document.hidden)refresh();
+    }
+    arm();
+    document.addEventListener('visibilitychange',update);
+    window.addEventListener('pageshow',update);
+    return ()=>{
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange',update);
+      window.removeEventListener('pageshow',update);
+    };
+  }
+  return {sample,watch};
+})();
+if(typeof module!=='undefined')module.exports=LibraryLighting;
+
+;
+// Only the overview can be rotated. Leave taps to the existing map buttons
+// and vertical gestures to the page, including in the bottom sheet on phones.
+const LibraryOrbit=(D=>{
+  const wrap=a=>Math.atan2(Math.sin(a),Math.cos(a));
+  function turn(camera,offset,aspect){
+    if(!offset)return camera;
+    const yaw=camera.yaw+offset;
+    // Enclose the upright book and its covers even when seen diagonally.
+    const x=Math.abs(Math.sin(yaw)),z=Math.abs(Math.cos(yaw));
+    const depth=Math.max(2.18*x+1.55*z,2.65*x+.69*z);
+    const height=2*depth*Math.sin(camera.pitch)+2.73*Math.cos(camera.pitch)+.16;
+    const margin=D.phase(Math.abs(wrap(offset)),0,.67);
+    const span=Math.max(camera.span,height,5.52/aspect);
+    return {...camera,yaw,span:camera.span+margin*(span-camera.span)};
+  }
+
+  function create(stage,schedule,quiet){
+    const reset=document.createElement('button');
+    reset.type='button';
+    reset.className='room-rotation-reset';
+    reset.title='最初の向きに戻す';
+    reset.setAttribute('aria-label',reset.title);
+    reset.innerHTML='<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 5v6h6M4.3 10.8A8 8 0 1 1 6 17.4"/><path d="m12 8 2.6 7L12 13.7 9.4 15Z" fill="currentColor" stroke-width=".8"/></svg>';
+    reset.hidden=true;
+    stage.append(reset);
+    const controller=new AbortController();
+    const on=(node,name,fn,capture=false)=>node.addEventListener(name,fn,{signal:controller.signal,capture});
+    let enabled=false,offset=0,drag,anim=0,blockClick=false;
+    function brake(){
+      cancelAnimationFrame(anim);
+      anim=0;
+    }
+    function stop(){
+      brake();
+      drag=null;
+      stage.classList.remove('room-rotating');
+    }
+    function change(a){
+      offset=wrap(a);
+      reset.hidden=!enabled||Math.abs(offset)<.015;
+      schedule();
+    }
+    function enable(value){
+      if(enabled===value)return;
+      enabled=value;
+      stage.classList.toggle('room-can-rotate',value);
+      if(value){
+        stage.tabIndex=0;
+        stage.setAttribute('aria-description','左右にスワイプ、または左右の矢印キーで回転。Homeキーで最初の向きに戻ります。');
+      }else{
+        stop();
+        stage.removeAttribute('tabindex');
+        stage.removeAttribute('aria-description');
+      }
+      reset.hidden=!enabled||Math.abs(offset)<.015;
+    }
+    function animate(angle,duration,progress){
+      const start=performance.now(),from=offset;
+      function tick(now){
+        const t=quiet()?1:Math.min(1,Math.max(0,(now-start)/duration));
+        change(from+angle*progress(t));
+        anim=t<1?requestAnimationFrame(tick):0;
+      }
+      anim=requestAnimationFrame(tick);
+    }
+    function restore(){
+      stop();
+      if(document.activeElement===reset)stage.focus({preventScroll:true});
+      if(quiet())change(0);
+      else animate(-offset,440,D.ease);
+    }
+    on(reset,'click',restore);
+    on(stage,'keydown',e=>{
+      if(!enabled||e.target!==stage||e.altKey||e.ctrlKey||e.metaKey)return;
+      if(e.key==='Home')restore();
+      else if(e.key==='ArrowLeft'||e.key==='ArrowRight'){
+        stop();
+        change(offset+(e.key==='ArrowLeft'?1:-1)*Math.PI/12);
+      }else return;
+      e.preventDefault();
+    });
+    on(stage,'pointerdown',e=>{
+      blockClick=false;
+      if(!enabled)return;
+      stop();
+      if(!e.isPrimary||e.button!==0||e.target.closest('button:not(.room-map-shelf)'))return;
+      drag={id:e.pointerId,x:e.clientX,y:e.clientY,lastX:e.clientX,time:e.timeStamp,
+        angle:offset,scale:3.8/Math.max(1,stage.clientWidth),speed:0};
+    },true);
+    on(window,'pointermove',e=>{
+      if(!drag||e.pointerId!==drag.id)return;
+      const dx=e.clientX-drag.x,dy=e.clientY-drag.y;
+      if(!drag.started){
+        if(Math.max(Math.abs(dx),Math.abs(dy))<7)return;
+        if(Math.abs(dy)>=Math.abs(dx)){stop();return;}
+        drag.started=blockClick=true;
+        if(!stage.hasPointerCapture(e.pointerId)){
+          // Synthetic pointers and pointers released outside the window
+          // may no longer be eligible for capture.
+          try{stage.setPointerCapture(e.pointerId);}catch{}
+        }
+        stage.classList.add('room-rotating');
+      }
+      const dt=e.timeStamp-drag.time;
+      if(dt>0){
+        drag.speed=.35*drag.speed-.65*(e.clientX-drag.lastX)*drag.scale/dt;
+        drag.lastX=e.clientX;
+        drag.time=e.timeStamp;
+      }
+      change(drag.angle-dx*drag.scale);
+    });
+    on(window,'pointerup',e=>{
+      if(!drag||e.pointerId!==drag.id)return;
+      const {started,time,speed}=drag;
+      stop();
+      if(!started||quiet()||e.timeStamp-time>85||Math.abs(speed)<.00035)return;
+      animate(Math.max(-.58,Math.min(.58,speed*98)),320,t=>1-(1-t)**3);
+    });
+    on(window,'pointercancel',e=>{if(e.pointerId===drag?.id)stop();});
+    on(stage,'click',e=>{
+      if(!blockClick||(!e.detail&&!e.pointerType))return;
+      blockClick=false;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    },true);
+    on(window,'blur',stop);
+    on(document,'visibilitychange',stop);
+    return {enable,stop,camera:(cam,aspect)=>turn(cam,offset,aspect),
+      close(){enable(false);controller.abort();reset.remove();}};
+  }
+  return {create,turn};
+})(typeof module!=='undefined'?require('./directions'):LibraryDirections);
+if(typeof module!=='undefined')module.exports=LibraryOrbit;
+
+;
 // Shared WebGL 1/2 renderer for the baked v05 room and the skinned v04 reader.
 // All room vertices are in world space. The gold frame uses the row's own basis.
 const LibraryRoomRenderer = (() => {
@@ -1110,6 +1349,7 @@ function create(canvas, source, redraw) {
     webgl2 ? 'in vec2 texCoord; out mediump vec2 st;' : 'attribute vec2 texCoord; varying mediump vec2 st;',
     webgl2 ? 'in vec4 joints, weights;' : 'attribute vec4 joints, weights;',
     webgl2 ? 'in vec3 lids; out mediump vec3 skin;' : 'attribute vec3 lids; varying mediump vec3 skin;',
+    webgl2 ? 'out mediump vec3 world;' : 'varying mediump vec3 world;',
     'uniform mat4 camera; uniform mediump int kind; uniform vec4 placement;',
     'uniform vec4 pose['+(LibraryRig.bones.length*3)+'];',
     'vec3 joint(float i, vec4 p){',
@@ -1117,6 +1357,12 @@ function create(canvas, source, redraw) {
     '  return vec3(dot(pose[k],p), dot(pose[k+1],p), dot(pose[k+2],p));',
     '}',
     'void main() {',
+    '  world = position;',
+    '  if(kind==4){',
+    '    gl_Position=camera*vec4(-1.137,1.5,-.285,1.);',
+    '    gl_Position.xy+=position.xy*placement.xy;',
+    '    return;',
+    '  }',
     '  st=texCoord; linearColor = color.rgb; skin=lids;',
     '  if(kind==1 || kind==2){',
     '    vec4 p=vec4(position/40000.0,1.0);',
@@ -1137,6 +1383,81 @@ function create(canvas, source, redraw) {
     'uniform mediump vec3 expression;',
     'uniform vec4 aisle;',
     'uniform vec2 depthFade;',
+    webgl2 ? 'in mediump vec3 world;' : 'varying mediump vec3 world;',
+    `
+    uniform vec4 ambient, sky, horizon, sun;
+    uniform float closeUp;
+
+    // The moon and stars are separate geometry directly on the inner pane.
+    // Replace the whole pane in daylight, retaining both frame and curtains.
+    vec3 windowView(vec3 base){
+      float h=clamp((world.y-.815)/1.2,0.,1.);
+      vec3 air=mix(horizon.rgb,sky.rgb,smoothstep(.14,1.12,h));
+      vec2 d=world.zy-vec2(.16+horizon.w*1.52,1.23+sun.w*.79);
+      float r=length(d);
+      vec3 solar=air+sun.rgb*(.36/(1.+36.*r*r));
+      solar=mix(solar,vec3(1.,.982,.83),1.-smoothstep(.106,.117,r));
+      vec3 stars=mix(air,base,smoothstep(.42,.81,base.g));
+      return mix(stars,solar,sky.w);
+    }
+
+    float pool(vec3 d){return 1./(1.+dot(d,d));}
+    vec3 roomLight(vec3 base){
+      vec3 p=world;
+      if(p.x>2.04 && p.x<2.064 && p.y>.814 && p.y<2.016 && p.z>-.691 && p.z<1.071)
+        return windowView(base);
+
+      // Project back to the only window, behind the PC. The higher midday
+      // sun shortens the patch of light. Its edges soften across the room.
+      float reach=max(0.,2.05-p.x);
+      vec2 pane=vec2(p.z-.19-reach*horizon.w,p.y+reach*sun.w-1.415);
+      float blur=.025+.039*reach;
+      float beam=(1.-smoothstep(.64-blur,.64+blur,abs(pane.x)))*
+                 (1.-smoothstep(.56-blur,.56+blur,abs(pane.y)));
+      // Soft penumbrae from the monitors, the nearer chair back and
+      // the island. Reuse the same ray as the pane, including at sunset.
+      if(beam>.001){
+        float z=pane.x+.19+.20*horizon.w;
+        float h=pane.y+1.415-.20*sun.w;
+        float pc=smoothstep(.05,.21,z)*(1.-smoothstep(.95,1.05,z))*
+                 (1.-smoothstep(1.33-blur,1.42+blur,h));
+        float chairZ=p.z-(.91-p.x)*horizon.w;
+        float chairY=p.y+(.91-p.x)*sun.w;
+        float chair=(1.-smoothstep(.13,.34,abs(chairZ-.55)))*
+                    (1.-smoothstep(.95,1.28,chairY))*smoothstep(.04,.24,.91-p.x);
+        float island=(1.-smoothstep(-.29,-.14,p.z+p.x*horizon.w))*
+                     (1.-smoothstep(-.62,-.44,p.x));
+        beam*=1.-.76*max(island,max(chair,pc*smoothstep(.18,.38,reach)));
+      }
+      float shade=smoothstep(-.62,-.14,p.z)*(1.-smoothstep(1.12,1.4,p.z));
+      float spill=shade*pool(vec3(.71*reach,.77*(p.y-1.24),p.z-.16));
+      // Brass floor lamp, and the cooler light from the monitor after dusk.
+      vec3 l=p-vec3(-1.137,1.50,-.285);
+      float bulb=pool(l*vec3(2.45,1.6,2.45));
+      float desk=pool((p-vec3(1.69,1.06,.59))*vec3(2.9,3.4,2.5));
+      float floorMask=1.-smoothstep(.02,.10,abs(p.y));
+      float poolLight=1.-smoothstep(.11,1.17,length(l.xz));
+      float daylight=sky.w;
+      vec3 tint=ambient.rgb;
+      vec3 sunlight=sun.rgb*(beam*(.18+.58*daylight)+spill*(.13+.28*daylight));
+      vec3 lamplight=vec3(1.,.54,.17)*ambient.w*(bulb*1.42+floorMask*poolLight*.91);
+      vec3 blue=vec3(.14,.64,1.)*(1.-daylight)*desk*.87;
+      // Warm bounce on the dark floor and cool shadows under the furniture.
+      vec3 glow=sunlight+lamplight+blue;
+      vec3 lit=base*tint;
+      lit+=(1.-lit)*glow*(.33*base+vec3(.16+.23*floorMask));
+      lit+=vec3(1.,.59,.18)*ambient.w*.24*bulb*bulb;
+      if(floorMask>.0){
+        float book=length(max(abs(p.xz-vec2(-.15,-.835))-vec2(.30,.625),0.));
+        float wall=min(p.z+1.43,2.05-p.x);
+        float contact=min(length(l.xz)-.13,min(wall,min(book,p.z+1.09+max(0.,p.x+1.15))));
+        lit*=1.-.30*floorMask*(1.-smoothstep(.0,.16,contact));
+        lit=mix(lit,base*tint,.72*smoothstep(.5,.85,base.r));
+      }
+      // Preserve spine contrast and paper colour as we approach a row.
+      return mix(lit,base*(.77+.23*tint)+.035*glow,closeUp);
+    }
+    `,
     webgl2 ? 'in mediump vec3 skin;' : 'varying mediump vec3 skin;',
     webgl2 ? 'vec3 paintAt(vec2 v){return texture(pigment,v).rgb;}' :
       'vec3 paintAt(vec2 v){return texture2D(pigment,v).rgb;}',
@@ -1262,7 +1583,12 @@ function create(canvas, source, redraw) {
     '    if(expression.z>0.) tex=expressionAt(tex);',
     '    srgb=expression.x*expression.z>0. ? blink(tex) : srgb*tex;',
     '  }',
+    '  if(kind==0)srgb=roomLight(srgb);',
     '  vec4 value = kind==3 ? paint : vec4(srgb*paint.rgb, paint.a);',
+    '  if(kind==4){',
+    '    float glow=max(0.,1.-length(world.xy));',
+    '    value=vec4(paint.rgb,paint.a*glow*glow*glow);',
+    '  }',
     // Fade the part of a lamp, chair or shelf that crosses in front of
     // the guide. Keep objects behind her and the rest of the room intact.
     '  if(kind==0 && depthFade.y>0.) {',
@@ -1353,6 +1679,20 @@ function create(canvas, source, redraw) {
   const focus = gl.getUniformLocation(program,'focus');
   const aisle = gl.getUniformLocation(program,'aisle');
   const depthFade = gl.getUniformLocation(program,'depthFade');
+  const closeUp = gl.getUniformLocation(program,'closeUp');
+  const lights = ['ambient','sky','horizon','sun'].map(key=>[key,gl.getUniformLocation(program,key)]);
+  let clockMinute,lighting;
+  function illuminate(cut) {
+    const now=new Date();
+    const minute=now.getHours()*60+now.getMinutes();
+    if(clockMinute!==minute){
+      lighting=LibraryLighting.sample(minute/60);
+      for(const [name,location] of lights)gl.uniform4fv(location,lighting[name]);
+      canvas.style.background=lighting.backdrop;
+      clockMinute=minute;
+    }
+    gl.uniform1f(closeUp,cut);
+  }
   const placement = gl.getUniformLocation(program, 'placement');
   const ornaments = gl.createBuffer();
   // Keep the backing store stable. Resizing an active WebGL surface can leave
@@ -1624,12 +1964,14 @@ function create(canvas, source, redraw) {
     gl.uniformMatrix4fv(matrix,false,projection);
     gl.uniform1i(mode,0);
     const cut=camera.cut;
+    illuminate(cut);
     const side = Math.sin(camera.yaw);
-    const fade=[], east=[];
+    const fade=[], east=[], north=[];
     const surroundings=1-light*D.mix(.28,.59,cut);
     for(const item of items){
       if(item.part==='cabinet'||item.part==='tool_board') continue;
       if(item.part==='wall_east'){east.push(item);continue;}
+      if(item.part==='wall_north'){north.push(item);continue;}
       if(!target || item.part==='desk'||item.part==='decor'||item.shelf &&
          item.shelf!==target.key && item.shelf!==D.neighbors[target.key]){
         fade.push(item);
@@ -1642,6 +1984,11 @@ function create(canvas, source, redraw) {
       mesh(item);
     }
     const wallAlpha=1-D.phase(side,-.28,.01);
+    const backAlpha=D.phase(Math.cos(camera.yaw),-.08,.26);
+    opacity(backAlpha,()=>{
+      gl.uniform4f(paint,surroundings,surroundings,surroundings,backAlpha);
+      for(const item of north) mesh(item);
+    });
     opacity(wallAlpha,()=>{
       gl.uniform4f(paint,surroundings,surroundings,surroundings,wallAlpha);
       for(const item of east) mesh(item);
@@ -1713,6 +2060,21 @@ function create(canvas, source, redraw) {
       for(const item of fade) mesh(item);
     },moving);
     if(moving)gl.uniform2f(depthFade,0,0);
+    // Small depth-tested, camera-facing halo around the brass floor lamp.
+    const halo=lighting.ambient[3]*(1-cut);
+    if(halo>.01){
+      gl.uniform1i(mode,4);
+      gl.uniform4f(placement,1.13*h/w/camera.span,1.13/camera.span,0,0);
+      gl.disableVertexAttribArray(color);
+      gl.depthMask(false);
+      gl.enable(gl.BLEND);
+      gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+      ink([-1,-1,0,1,-1,0,1,1,0,-1,-1,0,1,1,0,-1,1,0],[1,.56,.14],.84*halo);
+      gl.disable(gl.BLEND);
+      gl.depthMask(true);
+      gl.enableVertexAttribArray(color);
+      gl.uniform1i(mode,0);
+    }
   }
   function portrait(camera,pose){
     if (gl.isContextLost())throw new Error('WebGL context lost');
@@ -1811,6 +2173,7 @@ const LibraryRoomGuide = (() => {
     const stopSignal = new AbortController();
     const listen = (el,type,fn) => el.addEventListener(type,fn,{signal:stopSignal.signal});
     let enabled=false, dead=false, frame=0, observer, preferenceObserver;
+    let orbit,stopClock;
     let current, flight, mode=last;
     function readable() { return !dead && dialog.isConnected && dialog.open; }
 
@@ -1830,6 +2193,8 @@ const LibraryRoomGuide = (() => {
     function stop() {
       if(dead)return;
       dead=true;
+      orbit.close();
+      stopClock?.();
       cancelAnimationFrame(frame);
       stopSignal.abort();
       observer?.disconnect();
@@ -1842,6 +2207,9 @@ const LibraryRoomGuide = (() => {
       },30000);
     }
     function toFlat(failed=false) {
+      orbit.enable(false);
+      stopClock?.();
+      stopClock=null;
       cancelAnimationFrame(frame);
       frame=0; flight=null; enabled=false;
       delete world.dataset.pointing;
@@ -1883,6 +2251,7 @@ const LibraryRoomGuide = (() => {
       world.dataset.mode=moving?'moving':mode;
     }
     function choose(id, direct=false) {
+      orbit.enable(false);
       const intro=id==='again';
       const prev=current;
       mode=intro ? last : id;
@@ -1918,7 +2287,8 @@ const LibraryRoomGuide = (() => {
         }
         else {
           const ratio=D.ease(flight.intro ? elapsed/flight.lead : t);
-          const dest=D.view(target,flight.intro?'origin':mode,aspect);
+          const base=D.view(target,flight.intro?'origin':mode,aspect);
+          const dest=!flight.intro && mode==='room' ? orbit.camera(base,aspect) : base;
           const first=flight.intro&&flight.walk?flight.walk.sample(0):rest();
           const before=flight.from.pose;
           const change=before && first && before!==first;
@@ -1934,9 +2304,12 @@ const LibraryRoomGuide = (() => {
         }
       }
       if(!flight){
-        current={camera:D.view(target,mode,aspect),progress:1,light:1,pose:mode==='room'?rest():null};
+        const base=D.view(target,mode,aspect);
+        const camera=mode==='room' ? orbit.camera(base,aspect) : base;
+        current={camera,progress:1,light:1,pose:mode==='room'?rest():null};
         if(world.dataset.mode!==mode)panels();
       }
+      orbit.enable(!flight && mode==='room');
       const pointing = flight?.intro && current.pose?.point?.beam > .12 && current.actor>.94;
       if(pointing && !world.dataset.pointing) {
         world.dataset.pointing=target.level.key;
@@ -1952,6 +2325,7 @@ const LibraryRoomGuide = (() => {
       if(flight)schedule();
     }
     function toWorld() {
+      stopClock=LibraryLighting.watch(schedule);
       clearRoomMapGuide_(dialog);
       if(marker)marker.disabled=true;
       enabled=true;
@@ -1980,6 +2354,7 @@ const LibraryRoomGuide = (() => {
       meta.textContent+='　平面図で表示中';
       return false;
     }
+    orbit=LibraryOrbit.create(stage,schedule,quiet);
     active={dialog,stop,schedule};
     canvas.setAttribute('aria-label',message+'を示す立体マップ');
     stage.prepend(canvas);
@@ -2223,6 +2598,8 @@ function directory(host, asset, fallback, groups = []) {
   let group, pointing;
   let raf = 0, active = false, dead = false;
   const renderer = LibraryRoomRenderer.create(canvas,asset,schedule);
+  const orbit = LibraryOrbit.create(frame,schedule,quiet);
+  let stopClock;
   const levels = roomLevels(host,frame,asset.map,schedule);
   const selected = () => host.querySelector('.room-map-move').dataset.shelfTarget;
   const observer = new ResizeObserver(schedule);
@@ -2246,6 +2623,7 @@ function directory(host, asset, fallback, groups = []) {
     delete frame.dataset.pointing;
   }
   function setView(close, seconds) {
+    orbit.enable(false);
     clearPoint();
     levels.reset();
     follow = close;
@@ -2277,18 +2655,18 @@ function directory(host, asset, fallback, groups = []) {
     setView(Boolean(target),.78);
     return true;
   }
-  function layout(cam,aspect) {
-    const proj = D.projection(cam,aspect);
-    for (const [pin,t] of targets) {
-      // Project onto the enamel number at each bookcase's top front edge.
-      const pc = t.key === 'PC横';
-      const x = t.point[0]-(pc ? .095 : 0), y = t.shelf.size_mm[2]/1000+(pc ? 0 : .06);
-      const z = t.point[2] + ({2:-.075,6:-.075,3:.08,5:.08}[t.key] || 0);
-      const u = (1+x*proj[0]+y*proj[4]+z*proj[8]+proj[12])*50;
-      const v = (1-x*proj[1]-y*proj[5]-z*proj[9]-proj[13])*50;
-      pin.style.setProperty('--pin-u',u+'%');
-      pin.style.setProperty('--pin-v',v+'%');
-    }
+  const entrance=frame.querySelector('.room-map-entrance');
+  const cabinet=frame.querySelector('.room-map-doujin');
+  function layout(cam,w,h) {
+    const labels=D.mapPins([...targets.values()],cam,w,h,viewpoint.offsetWidth);
+    const place=(el,{u,v,opacity})=>{
+      el.style.setProperty('--pin-u',u+'px');
+      el.style.setProperty('--pin-v',v+'px');
+      if(opacity!==undefined)el.style.setProperty('--landmark',opacity);
+    };
+    place(entrance,labels.entrance);
+    place(cabinet,labels.cabinet);
+    pins.forEach((el,i)=>place(el,labels.points[i]));
   }
   function draw(now) {
     raf = 0;
@@ -2296,7 +2674,7 @@ function directory(host, asset, fallback, groups = []) {
     const w = canvas.clientWidth, h = canvas.clientHeight;
     if (!w || !h) return;
     const aspect = w/h;
-    const overview = D.mapOverview(aspect);
+    const overview = orbit.camera(D.mapOverview(aspect),aspect);
     if (start === null) start = now;
     const duration = plan ? plan.land + 1.34 : 1.95;
     const time = start === undefined || quiet() ? duration : Math.min(duration, (now-start)/1000);
@@ -2334,8 +2712,9 @@ function directory(host, asset, fallback, groups = []) {
       if (t>=1) blend = null;
     }
     const wide = !follow && (!blend || blend.intro);
+    orbit.enable(wide);
     frame.classList.toggle('room-camera-near',!wide);
-    if (wide) layout(camera,aspect);
+    if (wide) layout(camera,w,h);
     try {
       const settled = follow && target && !blend && time >= duration;
       const focus = settled ? levels.layout(target,group,camera,w,h) : scene;
@@ -2372,6 +2751,7 @@ function directory(host, asset, fallback, groups = []) {
     canvas.hidden = !active;
     control.textContent = active ? '平面図' : '立体図';
     if (active) {
+      stopClock=LibraryLighting.watch(schedule);
       clearRoomMapGuide_(host);
       id = last = null;
       select(selected());
@@ -2381,6 +2761,9 @@ function directory(host, asset, fallback, groups = []) {
           camera:{...overview, yaw:overview.yaw-.11, pitch:.94, span:overview.span*1.13}}};
       }
     } else {
+      orbit.enable(false);
+      stopClock?.();
+      stopClock=null;
       clearPoint();
       levels.reset();
       cancelAnimationFrame(raf);
@@ -2399,6 +2782,8 @@ function directory(host, asset, fallback, groups = []) {
   }
   function close() {
     dead = true;
+    orbit.close();
+    stopClock?.();
     clearPoint();
     levels.reset();
     cancelAnimationFrame(raf);

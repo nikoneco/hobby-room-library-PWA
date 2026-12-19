@@ -71,6 +71,7 @@ const LibraryRoomGuide = (() => {
     const stopSignal = new AbortController();
     const listen = (el,type,fn) => el.addEventListener(type,fn,{signal:stopSignal.signal});
     let enabled=false, dead=false, frame=0, observer, preferenceObserver;
+    let orbit,stopClock;
     let current, flight, mode=last;
     function readable() { return !dead && dialog.isConnected && dialog.open; }
 
@@ -90,6 +91,8 @@ const LibraryRoomGuide = (() => {
     function stop() {
       if(dead)return;
       dead=true;
+      orbit.close();
+      stopClock?.();
       cancelAnimationFrame(frame);
       stopSignal.abort();
       observer?.disconnect();
@@ -102,6 +105,9 @@ const LibraryRoomGuide = (() => {
       },30000);
     }
     function toFlat(failed=false) {
+      orbit.enable(false);
+      stopClock?.();
+      stopClock=null;
       cancelAnimationFrame(frame);
       frame=0; flight=null; enabled=false;
       delete world.dataset.pointing;
@@ -143,6 +149,7 @@ const LibraryRoomGuide = (() => {
       world.dataset.mode=moving?'moving':mode;
     }
     function choose(id, direct=false) {
+      orbit.enable(false);
       const intro=id==='again';
       const prev=current;
       mode=intro ? last : id;
@@ -178,7 +185,8 @@ const LibraryRoomGuide = (() => {
         }
         else {
           const ratio=D.ease(flight.intro ? elapsed/flight.lead : t);
-          const dest=D.view(target,flight.intro?'origin':mode,aspect);
+          const base=D.view(target,flight.intro?'origin':mode,aspect);
+          const dest=!flight.intro && mode==='room' ? orbit.camera(base,aspect) : base;
           const first=flight.intro&&flight.walk?flight.walk.sample(0):rest();
           const before=flight.from.pose;
           const change=before && first && before!==first;
@@ -194,9 +202,12 @@ const LibraryRoomGuide = (() => {
         }
       }
       if(!flight){
-        current={camera:D.view(target,mode,aspect),progress:1,light:1,pose:mode==='room'?rest():null};
+        const base=D.view(target,mode,aspect);
+        const camera=mode==='room' ? orbit.camera(base,aspect) : base;
+        current={camera,progress:1,light:1,pose:mode==='room'?rest():null};
         if(world.dataset.mode!==mode)panels();
       }
+      orbit.enable(!flight && mode==='room');
       const pointing = flight?.intro && current.pose?.point?.beam > .12 && current.actor>.94;
       if(pointing && !world.dataset.pointing) {
         world.dataset.pointing=target.level.key;
@@ -212,6 +223,7 @@ const LibraryRoomGuide = (() => {
       if(flight)schedule();
     }
     function toWorld() {
+      stopClock=LibraryLighting.watch(schedule);
       clearRoomMapGuide_(dialog);
       if(marker)marker.disabled=true;
       enabled=true;
@@ -240,6 +252,7 @@ const LibraryRoomGuide = (() => {
       meta.textContent+='　平面図で表示中';
       return false;
     }
+    orbit=LibraryOrbit.create(stage,schedule,quiet);
     active={dialog,stop,schedule};
     canvas.setAttribute('aria-label',message+'を示す立体マップ');
     stage.prepend(canvas);

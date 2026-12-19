@@ -29,6 +29,8 @@ function directory(host, asset, fallback, groups = []) {
   let group, pointing;
   let raf = 0, active = false, dead = false;
   const renderer = LibraryRoomRenderer.create(canvas,asset,schedule);
+  const orbit = LibraryOrbit.create(frame,schedule,quiet);
+  let stopClock;
   const levels = roomLevels(host,frame,asset.map,schedule);
   const selected = () => host.querySelector('.room-map-move').dataset.shelfTarget;
   const observer = new ResizeObserver(schedule);
@@ -52,6 +54,7 @@ function directory(host, asset, fallback, groups = []) {
     delete frame.dataset.pointing;
   }
   function setView(close, seconds) {
+    orbit.enable(false);
     clearPoint();
     levels.reset();
     follow = close;
@@ -83,18 +86,18 @@ function directory(host, asset, fallback, groups = []) {
     setView(Boolean(target),.78);
     return true;
   }
-  function layout(cam,aspect) {
-    const proj = D.projection(cam,aspect);
-    for (const [pin,t] of targets) {
-      // Project onto the enamel number at each bookcase's top front edge.
-      const pc = t.key === 'PC横';
-      const x = t.point[0]-(pc ? .095 : 0), y = t.shelf.size_mm[2]/1000+(pc ? 0 : .06);
-      const z = t.point[2] + ({2:-.075,6:-.075,3:.08,5:.08}[t.key] || 0);
-      const u = (1+x*proj[0]+y*proj[4]+z*proj[8]+proj[12])*50;
-      const v = (1-x*proj[1]-y*proj[5]-z*proj[9]-proj[13])*50;
-      pin.style.setProperty('--pin-u',u+'%');
-      pin.style.setProperty('--pin-v',v+'%');
-    }
+  const entrance=frame.querySelector('.room-map-entrance');
+  const cabinet=frame.querySelector('.room-map-doujin');
+  function layout(cam,w,h) {
+    const labels=D.mapPins([...targets.values()],cam,w,h,viewpoint.offsetWidth);
+    const place=(el,{u,v,opacity})=>{
+      el.style.setProperty('--pin-u',u+'px');
+      el.style.setProperty('--pin-v',v+'px');
+      if(opacity!==undefined)el.style.setProperty('--landmark',opacity);
+    };
+    place(entrance,labels.entrance);
+    place(cabinet,labels.cabinet);
+    pins.forEach((el,i)=>place(el,labels.points[i]));
   }
   function draw(now) {
     raf = 0;
@@ -102,7 +105,7 @@ function directory(host, asset, fallback, groups = []) {
     const w = canvas.clientWidth, h = canvas.clientHeight;
     if (!w || !h) return;
     const aspect = w/h;
-    const overview = D.mapOverview(aspect);
+    const overview = orbit.camera(D.mapOverview(aspect),aspect);
     if (start === null) start = now;
     const duration = plan ? plan.land + 1.34 : 1.95;
     const time = start === undefined || quiet() ? duration : Math.min(duration, (now-start)/1000);
@@ -140,8 +143,9 @@ function directory(host, asset, fallback, groups = []) {
       if (t>=1) blend = null;
     }
     const wide = !follow && (!blend || blend.intro);
+    orbit.enable(wide);
     frame.classList.toggle('room-camera-near',!wide);
-    if (wide) layout(camera,aspect);
+    if (wide) layout(camera,w,h);
     try {
       const settled = follow && target && !blend && time >= duration;
       const focus = settled ? levels.layout(target,group,camera,w,h) : scene;
@@ -178,6 +182,7 @@ function directory(host, asset, fallback, groups = []) {
     canvas.hidden = !active;
     control.textContent = active ? '平面図' : '立体図';
     if (active) {
+      stopClock=LibraryLighting.watch(schedule);
       clearRoomMapGuide_(host);
       id = last = null;
       select(selected());
@@ -187,6 +192,9 @@ function directory(host, asset, fallback, groups = []) {
           camera:{...overview, yaw:overview.yaw-.11, pitch:.94, span:overview.span*1.13}}};
       }
     } else {
+      orbit.enable(false);
+      stopClock?.();
+      stopClock=null;
       clearPoint();
       levels.reset();
       cancelAnimationFrame(raf);
@@ -205,6 +213,8 @@ function directory(host, asset, fallback, groups = []) {
   }
   function close() {
     dead = true;
+    orbit.close();
+    stopClock?.();
     clearPoint();
     levels.reset();
     cancelAnimationFrame(raf);
