@@ -169,8 +169,8 @@ const LibraryRoomGuide = (() => {
       const aspect=w/h;
       if(flight && (quiet()||document.hidden)) flight=null;
       if(flight) {
-        flight.start ??= now;
-        const elapsed=Math.max(0,now-flight.start);
+        if(!flight.walk || shared.renderer.prepareReader())flight.start ??= now;
+        const elapsed=Math.max(0,now-(flight.start??now));
         const t=D.clamp((elapsed-flight.lead)/flight.duration);
         if(t>=1)flight=null;
         else if(flight.intro && elapsed>=flight.lead){

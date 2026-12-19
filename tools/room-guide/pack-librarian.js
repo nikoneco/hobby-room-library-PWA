@@ -114,8 +114,8 @@ assert.equal(hash(shade),'8c68b4e4a741bd40e4ffc0dbf16a4779205422fa9604622b538ecf
 const webp = fs.readFileSync(badge);
 assert.equal(webp.toString('ascii',8,12),'WEBP');
 // Tiny fallback for drivers that cannot compile the detailed skin shader.
-// The GLB stores 45 full textures. Keep only the resting and closed-eye cels.
-const cels = [381,431].map(frame=>{
+// Keep just the resting, closed-eye smile and ordinary blink of 45 full cels.
+const cels = [381,431,507].map(frame=>{
   const img = g.images.find(x=>x.name==='Gaze | '+frame);
   return 'data:image/jpeg;base64,'+encode(view(img.bufferView));
 });

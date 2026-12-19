@@ -433,7 +433,7 @@ async function checkRoomAssets(worker) {
         assert.ok(model.blocks.some(b => b.name === 'Gaze' && b.delta && b.uv && b.normal));
         assert.ok(model.portrait.startsWith('data:image/webp;base64,'));
         assert.ok(model.shade.startsWith('data:image/png;base64,'));
-        assert.ok(model.cels.length === 2 && model.cels.every(c => c.startsWith('data:image/jpeg;base64,')));
+        assert.ok(model.cels.length === 3 && model.cels.every(c => c.startsWith('data:image/jpeg;base64,')));
         assert.match(model.pigment, /vec3 pigment3\(/);
       } else {
         assert.equal(unpacked.toString('ascii', 0, 4), 'glTF');

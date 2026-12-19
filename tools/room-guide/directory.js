@@ -106,9 +106,11 @@ function directory(host, asset, fallback, groups = []) {
     if (!w || !h) return;
     const aspect = w/h;
     const overview = orbit.camera(D.mapOverview(aspect),aspect);
-    if (start === null) start = now;
+    // Let the overview appear while Luna's material links. Never advance a
+    // newly selected route before the first visible step, even on a cold GPU.
+    if (start === null && (!plan || renderer.prepareReader())) start = now;
     const duration = plan ? plan.land + 1.34 : 1.95;
-    const time = start === undefined || quiet() ? duration : Math.min(duration, (now-start)/1000);
+    const time = start === undefined || quiet() ? duration : start === null ? 0 : Math.min(duration, (now-start)/1000);
     const shot = !target ? {progress:0} : plan ? D.performance(target,plan,time,aspect,overview)
       : D.flight(target,time/duration,aspect,overview);
     let scene = target, pose = shot.pose, progress = shot.progress;
@@ -118,8 +120,8 @@ function directory(host, asset, fallback, groups = []) {
     // Reversing a move or choosing another shelf always starts at the frame
     // actually on screen, including halfway through a previous transition.
     if (blend) {
-      blend.start ??= now;
-      const t = quiet() ? 1 : D.phase(now,blend.start,blend.start+blend.seconds*1000);
+      if (start !== null) blend.start ??= now;
+      const t = quiet() ? 1 : start === null ? 0 : D.phase(now,blend.start,blend.start+blend.seconds*1000);
       const from = blend.from;
       const next = camera;
       camera = D.tween(from.camera,next,t);

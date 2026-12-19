@@ -1479,30 +1479,25 @@ function create(canvas, source, redraw) {
     '}',
   ].join('\n');
 
+  // Submit both stages before any status query. Checking every compile
+  // synchronously would block the first step while the face shader links.
   function link(vertexSource,fragmentSource) {
     const program=gl.createProgram();
-    try {
-      for (const [type, source] of [[gl.VERTEX_SHADER, vertexSource], [gl.FRAGMENT_SHADER, fragmentSource]]) {
-        const shader = gl.createShader(type);
-        gl.shaderSource(shader, source);
-        gl.compileShader(shader);
-        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-          const message=gl.getShaderInfoLog(shader);
-          gl.deleteShader(shader);
-          throw new Error(message);
-        }
-        gl.attachShader(program, shader);
-        gl.deleteShader(shader);
-      }
-      gl.linkProgram(program);
-      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
-      return program;
-    } catch (error) {
-      gl.deleteProgram(program);
-      throw error;
+    for(const [type,source] of [[gl.VERTEX_SHADER,vertexSource],[gl.FRAGMENT_SHADER,fragmentSource]]){
+      const shader=gl.createShader(type);
+      gl.shaderSource(shader,source);
+      gl.compileShader(shader);
+      gl.attachShader(program,shader);
+      gl.deleteShader(shader);
     }
+    gl.linkProgram(program);
+    return program;
+  }
+  function checkProgram(program) {
+    if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));
   }
   const program=link(vertexSource,fragmentSource);
+  checkProgram(program);
 
   const matrix = gl.getUniformLocation(program, 'camera');
   const position = gl.getAttribLocation(program, 'position');
@@ -1597,7 +1592,35 @@ function create(canvas, source, redraw) {
 
   // The v12 skin material is expensive compared with the room shader.
   // Compile it only for an enabled guide and run it only on the face.
-  function faceMaterial(data) {
+  let disposed=false;
+  async function faceMaterial(data) {
+    const parallel=gl.getExtension('KHR_parallel_shader_compile');
+    async function prepare(vertex,fragment,images,live) {
+      const surface=link(vertex,fragment);
+      try {
+        const decoded=await Promise.all(images.map(async src=>{
+          const img=new Image();
+          img.src=src;
+          await img.decode();
+          return img;
+        }));
+        // Keep the overview responsive while the GPU compiles. On drivers
+        // without parallel compilation, the route timer still waits for us.
+        const deadline=performance.now()+2000;
+        while(live && parallel && !disposed && !gl.isContextLost() &&
+            !gl.getProgramParameter(surface,parallel.COMPLETION_STATUS_KHR)){
+          // A driver that never reports completion must not strand the map.
+          if(performance.now()>=deadline)throw Error('Use the simpler face material');
+          await new Promise(requestAnimationFrame);
+        }
+        if(disposed || gl.isContextLost())throw Error('Room closed');
+        checkProgram(surface);
+        return {program:surface,images:decoded,live};
+      } catch(error){
+        gl.deleteProgram(surface);
+        throw error;
+      }
+    }
     const version=webgl2 ? '#version 300 es\n' : '';
     const attr=webgl2 ? 'in' : 'attribute';
     const vertex=live=>version+`
@@ -1654,8 +1677,9 @@ function create(canvas, source, redraw) {
           ${result}=vec4(1.055*pow(max(tone,vec3(0.)),vec3(1./2.4))-.055,alpha);
         }`;
       try {
-        return {program:link(vertex(true),fragment), images:[data.shade], live:true};
-      } catch {
+        return await prepare(vertex(true),fragment,[data.shade],true);
+      } catch(error) {
+        if(disposed || gl.isContextLost())throw error;
         // Some mobile drivers exceed the instruction limit for the full material.
       }
     }
@@ -1666,14 +1690,13 @@ function create(canvas, source, redraw) {
       uniform float alpha;
       ${output}
       void main(){${result}=vec4(${sample}(shadeMap,faceUV).rgb,alpha);}`;
-    return {program:link(vertex(false),simpleFragment), images:data.cels, live:false};
+    return prepare(vertex(false),simpleFragment,data.cels,false);
   }
 
-  function loadReader() {
+  async function loadReader() {
     const data=source.mini();
     if(data.version!==12)throw Error('Expected Luna v12');
-    const material=faceMaterial(data);
-    let pending=material.images.length;
+    const material=await faceMaterial(data);
     function upload(data,target=gl.ARRAY_BUFFER) {
       const buffer=gl.createBuffer();
       gl.bindBuffer(target,buffer);
@@ -1686,22 +1709,16 @@ function create(canvas, source, redraw) {
       gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
       gl.vertexAttribPointer(index,size,type,normalized,0,0);
     }
-    const maps=material.images.map(src=>{
+    const maps=material.images.map(img=>{
       const tex=gl.createTexture();
-      const img=new Image();
-      img.onload=()=>{
-        if(gl.isContextLost() || !gl.isProgram(material.program))return;
-        gl.bindTexture(gl.TEXTURE_2D,tex);
-        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
-        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,material.live);
-        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);
-        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
-        if(--pending===0)redraw();
-      };
-      img.src=src;
+      gl.bindTexture(gl.TEXTURE_2D,tex);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,material.live);
+      gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
       return tex;
     });
     const head=data.blocks.find(b=>b.name==='Gaze');
@@ -1737,7 +1754,8 @@ function create(canvas, source, redraw) {
         gl.uniform4f(feeling,clamp(.065+.79*f.brow),smile,lift,
           .19+.33*f.brow+.11*Math.sin(3*pose.time)-.81*pose.joy);
       }
-      gl.bindTexture(gl.TEXTURE_2D,maps[!material.live && pose.joy>.5 ? 1 : 0]);
+      const cel=pose.joy>.5 ? 1 : pose.eyes>.5 ? 2 : 0;
+      gl.bindTexture(gl.TEXTURE_2D,maps[material.live ? 0 : cel]);
       for(const args of face)attribute(...args);
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,faceIndex);
       gl.drawElements(gl.TRIANGLES,faceCount,gl.UNSIGNED_SHORT,0);
@@ -1791,7 +1809,7 @@ function create(canvas, source, redraw) {
       gl.disableVertexAttribArray(morph);
       drawFace(pose,projection,alpha);
     }
-    return {draw,ready:()=>pending===0};
+    return draw;
   }
 
   function mesh(item) {
@@ -1872,7 +1890,19 @@ function create(canvas, source, redraw) {
       halo:frameShape(target,.017,.039), glow:frameShape(target,.033,.071) };
   }
 
-  let prepared, reader;
+  let prepared, reader, loading=false;
+  function prepareReader(){
+    if(reader!==undefined)return true;
+    if(!loading && !disposed){
+      loading=true;
+      // A missing optional character must never stop shelf navigation.
+      loadReader().catch(()=>null).then(draw=>{
+        reader=draw;
+        if(!disposed)redraw();
+      });
+    }
+    return false;
+  }
   function shadow(pose,x,z,alpha){
     const shade=[],air=pose.hop/.109;
     for(let i=0;i<8;i++)disc(shade,x,z,(.22-.023*i)*(1+.12*air),.006,40);
@@ -1991,11 +2021,7 @@ function create(canvas, source, redraw) {
     const visibility=target ? actor??(1-D.phase(cut,.4,1)) : 0;
     const point=pose?.point;
     const pathAlpha=visibility*(1-(point?.spread || 0));
-    if(presence && visibility>.001 && reader===undefined) {
-      // The route and row remain usable even without the optional character.
-      try { reader=loadReader(); } catch { reader=null; }
-    }
-    const guideVisible=presence && reader?.ready();
+    const guideVisible=presence && prepareReader() && !!reader;
     if(pathAlpha>.001){
       const dots=prepared.route;
       ink(dots,[.99,.80,.40],pathAlpha*.34);
@@ -2029,7 +2055,7 @@ function create(canvas, source, redraw) {
     gl.depthMask(true);
     gl.enableVertexAttribArray(color);
     if(guideVisible && pose && visibility>.001){
-      opacity(visibility,()=>reader.draw(pose,actorProjection,visibility));
+      opacity(visibility,()=>reader(pose,actorProjection,visibility));
       if (point) {
         trail(point,visibility*point.glow,w/h);
         gl.uniformMatrix4fv(matrix,false,projection);
@@ -2068,8 +2094,8 @@ function create(canvas, source, redraw) {
   }
   function portrait(camera,pose){
     if (gl.isContextLost())throw new Error('WebGL context lost');
-    reader ||= loadReader();
-    if(!reader.ready())return false;
+    if(!prepareReader())return false;
+    if(!reader)throw Error('Guide unavailable');
     gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
     const projection=D.projection(camera,canvas.clientWidth/canvas.clientHeight);
     gl.uniformMatrix4fv(matrix,false,projection);
@@ -2082,10 +2108,13 @@ function create(canvas, source, redraw) {
     gl.disable(gl.BLEND);
     gl.depthMask(true);
     gl.enableVertexAttribArray(color);
-    reader.draw(pose,projection,1);
+    reader(pose,projection,1);
     return true;
   }
-  return {draw,portrait,dispose:()=>gl.getExtension('WEBGL_lose_context')?.loseContext()};
+  return {draw,portrait,prepareReader,dispose(){
+    disposed=true;
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+  }};
 }
 return {create};
 })();
@@ -2262,8 +2291,8 @@ const LibraryRoomGuide = (() => {
       const aspect=w/h;
       if(flight && (quiet()||document.hidden)) flight=null;
       if(flight) {
-        flight.start ??= now;
-        const elapsed=Math.max(0,now-flight.start);
+        if(!flight.walk || shared.renderer.prepareReader())flight.start ??= now;
+        const elapsed=Math.max(0,now-(flight.start??now));
         const t=D.clamp((elapsed-flight.lead)/flight.duration);
         if(t>=1)flight=null;
         else if(flight.intro && elapsed>=flight.lead){
@@ -2666,9 +2695,11 @@ function directory(host, asset, fallback, groups = []) {
     if (!w || !h) return;
     const aspect = w/h;
     const overview = orbit.camera(D.mapOverview(aspect),aspect);
-    if (start === null) start = now;
+    // Let the overview appear while Luna's material links. Never advance a
+    // newly selected route before the first visible step, even on a cold GPU.
+    if (start === null && (!plan || renderer.prepareReader())) start = now;
     const duration = plan ? plan.land + 1.34 : 1.95;
-    const time = start === undefined || quiet() ? duration : Math.min(duration, (now-start)/1000);
+    const time = start === undefined || quiet() ? duration : start === null ? 0 : Math.min(duration, (now-start)/1000);
     const shot = !target ? {progress:0} : plan ? D.performance(target,plan,time,aspect,overview)
       : D.flight(target,time/duration,aspect,overview);
     let scene = target, pose = shot.pose, progress = shot.progress;
@@ -2678,8 +2709,8 @@ function directory(host, asset, fallback, groups = []) {
     // Reversing a move or choosing another shelf always starts at the frame
     // actually on screen, including halfway through a previous transition.
     if (blend) {
-      blend.start ??= now;
-      const t = quiet() ? 1 : D.phase(now,blend.start,blend.start+blend.seconds*1000);
+      if (start !== null) blend.start ??= now;
+      const t = quiet() ? 1 : start === null ? 0 : D.phase(now,blend.start,blend.start+blend.seconds*1000);
       const from = blend.from;
       const next = camera;
       camera = D.tween(from.camera,next,t);
