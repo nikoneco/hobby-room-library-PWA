@@ -253,14 +253,20 @@ function create(canvas, source, redraw) {
       }
       return tex;
     });
-    const pieces=data.blocks.map(data=>{
-      const indices=decodeBase64(data.ids);
+    const pieces=[...data.blocks, LibrarySleeve.geometry()].map(data=>{
+      const arm=data.ids instanceof Uint16Array;
+      const read=value=>arm?value:decodeBase64(value);
+      const indices=read(data.ids);
+      const vertices=read(data.xyz);
+      const body=data.tex===-1 && !arm;
+      const free=body ? LibrarySleeve.freeHand(new Uint16Array(indices.buffer,indices.byteOffset,indices.length/2),vertices.length/6) : null;
       return {
-        position:upload(decodeBase64(data.xyz)),color:upload(decodeBase64(data.col)),
-        joints:upload(decodeBase64(data.joints)),weights:upload(decodeBase64(data.weights)),
+        position:upload(vertices),color:upload(read(data.col)),
+        joints:upload(read(data.joints)),weights:upload(read(data.weights)),
         uv:data.uv&&upload(decodeBase64(data.uv)),tex:maps[data.tex+1],face:data.tex===0,
         lids:data.lids&&upload(decodeBase64(data.lids)),
-        indices:upload(indices,gl.ELEMENT_ARRAY_BUFFER),size:indices.length/2
+        arm, indices:upload(indices,gl.ELEMENT_ARRAY_BUFFER),size:indices.byteLength/2,
+        free:free&&upload(free,gl.ELEMENT_ARRAY_BUFFER),freeSize:free?.length
       };
     });
 
@@ -271,6 +277,10 @@ function create(canvas, source, redraw) {
       gl.uniform4f(placement,x,z,Math.cos(yaw),Math.sin(yaw));
       gl.uniform4f(paint,1,1,1,alpha);
       for(const piece of pieces){
+        if (piece.arm) {
+          if (!pose.point) continue;
+          gl.uniform4fv(palette,pose.point.hand.palette);
+        }
         gl.uniform3f(expression,pose.eyes,pose.joy,piece.face?1:0);
         if(piece.lids){
           gl.enableVertexAttribArray(lidsAttr);
@@ -292,8 +302,9 @@ function create(canvas, source, redraw) {
         }else gl.disableVertexAttribArray(uv);
         gl.uniform1i(mode,piece.uv?2:1);
         gl.bindTexture(gl.TEXTURE_2D,piece.tex);
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,piece.indices);
-        gl.drawElements(gl.TRIANGLES,piece.size,gl.UNSIGNED_SHORT,0);
+        const released=pose.point && piece.free;
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,released || piece.indices);
+        gl.drawElements(gl.TRIANGLES,released ? piece.freeSize : piece.size,gl.UNSIGNED_SHORT,0);
       }
       gl.uniform1i(mode,0);
       gl.disableVertexAttribArray(uv);
@@ -395,6 +406,64 @@ function create(canvas, source, redraw) {
       ink(shoe,[.019,.009,.045],alpha*contact*.18);
     }
   }
+  // The cutaway has its own floor plane. Ground the feet with a small
+  // compass like the one on the cover of the book she carries.
+  function compass(x,z,alpha) {
+    if(alpha<.001)return;
+    const base=[],rim=[],marks=[];
+    disc(base,x,z,.204,.002,64);
+    const at=(i,r,h=.004)=>[x+r*Math.cos(i*Math.PI/32),h,z+r*Math.sin(i*Math.PI/32)];
+    for(let i=0;i<64;i++) {
+      const a=at(i,.204),b=at(i+1,.204),c=at(i,.204,-.001),d=at(i+1,.204,-.001);
+      rim.push(...a,...b,...c,...b,...c,...d);
+      const size=i%8===0?.04:i%4===0?.016:.006;
+      marks.push(...at(i-.42,.195),...at(i+.42,.195),...at(i,.195-size));
+      marks.push(...at(i,.168),...at(i+1,.168),...at(i,.164),
+        ...at(i+1,.168),...at(i,.164),...at(i+1,.164));
+    }
+    ink(base,[.11,.113,.188],.93*alpha);
+    ink(rim,[.94,.725,.394],.88*alpha);
+    ink(marks,[1,.837,.526],.88*alpha);
+  }
+  const screen=new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
+  function trail({origin,goal,beam,spark},alpha,aspect) {
+    if(beam<.001)return;
+    const [x,y]=origin;
+    const dx=goal[0]-x,dy=goal[1]-y;
+    const length=Math.hypot(dx*aspect,dy);
+    const unit=Math.min(1,aspect);
+    if(length<.019*unit)return;
+    const gap=Math.min(.37,.032*unit/length);
+    const end=gap+beam*(1-gap);
+    const star=[],light=[],dots=[];
+    function gem(out,k,size,n,spike=1) {
+      const u=x+dx*k,v=y+dy*k;
+      const point=i=>{
+        const a=i*2*Math.PI/n,r=size*unit*(i%2?spike:1);
+        return [u+r*Math.cos(a)/aspect,v+r*Math.sin(a),0];
+      };
+      for(let i=0;i<n;i++)out.push(u,v,0,...point(i),...point(i+1));
+    }
+    const count=Math.min(27,Math.floor(length/(.036*unit)));
+    for(let i=0;i<count;i++) {
+      const f=gap+i*(1-gap)/count;
+      if(f+.02<end)gem(dots,f,.0048+.0019*f,8);
+    }
+    gem(light,end,.044+spark*.035,18);
+    gem(star,end,.028+spark*.023,8,.37);
+    gl.uniformMatrix4fv(matrix,false,screen);
+    gl.uniform1i(mode,3);
+    gl.disableVertexAttribArray(color);
+    gl.disable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+    ink(dots,[1,.832,.41],alpha*Math.min(1,beam*3)*.94);
+    ink(light,[1,.658,.08],alpha*beam*(.25+.18*spark));
+    ink(star,[1,.956,.70],alpha*Math.min(1,beam*4));
+    gl.disable(gl.BLEND);
+    gl.enable(gl.DEPTH_TEST);
+    gl.enableVertexAttribArray(color);
+  }
   function draw(target, camera, progress, light, presence, pose, actor) {
     if(gl.isContextLost()) throw new Error('WebGL context lost');
     if (target && prepared?.target!==target) prepared=prepare(target);
@@ -433,8 +502,10 @@ function create(canvas, source, redraw) {
     gl.enable(gl.BLEND);
     gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
     const [x,,z]=pose?pose.center:target?D.along(target,progress):[0,0,0];
-    const pathAlpha=target ? actor??(1-D.phase(cut,.4,1)) : 0;
-    if(presence && pathAlpha>.001 && reader===undefined) {
+    const visibility=target ? actor??(1-D.phase(cut,.4,1)) : 0;
+    const point=pose?.point;
+    const pathAlpha=visibility*(1-(point?.spread || 0));
+    if(presence && visibility>.001 && reader===undefined) {
       // The route and row remain usable even without the optional character.
       try { reader=loadReader(); } catch { reader=null; }
     }
@@ -444,7 +515,9 @@ function create(canvas, source, redraw) {
       ink(dots,[.99,.80,.40],pathAlpha*.34);
       ink(dots.slice(0,Math.round(progress*(dots.length/36))*36),[1,.88,.52],pathAlpha);
       const center=[];
-      if(guideVisible && pose)shadow(pose,x,z,pathAlpha);
+      if(guideVisible && pose) {
+        if (!point) shadow(pose,x,z,pathAlpha);
+      }
       else disc(center,x,z,.051,.01,24);
       ink(center,[1,.87,.47],pathAlpha);
     }
@@ -453,13 +526,27 @@ function create(canvas, source, redraw) {
       ink(prepared.glow,[1,.57,.085],light*.19);
       ink(prepared.halo,[1,.66,.13],light*.44);
       ink(prepared.border,[1,.91,.52],light);
-      ink(prepared.arrow,[1,.82,.32],light);
+      ink(prepared.arrow,[1,.82,.32],light*(1-(guideVisible && point ? visibility:0)));
+    }
+    if (guideVisible && point && visibility>.001) {
+      // In the cutaway the reader is in front of the shelving, including
+      // the two aisle ends where a side wall would obscure the sleeve.
+      gl.depthMask(true);
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      gl.depthMask(false);
+      gl.uniformMatrix4fv(matrix,false,D.projection(point.camera,w/h));
+      compass(x,z,visibility*point.spread);
+      shadow(pose,x,z,visibility);
     }
     gl.disable(gl.BLEND);
     gl.depthMask(true);
     gl.enableVertexAttribArray(color);
-    if(guideVisible && pose && pathAlpha>.001){
-      opacity(pathAlpha,()=>reader.draw(pose,0,0,0,pathAlpha));
+    if(guideVisible && pose && visibility>.001){
+      opacity(visibility,()=>reader.draw(pose,0,0,0,visibility));
+      if (point) {
+        trail(point,visibility*point.glow,w/h);
+        gl.uniformMatrix4fv(matrix,false,D.projection(camera,w/h));
+      }
     }
     gl.uniform1i(mode,0);
     // A partially transparent desk must not write an opaque silhouette

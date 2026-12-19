@@ -200,17 +200,39 @@ const LibraryMotion = (R => {
         jewel:spring('jewel',-dx*1.08-.064*velocity,3.18,.44)});
       prev=b;
     }
-    function sample(t) {
+    function sample(t, gesture) {
       t=clamp(t,0,end);
       const b=body(t),r=R.pose(),a=Math.floor(t*clock),k=t*clock-a;
       const h={};
       for(const prop in tracks[a]) h[prop]=mix(tracks[a][prop],tracks[a+1][prop],k);
+      // The feet still use the two planted ankle targets below. Apply the
+      // change of balance before solving the knees, not to the whole model.
+      if (gesture) {
+        const g=gesture;
+        b.dy+=g.lift;
+        b.weight+=g.shift;
+        b.bank+=g.lean;
+        b.hipYaw+=g.turn*.26;
+        b.chestYaw+=g.turn;
+        b.pitch+=g.bend;
+        b.headYaw+=g.look;
+        b.headPitch+=g.nod;
+        b.headRoll+=g.tilt;
+        h.tw+=g.hair;
+        h.tail+=g.tail;
+        h.side+=g.sway;
+        h.fringe-=g.sway;
+        h.jewel+=g.sway*2;
+        h.flap+=g.hem;
+      }
       r.set('Travel',rot(0,b.y),b.pos);
       r.set('Hips',rot(0,b.hipYaw-b.y,b.bank*.44),[b.weight,b.dy,0]);
       r.worldAt('Chest',rot(b.pitch,b.chestYaw,b.bank));
       r.worldAt('Gaze',rot(b.headPitch,b.headYaw,b.headRoll));
       const lift=.007*b.crouch+.006*b.up-.0027*b.w*sin(2*b.wave-.5);
-      r.set('Atlas',rot(-.072*b.up-.02*b.crouch,.025*b.w*b.load,.046*b.up),[0,lift,b.crouch*.005]);
+      const hug=gesture?.hug || 0;
+      r.set('Atlas',rot(-.072*b.up-.02*b.crouch-.054*hug,.025*b.w*b.load+.08*hug,.046*b.up-.063*hug),
+        [-.002*hug,lift+.006*hug,b.crouch*.005-.003*hug]);
       const limbs=[];
       for(const f of [-1,1]){
         const suffix=f>0?'.L':'.R',footprint=foot(t,f);
@@ -229,8 +251,13 @@ const LibraryMotion = (R => {
         r.worldAt(shoe,footprint.q,target);
         limbs.push(footprint);
         const twitch=.125*pulse(t,land+.254+f*.033,.068)-.056*pulse(t,land+.35,.086);
-        r.set('Ear'+suffix,rot(h.ear-.057*b.crouch,0,-f*(twitch+.058*b.up-.09*b.crouch)));
-        r.set('Temple'+suffix,rot(-h.flap*.34-.019*b.w,.24*h.fringe,h.fringe*.5+f*.05*b.up));
+        const perk=gesture ? (f>0 ? gesture.nearEar : gesture.farEar) : 0;
+        r.set('Ear'+suffix,rot(h.ear-.057*b.crouch+.54*perk,-f*.23*perk,
+          f*(perk-twitch-.058*b.up+.09*b.crouch)));
+        // Sweep the left lock behind the lifted sleeve. Let both locks
+        // hang down as the head bows towards the bottom shelf.
+        const sweep=gesture ? (f>0 ? .48*gesture.elbow+1.22*gesture.bend : 0)-gesture.nod : 0;
+        r.set('Temple'+suffix,rot(-h.flap*.34-.019*b.w+sweep,.24*h.fringe,h.fringe*.5+f*.05*b.up));
       }
       // Long hair hangs under gravity when the face looks up. The side locks
       // have a shorter free length than the central back section.
@@ -252,10 +279,10 @@ const LibraryMotion = (R => {
       for(const f of [-1,1])r.set('Hem.'+(f>0?'Left':'Right'),
         rot(f*swish*.85,0,h.drag*.43+f*(flare*.74+h.ripple*.31)));
       r.set('Charms',rot(-h.ripple*.55,0,h.jewel*.55));
-      r.set('Tassel',rot(-h.ear,h.fringe*.58,h.jewel));
+      r.set('Tassel',rot(-h.ear-(gesture?.nod||0)*.87,h.fringe*.58,h.jewel));
       const blink=(c,hold=0)=>phase(c-.071,c,t)*(1-phase(c+hold,c+hold+.104,t));
-      const joy=blink(apex-.079,.18);
-      const eyes=max(blink(walkEnd+.06),joy,walkEnd>3?blink(1.48):0,walkEnd>5?blink(3.84):0);
+      const joy=max(blink(apex-.079,.18),gesture?.smile || 0);
+      const eyes=max(blink(walkEnd+.06),joy,walkEnd>3?blink(1.48):0,walkEnd>5?blink(3.84):0,gesture?.blink || 0);
       return {...r,feet:limbs,time:t,center:b.pos,yaw:b.y,progress:b.s/L,hop:b.hop,eyes,joy};
     }
     return {sample,path,walkEnd,turnEnd,takeoff,apex,land,end,delta,count,turnCount,step,begin,

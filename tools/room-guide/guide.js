@@ -104,6 +104,7 @@ const LibraryRoomGuide = (() => {
     function toFlat(failed=false) {
       cancelAnimationFrame(frame);
       frame=0; flight=null; enabled=false;
+      delete world.dataset.pointing;
       world.hidden=true;
       for(const button of buttons)button.disabled=true;
       flat.hidden=false;
@@ -148,7 +149,7 @@ const LibraryRoomGuide = (() => {
       if(quiet()||direct)flight=null;
       else if (intro) {
         const walk=presence()?itinerary():null;
-        const duration=walk?(walk.land+2.04)*1000:2450+target.distance*235;
+        const duration=walk?(walk.land+(target.level ? LibraryPoint.afterLanding : 2.04))*1000:2450+target.distance*235;
         flight={intro, walk, duration, from:prev, lead:prev?860:0};
       } else if (prev) flight={from:prev, duration: id==='room'||prev.camera.cut<.5?960:630, lead:0};
       panels(); schedule();
@@ -167,7 +168,7 @@ const LibraryRoomGuide = (() => {
         if(t>=1)flight=null;
         else if(flight.intro && elapsed>=flight.lead){
           const time=(elapsed-flight.lead)/1000;
-          current=flight.walk?D.performance(target,flight.walk,time,aspect):D.flight(target,t,aspect);
+          current=flight.walk?LibraryPoint.perform(target,flight.walk,time,aspect):D.flight(target,t,aspect);
           const atShelf=flight.walk && time>=flight.walk.turnEnd-.06;
           if(atShelf && !flight.announced){
             flight.announced=true;
@@ -196,6 +197,12 @@ const LibraryRoomGuide = (() => {
         current={camera:D.view(target,mode,aspect),progress:1,light:1,pose:mode==='room'?rest():null};
         if(world.dataset.mode!==mode)panels();
       }
+      const pointing = flight?.intro && current.pose?.point?.beam > .12 && current.actor>.94;
+      if(pointing && !world.dataset.pointing) {
+        world.dataset.pointing=target.level.key;
+        signal.textContent='棚全体で上から ' + target.row + ' 段目';
+        if(caption)caption.textContent=target.unit+'の'+target.title+'です。';
+      } else if (!pointing && world.dataset.pointing) delete world.dataset.pointing;
       try {
         shared.renderer.draw(target,current.camera,current.progress,current.light,presence(),current.pose,current.actor);
       } catch(error) {

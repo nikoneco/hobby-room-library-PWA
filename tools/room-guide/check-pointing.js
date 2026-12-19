@@ -1,0 +1,105 @@
+// Exercise the actual miniature and both presentation cameras without WebGL.
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const path=require('node:path');
+const {gunzipSync}=require('node:zlib');
+const R=require('./rig'), D=require('./directions'), M=require('./motion');
+const P=require('./pointing'), S=require('./sleeve'), map=require('./map.json');
+const near=(a,b,tol=1e-6)=>assert(Math.abs(a-b)<tol,a+' differs from '+b);
+const gap=(a,b)=>R.len(R.sub(a,b));
+
+// Check that v07's sleeve islands have not shifted in the shipped mesh.
+const dir=path.resolve(__dirname,'../../docs/assets/room');
+const readers=fs.readdirSync(dir).filter(name=>/^librarian\.[0-9a-f]+\.bin$/.test(name));
+assert.equal(readers.length,1);
+const block=JSON.parse(gunzipSync(fs.readFileSync(path.join(dir,readers[0])))).blocks[0];
+const decode=field=>Buffer.from(block[field],'base64');
+const b=decode('ids'), ids=new Uint16Array(b.buffer,b.byteOffset,b.length/2);
+const body=S.freeHand(ids,decode('xyz').length/6);
+assert.equal(ids.length-body.length,3144);
+const retained=new Set(body), joints=decode('joints');
+for(const i of ids) if(!retained.has(i))assert.equal(joints[4*i],R.index.Atlas);
+const arm=S.geometry(), n=arm.xyz.length/3;
+assert.equal(arm.col.length,3*n);
+assert.equal(arm.joints.length,4*n);
+assert.equal(arm.weights.length,4*n);
+assert.equal(arm.ids.length%3,0);
+assert(arm.ids.every(i=>i<n));
+assert(arm.joints.every(i=>i<5));
+for(let i=0;i<n;i++)assert.equal(arm.weights.slice(4*i,4*i+4).reduce((a,b)=>a+b),255);
+
+let cases=0, rows=0;
+function checkAim(target,aspect,camera,pose) {
+  const {goal,origin,hand,camera:stage}=pose.point;
+  assert(pose.palette.every(Number.isFinite) && hand.palette.every(Number.isFinite));
+  assert(pose.feet.every(f=>f.support));
+  assert([...goal,...origin].every(n=>Math.abs(n)<1));
+  near(gap(hand.root,hand.elbow),.072);
+  near(gap(hand.elbow,hand.wrist),.070);
+  near(gap(hand.knuckle,hand.distal),.013);
+  near(gap(hand.distal,hand.finger),.0142);
+  // Match the shader's 5 mm shoe clearance, then compare the actual finger
+  // axis with the ray to the front of the selected row in screen space.
+  const m=D.projection(stage,aspect);
+  const joint=P.project(m,R.add(hand.knuckle,[0,.005,0]));
+  const dx=(goal[0]-origin[0])*aspect, dy=goal[1]-origin[1];
+  const px=(origin[0]-joint[0])*aspect, py=origin[1]-joint[1];
+  near((px*dy-py*dx)/(Math.hypot(px,py)*Math.hypot(dx,dy)),0,1e-5);
+  assert(dx>.03 && px>0);
+  const mark=P.mark(target);
+  near(mark[1],target.level.glb_position[1]);
+  near(gap(mark,target.point),Math.hypot(.023,target.shelf.size_mm[0]/2000));
+  const anchor=P.project(D.projection(camera,aspect),mark);
+  near(anchor[0],goal[0]); near(anchor[1],goal[1]);
+  if(target.level===target.shelf.levels.at(-1))assert(dy<0);
+  if(target.row===1 && target.key!=='PC横')assert(dy>0);
+  cases++;
+}
+for(const [key,shelf] of Object.entries(map.shelves)) {
+  const find=level=>D.locate(map,{type:key==='PC横'?'pcside':'normal',groupSort:key,
+    sectionSort:level.startsWith('下')?2:1,levelKey:level.slice(-1)});
+  const unknown=find('?'), plan=M.plan(unknown.path,unknown.yaw,.225);
+  assert(!P.perform(unknown,plan,plan.land+1.8,1).pose.point);
+  const first=find(shelf.levels[0].key), last=find(shelf.levels.at(-1).key);
+  const cam=D.view(first,'shelf',1);
+  const at=(target,time,previous)=>P.point(target,plan,cam,1,time,{directory:true,previous});
+  const start=at(first,0), raised=at(first,P.duration);
+  const next=at(last,0,raised.point), lowered=at(last,P.duration,raised.point);
+  near(gap(next.point.hand.finger,raised.point.hand.finger),0);
+  near(gap(lowered.point.hand.finger,at(last,P.duration).point.hand.finger),0);
+  assert(lowered.point.state.bend>raised.point.state.bend);
+  assert.equal(start.point.beam,0);
+  assert.equal(raised.point.beam,1);
+  const lead=at(first,.343).point.state, follow=at(first,1.191).point.state;
+  assert(lead.look>.2 && lead.elbow>lead.hand && lead.hand>lead.tip);
+  assert(lead.nearEar>.18 && follow.farEar>.16 && follow.farEar>follow.nearEar);
+  assert(at(first,1.5).joy>.99);
+  const before=P.perform(first,plan,plan.land+.31999,1);
+  const begin=P.perform(first,plan,plan.land+.32001,1);
+  near(before.camera.span,begin.camera.span);
+  const end=P.perform(first,plan,plan.land+P.afterLanding,1);
+  near(end.actor,0);
+  near(end.camera.span,D.view(first,'row',1).span);
+  let prev;
+  for(let i=0;i<=120;i++){
+    const pose=at(last,i/60,raised.point);
+    for(const [f,foot] of pose.feet.entries())near(gap(start.feet[f].ankle,foot.ankle),0);
+    if(prev)assert(gap(prev.point.hand.finger,pose.point.hand.finger)<.04);
+    prev=pose;
+  }
+  for(const level of shelf.levels) {
+    const target=find(level.key);
+    assert.equal(target.level,level);
+    rows++;
+    for(const aspect of [.43,.64,1,1.16,1.6,2.4]){
+      const camera=D.view(target,'shelf',aspect);
+      checkAim(target,aspect,camera,P.point(target,plan,camera,aspect,P.duration,{directory:true}));
+      for(const sec of [1.75,2.55]){
+        const shot=P.perform(target,plan,plan.land+sec,aspect);
+        checkAim(target,aspect,shot.camera,shot.pose);
+      }
+    }
+  }
+}
+assert.equal(rows,57);
+console.log('Pointing OK:',rows,'rows,',cases,'projections, pinned feet, retarget, ear flicks and v07 arm');

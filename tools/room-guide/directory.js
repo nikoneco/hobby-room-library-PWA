@@ -26,7 +26,7 @@ function directory(host, asset, fallback, groups = []) {
   const presence = () => asset.hasReader() && document.body.classList.contains('pwa-librarian-presence');
   const quiet = () => reduce.matches || document.body.classList.contains('pwa-quiet-motion');
   let id, plan, target, start, last, blend, follow = false;
-  let group;
+  let group, pointing;
   let raf = 0, active = false, dead = false;
   const renderer = LibraryRoomRenderer.create(canvas,asset,schedule);
   const levels = roomLevels(host,frame,asset.map,schedule);
@@ -41,12 +41,18 @@ function directory(host, asset, fallback, groups = []) {
   function finish() {
     start = undefined;
     blend = null;
+    if (pointing) pointing.start = pointing.entered = -Infinity;
     if (active && target && Boolean(plan) !== presence()) {
       plan = presence() ? LibraryMotion.plan(target.path, target.yaw, .225) : null;
     }
     schedule();
   }
+  function clearPoint() {
+    pointing = null;
+    delete frame.dataset.pointing;
+  }
   function setView(close, seconds) {
+    clearPoint();
     levels.reset();
     follow = close;
     blend = seconds && !quiet() && last ? {from:last, seconds} : null;
@@ -138,7 +144,23 @@ function directory(host, asset, fallback, groups = []) {
     try {
       const settled = follow && target && !blend && time >= duration;
       const focus = settled ? levels.layout(target,group,camera,w,h) : scene;
-      renderer.draw(focus,camera,progress,light,presence(),pose,actor);
+      if (settled && plan && presence() && focus?.level) {
+        if (pointing?.focus !== focus) {
+          // Retarget the hand without restarting or skipping the entrance fade.
+          pointing = {focus,start:now,entered:pointing?.entered ?? now,previous:pointing?.pose?.point};
+          frame.dataset.pointing = focus.level.key;
+        }
+        const t = quiet() ? LibraryPoint.duration : Math.min(LibraryPoint.duration,(now-pointing.start)/1000);
+        const previous = pointing.previous;
+        const cue = LibraryPoint.point(focus,plan,camera,aspect,t,{directory:true,previous});
+        pointing.pose = cue;
+        const opacity = quiet() ? 1 : D.phase(now-pointing.entered,0,240);
+        renderer.draw(focus,camera,progress,light,true,cue,opacity);
+        if (t<LibraryPoint.duration) schedule();
+      } else {
+        if (pointing) clearPoint();
+        renderer.draw(focus,camera,progress,light,presence(),pose,actor);
+      }
       last = {target:scene,camera,light,actor,pose,progress};
     } catch {
       lost();
@@ -161,6 +183,7 @@ function directory(host, asset, fallback, groups = []) {
           camera:{...overview, yaw:overview.yaw-.11, pitch:.94, span:overview.span*1.13}}};
       }
     } else {
+      clearPoint();
       levels.reset();
       cancelAnimationFrame(raf);
       raf = 0;
@@ -178,6 +201,7 @@ function directory(host, asset, fallback, groups = []) {
   }
   function close() {
     dead = true;
+    clearPoint();
     levels.reset();
     cancelAnimationFrame(raf);
     observer.disconnect();

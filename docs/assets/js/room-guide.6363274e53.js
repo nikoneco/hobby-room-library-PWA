@@ -308,17 +308,39 @@ const LibraryMotion = (R => {
         jewel:spring('jewel',-dx*1.08-.064*velocity,3.18,.44)});
       prev=b;
     }
-    function sample(t) {
+    function sample(t, gesture) {
       t=clamp(t,0,end);
       const b=body(t),r=R.pose(),a=Math.floor(t*clock),k=t*clock-a;
       const h={};
       for(const prop in tracks[a]) h[prop]=mix(tracks[a][prop],tracks[a+1][prop],k);
+      // The feet still use the two planted ankle targets below. Apply the
+      // change of balance before solving the knees, not to the whole model.
+      if (gesture) {
+        const g=gesture;
+        b.dy+=g.lift;
+        b.weight+=g.shift;
+        b.bank+=g.lean;
+        b.hipYaw+=g.turn*.26;
+        b.chestYaw+=g.turn;
+        b.pitch+=g.bend;
+        b.headYaw+=g.look;
+        b.headPitch+=g.nod;
+        b.headRoll+=g.tilt;
+        h.tw+=g.hair;
+        h.tail+=g.tail;
+        h.side+=g.sway;
+        h.fringe-=g.sway;
+        h.jewel+=g.sway*2;
+        h.flap+=g.hem;
+      }
       r.set('Travel',rot(0,b.y),b.pos);
       r.set('Hips',rot(0,b.hipYaw-b.y,b.bank*.44),[b.weight,b.dy,0]);
       r.worldAt('Chest',rot(b.pitch,b.chestYaw,b.bank));
       r.worldAt('Gaze',rot(b.headPitch,b.headYaw,b.headRoll));
       const lift=.007*b.crouch+.006*b.up-.0027*b.w*sin(2*b.wave-.5);
-      r.set('Atlas',rot(-.072*b.up-.02*b.crouch,.025*b.w*b.load,.046*b.up),[0,lift,b.crouch*.005]);
+      const hug=gesture?.hug || 0;
+      r.set('Atlas',rot(-.072*b.up-.02*b.crouch-.054*hug,.025*b.w*b.load+.08*hug,.046*b.up-.063*hug),
+        [-.002*hug,lift+.006*hug,b.crouch*.005-.003*hug]);
       const limbs=[];
       for(const f of [-1,1]){
         const suffix=f>0?'.L':'.R',footprint=foot(t,f);
@@ -337,8 +359,13 @@ const LibraryMotion = (R => {
         r.worldAt(shoe,footprint.q,target);
         limbs.push(footprint);
         const twitch=.125*pulse(t,land+.254+f*.033,.068)-.056*pulse(t,land+.35,.086);
-        r.set('Ear'+suffix,rot(h.ear-.057*b.crouch,0,-f*(twitch+.058*b.up-.09*b.crouch)));
-        r.set('Temple'+suffix,rot(-h.flap*.34-.019*b.w,.24*h.fringe,h.fringe*.5+f*.05*b.up));
+        const perk=gesture ? (f>0 ? gesture.nearEar : gesture.farEar) : 0;
+        r.set('Ear'+suffix,rot(h.ear-.057*b.crouch+.54*perk,-f*.23*perk,
+          f*(perk-twitch-.058*b.up+.09*b.crouch)));
+        // Sweep the left lock behind the lifted sleeve. Let both locks
+        // hang down as the head bows towards the bottom shelf.
+        const sweep=gesture ? (f>0 ? .48*gesture.elbow+1.22*gesture.bend : 0)-gesture.nod : 0;
+        r.set('Temple'+suffix,rot(-h.flap*.34-.019*b.w+sweep,.24*h.fringe,h.fringe*.5+f*.05*b.up));
       }
       // Long hair hangs under gravity when the face looks up. The side locks
       // have a shorter free length than the central back section.
@@ -360,10 +387,10 @@ const LibraryMotion = (R => {
       for(const f of [-1,1])r.set('Hem.'+(f>0?'Left':'Right'),
         rot(f*swish*.85,0,h.drag*.43+f*(flare*.74+h.ripple*.31)));
       r.set('Charms',rot(-h.ripple*.55,0,h.jewel*.55));
-      r.set('Tassel',rot(-h.ear,h.fringe*.58,h.jewel));
+      r.set('Tassel',rot(-h.ear-(gesture?.nod||0)*.87,h.fringe*.58,h.jewel));
       const blink=(c,hold=0)=>phase(c-.071,c,t)*(1-phase(c+hold,c+hold+.104,t));
-      const joy=blink(apex-.079,.18);
-      const eyes=max(blink(walkEnd+.06),joy,walkEnd>3?blink(1.48):0,walkEnd>5?blink(3.84):0);
+      const joy=max(blink(apex-.079,.18),gesture?.smile || 0);
+      const eyes=max(blink(walkEnd+.06),joy,walkEnd>3?blink(1.48):0,walkEnd>5?blink(3.84):0,gesture?.blink || 0);
       return {...r,feet:limbs,time:t,center:b.pos,yaw:b.y,progress:b.s/L,hop:b.hop,eyes,joy};
     }
     return {sample,path,walkEnd,turnEnd,takeoff,apex,land,end,delta,count,turnCount,step,begin,
@@ -576,6 +603,284 @@ const LibraryDirections = (() => {
   return { locate, redirect, along, view, mapOverview, tween, flight, performance, projection, phase, ease, clamp, mix };
 })();
 if (typeof module !== 'undefined') module.exports = LibraryDirections;
+
+;
+// The v07 miniature was sculpted holding the atlas with both hands. The
+// left sleeve, cuff, hand and embroidery occupy separate, disconnected islands
+// in its untextured block. Keep the atlas and the gripping hand intact.
+const LibrarySleeve = (() => {
+  function freeHand(indices, vertexCount) {
+    const islands = [[17028,17316],[17398,17480],[17620,17760],[17852,18088]];
+    if (vertexCount !== 37573) throw Error('Unexpected v07 reader topology');
+    const remove = new Uint8Array(vertexCount);
+    for (const [a,b] of islands) remove.fill(1,a,b);
+    const keep = new Uint16Array(indices.length);
+    let size = 0;
+    for (let i=0; i<indices.length; i+=3) {
+      const a=indices[i], b=indices[i+1], c=indices[i+2];
+      if (remove[a]!==remove[b] || remove[b]!==remove[c]) throw Error('Joined sleeve');
+      if (!remove[a]) {
+        keep[size++]=a;
+        keep[size++]=b;
+        keep[size++]=c;
+      }
+    }
+    return keep.subarray(0,size);
+  }
+
+  // Each piece is in its joint's local millimetres, longitudinal axis +X.
+  // Closed rings at the elbow and knuckles preserve their volume when bent.
+  function geometry() {
+    const xyz=[], col=[], ids=[], joints=[], weights=[];
+    const silk=[242,224,218], snow=[255,244,231], velvet=[29,26,47];
+    const gold=[236,183,100], skin=[255,218,200], blush=[255,203,188];
+    const {sin,cos,PI}=Math;
+    function lathe(joint, color, rings, y=0,z=0, depth=1, pleat=0, n=14) {
+      let prev;
+      for (const [x,r,tint=1] of rings) {
+        const start=xyz.length/3;
+        for (let i=0;i<n;i++) {
+          const a=i*PI*2/n, fold=pleat*cos(6*a+x*.094);
+          const dy=cos(a),dz=sin(a), radius=r*(1+fold);
+          xyz.push(x*40,(y+dy*radius)*40,(z+dz*radius*depth)*40);
+          const tone=(.93+.062*dy+.035*Math.abs(dz)+fold*.65)*tint;
+          col.push(...color.map((v,c)=>Math.min(255,Math.round(v*tone + (c===2?12:0)*(1-tone)))));
+          joints.push(joint,0,0,0);
+          weights.push(255,0,0,0);
+          const j=(i+1)%n;
+          if (prev!==undefined) ids.push(prev+i,start+i,start+j,prev+i,start+j,prev+j);
+        }
+        prev=start;
+      }
+    }
+    function oval(joint,color,x,y,z,a,b,c) {
+      lathe(joint,color,Array.from({length:9},(_,i)=>{
+        const u=i*PI/8;
+        return [x-a*cos(u),b*sin(u),.94+.06*sin(u)];
+      }),y,z,c/b,0,12);
+    }
+    // Puff sleeve, fitted forearm, scalloped lace, double gold piping.
+    lathe(0,silk,[[-14,0],[-12,11],[-6,17],[6,19.3],[13,18.7],[22,16.4],
+      [40,15],[53,15.5,.96],[58,16],[63,15,.9],[71,16.6],[76,15.8],[84,10,.93],[87,0]],0,0,.96,.041,24);
+    lathe(1,silk,[[-15,0],[-12,10,.93],[-5,16.5],[2,17],[13,15.4],
+      [24,14.2,.97],[34,14.8],[41,14.2],[47,13.3,.92],[51,11],[55,10.5],[56,0]],0,0,.96,.056,24);
+    for (const z of [-13,13]) {
+      for (let i=0;i<4;i++) oval(1,gold,14+i*6,6-i*2.8,z,1.45,1.5,.95);
+      oval(1,gold,29,7,z,4,1,1);
+      oval(1,gold,29,7,z,1,3.7,1);
+    }
+    lathe(1,velvet,[[48,0],[48,13.4],[52,13.1],[63,12.1],[65,12.4],[65,0]]);
+    for(const x of [49.5,62.6]) {
+      const r=x<55?13.6:12.8;
+      lathe(1,gold,[[x-1, r-.4],[x,r],[x+1,r-.4]]);
+    }
+    for (const z of [-12.7,12.7]) oval(1,gold,56,0,z,2.8,2.8,1.25);
+    lathe(1,snow,[[64,10.7],[67,12],[70,13],[71,12.6],[71,0]],0,0,.96,.125,24);
+    // The thumb lies across the curled fingers. The index has two independent
+    // hinges, so that it can unfold after the wrist has cleared the book.
+    oval(2,skin,9,0,0,17,11.8,9.7);
+    for(let i=0;i<3;i++){
+      oval(2,skin,20-i*1.4,1.8-i*5.35,1,9-i*.45,4.5,7.8);
+    }
+    oval(2,blush,13,5,6,11.2,4.9,5.1);
+    oval(2,skin,19.7,4.5,6.6,6.5,4.4,4.1);
+    lathe(3,skin,[[-5,0],[-3,4.8],[1,5.5],[12.8,4.65],[15,3.9],[17,0]]);
+    lathe(4,skin,[[-4,0],[-2,4],[1,4.7],[9,4.2],[12,3.6],[13.6,2.2],[14.2,0]]);
+    return {tex:-1,xyz:new Int16Array(xyz),col:new Uint8Array(col),ids:new Uint16Array(ids),
+      joints:new Uint8Array(joints),weights:new Uint8Array(weights)};
+  }
+  return {freeHand,geometry};
+})();
+if (typeof module!=='undefined') module.exports=LibrarySleeve;
+
+;
+// A presentation shot for the shelf cutaway. The reader and the cabinet
+// each have an orthographic camera. Their projections meet at the active
+// shelf edge, even for the PC drawers (the actual aisle ends beside them).
+const LibraryPoint = ((R,D) => {
+  const {sin,cos,max,atan2}=Math;
+  const {add,scale,rotate,rot,mul}=R;
+  const {mix,phase,clamp}=D;
+  const pulse=(t,center,width)=>Math.exp(-(((t-center)/width)**2));
+  const right=yaw=>[cos(yaw),0,-sin(yaw)];
+  const project=(m,[x,y,z])=>[
+    x*m[0]+y*m[4]+z*m[8]+m[12],
+    x*m[1]+y*m[5]+z*m[9]+m[13]
+  ];
+  function mark(target) {
+    const [nx,nz]=target.direction;
+    const w=target.shelf.size_mm[0]/2000;
+    return add(target.point,[-nz*w+nx*.023,0,nx*w+nz*.023]);
+  }
+
+  // Dolly out for the presentation, then in to the book. Keep the target
+  // and her face inside the stage, clear of the top left status label.
+  function framing(target,aspect) {
+    const height=target.point[1], width=target.shelf.size_mm[0]*.001;
+    const span=max(1.11,height+ .36,width/(.435*aspect));
+    const pitch=.135;
+    const y=clamp((height-.18)/1.5);
+    const [x,,z]=add(mark(target),scale(right(target.yaw),-.026*aspect*span));
+    return {x,y:height+(.303-.572*y)*span/cos(pitch),z,span,pitch,yaw:target.yaw,cut:1};
+  }
+
+  function stage(target,camera,aspect,directory) {
+    const goal=project(D.projection(camera,aspect),mark(target));
+    const limit=(goal[0]+1)/2;
+    const span=max(directory?1.37:1.08,.63/((limit-.018)*aspect));
+    const u=limit-.337/(span*aspect);
+    const pos=target.path.at(-1);
+    const pitch=.133;
+    const [x,,z]=add(pos,scale(right(target.yaw),(.5-u)*aspect*span));
+    // On tall screens the reader is smaller. Align her feet with the
+    // shelves instead of making her point up at a bottom drawer. Keep a
+    // single anchor for the directory so changing rows never moves her feet.
+    let floor;
+    if (directory) {
+      const point=target.shelf.levels.at(-1).glb_position;
+      const bottom=project(D.projection(camera,aspect),mark({...target,point}));
+      floor=Math.min(.383,.212/span-.5*bottom[1]);
+    } else {
+      const height=target.point[1];
+      floor=Math.min(.405,(.122+.26*height)/span-.5*goal[1]+.72*phase(height,.46,1.25));
+    }
+    const y=pos[1]+floor*span/cos(pitch);
+    return {goal,camera:{x,y,z,pitch,yaw:target.yaw,span,cut:1}};
+  }
+
+  // Stagger the action. Eyes lead the turn, the book is gathered in,
+  // then the elbow opens and the last joint of the finger straightens.
+  function channels(level,time,previous,release=0) {
+    const high=clamp((level-.49)/1.06), low=clamp((.55-level)/.37);
+    const retarget=!!previous;
+    const t=retarget?time+.33:time;
+    const f=(a,b)=>phase(t,a,b);
+    const reach=f(.16,.83);
+    const peak=pulse(t,.84,.094);
+    const check=f(1.08,1.49);
+    const linger=1-check*.76;
+    // A small outward preparation, a quick lift, then a softer rebound.
+    // The ear facing the shelf leads, the other reacts to the arriving star.
+    const flick=beat=>pulse(t,beat,.081)-.37*pulse(t,beat-.096,.067)-.31*pulse(t,beat+.128,.092);
+    const g={
+      look:(.58-.11*high)*f(.01,.44)*linger,
+      nod:(-.335*high+.52*low+.074)*f(.065,.52)*linger-.062*peak+.063*pulse(t,1.43,.1),
+      tilt:(-.06+.195*high)*f(.035,.52)*linger+.049*high*check,
+      turn:(.17+.08*low)*f(.125,.62)-.118*check,
+      shift:(.015-.013*high)*f(.14,.64)-.005*pulse(t,.21,.12),
+      lean:(-.057-.066*low+.166*high)*f(.13,.67),
+      bend:(.245*low-.065*high)*f(.13,.69),
+      lift:(-.035*low+.004*high)*reach-.009*pulse(t,.224,.105)+.003*peak,
+      hug:f(.045,.37),
+      hair:.245*f(.145,.61)-.155*f(1.18,1.6),
+      tail:.214*f(.21,.73)-.139*f(1.25,1.71),
+      sway:-.084*pulse(t,.425,.16)+.048*pulse(t,.682,.153)+.06*pulse(t,1.47,.21),
+      hem:.054*pulse(t,.285,.14)-.03*pulse(t,.577,.137)+.03*low*reach,
+      nearEar:.282*flick(.343)+.097*flick(1.087),
+      farEar:.082*flick(.436)+.224*flick(1.191),
+      blink:f(.03,.094)*(1-f(.097,.189)),
+      smile:f(1.302,1.411)*(1-f(1.54,1.707)),
+      elbow:f(.135,.694), fore:f(.248,.771), hand:f(.31,.829),
+      base:f(.465,.786), tip:f(.539,.838), arc:sin(Math.PI*f(.17,.76)),
+      reach, level
+    };
+    for (const key in g) {
+      const gaze=['look','tilt','nod','nearEar','farEar'].includes(key);
+      const late=['tip','hand','tail','hair'].includes(key);
+      if (retarget) g[key]=mix(previous[key],g[key],phase(time,gaze?0:late?.09:.046,gaze?.24:late?.52:.425));
+      if (key!=='level') {
+        const close=key==='tip'||key==='base';
+        const drawBack=key==='hand'||key==='fore';
+        g[key]*=1-(close?phase(release,0,.55):drawBack?phase(release,.02,.91):release);
+      }
+    }
+    return g;
+  }
+
+  function arm(pose,g,goal,cam,aspect) {
+    const yaw=cam.yaw, atlas=pose.get('Atlas');
+    const base=rot(0,yaw);
+    const shoulder=add(atlas.p,rotate(atlas.q,[.046,-.016,-.001]));
+    const root=add(shoulder,rotate(base,[.009*g.elbow,.008*g.reach,.020*g.elbow]));
+    const m=D.projection(cam,aspect);
+    // In the camera's vertical plane, compensate for pitch and for the
+    // hand's depth. The pointing axis is solved again at the first knuckle.
+    const angleFrom=p=>{
+      const [u,v]=project(m,add(p,[0,.005,0]));
+      return atan2((goal[1]-v)/cos(cam.pitch),(goal[0]-u)*aspect);
+    };
+    const atan=angleFrom(root);
+    // Start in book space. Unwind the shoulder as the hand clears the spine.
+    let offset=mul(R.inverse(base),atlas.q);
+    if(offset[3]<0)offset=offset.map(n=>-n);
+    const local=(a,e,t)=>{
+      const q=R.norm(offset.map((n,i)=>mix(n,i===3?1:0,t)));
+      return mul(mul(base,q),rot(0,mix(a[0],e[0],t),mix(a[1],e[1],t)));
+    };
+    const bearing=atan*.48-.32;
+    const upper=local([-.772,-1.134],[-.405-.49*g.bend,bearing],g.elbow);
+    const elbow=add(root,rotate(upper,[.072,0,0]));
+    const angle=angleFrom(elbow);
+    const lower=local([-2.47,-.292],[-.156-.44*g.bend,angle+.024-.34*clamp(angle)],g.fore);
+    const wrist=add(elbow,rotate(lower,[.070,0,0]));
+    const aim=angleFrom(wrist);
+    const palm=local([-2.602,.099-.36*g.arc],[0,aim-.118],g.hand);
+    const knuckle=add(wrist,rotate(palm,[.018,.007,0]));
+    const direction=angleFrom(knuckle);
+    const index=mul(base,rot(0,mix(-2.6,0,g.hand),
+      mix(-1.21-.35*g.arc,direction,g.base)));
+    const distal=add(knuckle,rotate(index,[.013,0,0]));
+    const tip=mul(index,rot(0,0,-1.6*(1-g.tip)));
+    const finger=add(distal,rotate(tip,[.0142,0,0]));
+    const palette=new Float32Array(5*12);
+    for(const [i,[p,q]] of [[root,upper],[elbow,lower],[wrist,palm],[knuckle,index],[distal,tip]].entries()){
+      const [x,y,z,w]=q;
+      palette.set([1-2*(y*y+z*z),2*(x*y-z*w),2*(x*z+y*w),p[0],
+        2*(x*y+z*w),1-2*(x*x+z*z),2*(y*z-x*w),p[1],
+        2*(x*z-y*w),2*(y*z+x*w),1-2*(x*x+y*y),p[2]],i*12);
+    }
+    return {palette,root,elbow,wrist,knuckle,distal,finger};
+  }
+
+  function point(target,plan,camera,aspect,time,options={}) {
+    const {directory,previous,release=0,from,spread=1}=options;
+    const layout=stage(target,camera,aspect,directory);
+    const cam=from?D.tween(from,layout.camera,spread):layout.camera;
+    const state=channels(target.point[1],time,previous?.state,release);
+    const pose=plan.sample(options.walkTime??plan.end,state);
+    const goal=layout.goal;
+    if(previous){
+      const turn=phase(time,.06,.51);
+      goal[0]=mix(previous.goal[0],goal[0],turn);
+      goal[1]=mix(previous.goal[1],goal[1],turn);
+    }
+    const hand=arm(pose,state,goal,cam,aspect);
+    const origin=project(D.projection(cam,aspect),add(hand.finger,[0,.005,0]));
+    const beam=phase(time,previous?.47:.79,previous?.77:1.11);
+    const spark=pulse(time,previous?.77:1.11,.127);
+    pose.point={state,goal,camera:cam,origin,hand,beam,spark,spread,glow:options.glow??1};
+    return pose;
+  }
+
+  // Start at the exact landing close-up used by the v07 walk.
+  const afterLanding=3.91;
+  function perform(target,plan,time,aspect) {
+    const t=time-plan.land;
+    if(!target.level || t<.32)return D.performance(target,plan,time,aspect);
+    const close=D.performance(target,plan,plan.land+.32,aspect).camera;
+    const spread=phase(t,.32,1.32), zoom=phase(t,2.87,afterLanding);
+    const frame=framing(target,aspect);
+    const camera=D.tween(D.tween(close,frame,spread),D.view(target,'row',aspect),zoom);
+    const actor=1-phase(t,2.88,3.55);
+    const pose=point(target,plan,frame,aspect,t-.53,{from:close,spread,
+      glow:1-phase(t,2.63,2.88),release:phase(t,2.856,3.59),walkTime:time});
+    return {camera,pose,progress:1,light:phase(t,1.18,1.655),actor};
+  }
+
+  return {perform,point,afterLanding,framing,mark,project,duration:1.93};
+})(typeof module!=='undefined'?require('./rig'):LibraryRig,
+   typeof module!=='undefined'?require('./directions'):LibraryDirections);
+if(typeof module!=='undefined')module.exports=LibraryPoint;
 
 ;
 // Shared WebGL 1/2 renderer for the baked v05 room and the skinned v04 reader.
@@ -833,14 +1138,20 @@ function create(canvas, source, redraw) {
       }
       return tex;
     });
-    const pieces=data.blocks.map(data=>{
-      const indices=decodeBase64(data.ids);
+    const pieces=[...data.blocks, LibrarySleeve.geometry()].map(data=>{
+      const arm=data.ids instanceof Uint16Array;
+      const read=value=>arm?value:decodeBase64(value);
+      const indices=read(data.ids);
+      const vertices=read(data.xyz);
+      const body=data.tex===-1 && !arm;
+      const free=body ? LibrarySleeve.freeHand(new Uint16Array(indices.buffer,indices.byteOffset,indices.length/2),vertices.length/6) : null;
       return {
-        position:upload(decodeBase64(data.xyz)),color:upload(decodeBase64(data.col)),
-        joints:upload(decodeBase64(data.joints)),weights:upload(decodeBase64(data.weights)),
+        position:upload(vertices),color:upload(read(data.col)),
+        joints:upload(read(data.joints)),weights:upload(read(data.weights)),
         uv:data.uv&&upload(decodeBase64(data.uv)),tex:maps[data.tex+1],face:data.tex===0,
         lids:data.lids&&upload(decodeBase64(data.lids)),
-        indices:upload(indices,gl.ELEMENT_ARRAY_BUFFER),size:indices.length/2
+        arm, indices:upload(indices,gl.ELEMENT_ARRAY_BUFFER),size:indices.byteLength/2,
+        free:free&&upload(free,gl.ELEMENT_ARRAY_BUFFER),freeSize:free?.length
       };
     });
 
@@ -851,6 +1162,10 @@ function create(canvas, source, redraw) {
       gl.uniform4f(placement,x,z,Math.cos(yaw),Math.sin(yaw));
       gl.uniform4f(paint,1,1,1,alpha);
       for(const piece of pieces){
+        if (piece.arm) {
+          if (!pose.point) continue;
+          gl.uniform4fv(palette,pose.point.hand.palette);
+        }
         gl.uniform3f(expression,pose.eyes,pose.joy,piece.face?1:0);
         if(piece.lids){
           gl.enableVertexAttribArray(lidsAttr);
@@ -872,8 +1187,9 @@ function create(canvas, source, redraw) {
         }else gl.disableVertexAttribArray(uv);
         gl.uniform1i(mode,piece.uv?2:1);
         gl.bindTexture(gl.TEXTURE_2D,piece.tex);
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,piece.indices);
-        gl.drawElements(gl.TRIANGLES,piece.size,gl.UNSIGNED_SHORT,0);
+        const released=pose.point && piece.free;
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,released || piece.indices);
+        gl.drawElements(gl.TRIANGLES,released ? piece.freeSize : piece.size,gl.UNSIGNED_SHORT,0);
       }
       gl.uniform1i(mode,0);
       gl.disableVertexAttribArray(uv);
@@ -975,6 +1291,64 @@ function create(canvas, source, redraw) {
       ink(shoe,[.019,.009,.045],alpha*contact*.18);
     }
   }
+  // The cutaway has its own floor plane. Ground the feet with a small
+  // compass like the one on the cover of the book she carries.
+  function compass(x,z,alpha) {
+    if(alpha<.001)return;
+    const base=[],rim=[],marks=[];
+    disc(base,x,z,.204,.002,64);
+    const at=(i,r,h=.004)=>[x+r*Math.cos(i*Math.PI/32),h,z+r*Math.sin(i*Math.PI/32)];
+    for(let i=0;i<64;i++) {
+      const a=at(i,.204),b=at(i+1,.204),c=at(i,.204,-.001),d=at(i+1,.204,-.001);
+      rim.push(...a,...b,...c,...b,...c,...d);
+      const size=i%8===0?.04:i%4===0?.016:.006;
+      marks.push(...at(i-.42,.195),...at(i+.42,.195),...at(i,.195-size));
+      marks.push(...at(i,.168),...at(i+1,.168),...at(i,.164),
+        ...at(i+1,.168),...at(i,.164),...at(i+1,.164));
+    }
+    ink(base,[.11,.113,.188],.93*alpha);
+    ink(rim,[.94,.725,.394],.88*alpha);
+    ink(marks,[1,.837,.526],.88*alpha);
+  }
+  const screen=new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
+  function trail({origin,goal,beam,spark},alpha,aspect) {
+    if(beam<.001)return;
+    const [x,y]=origin;
+    const dx=goal[0]-x,dy=goal[1]-y;
+    const length=Math.hypot(dx*aspect,dy);
+    const unit=Math.min(1,aspect);
+    if(length<.019*unit)return;
+    const gap=Math.min(.37,.032*unit/length);
+    const end=gap+beam*(1-gap);
+    const star=[],light=[],dots=[];
+    function gem(out,k,size,n,spike=1) {
+      const u=x+dx*k,v=y+dy*k;
+      const point=i=>{
+        const a=i*2*Math.PI/n,r=size*unit*(i%2?spike:1);
+        return [u+r*Math.cos(a)/aspect,v+r*Math.sin(a),0];
+      };
+      for(let i=0;i<n;i++)out.push(u,v,0,...point(i),...point(i+1));
+    }
+    const count=Math.min(27,Math.floor(length/(.036*unit)));
+    for(let i=0;i<count;i++) {
+      const f=gap+i*(1-gap)/count;
+      if(f+.02<end)gem(dots,f,.0048+.0019*f,8);
+    }
+    gem(light,end,.044+spark*.035,18);
+    gem(star,end,.028+spark*.023,8,.37);
+    gl.uniformMatrix4fv(matrix,false,screen);
+    gl.uniform1i(mode,3);
+    gl.disableVertexAttribArray(color);
+    gl.disable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+    ink(dots,[1,.832,.41],alpha*Math.min(1,beam*3)*.94);
+    ink(light,[1,.658,.08],alpha*beam*(.25+.18*spark));
+    ink(star,[1,.956,.70],alpha*Math.min(1,beam*4));
+    gl.disable(gl.BLEND);
+    gl.enable(gl.DEPTH_TEST);
+    gl.enableVertexAttribArray(color);
+  }
   function draw(target, camera, progress, light, presence, pose, actor) {
     if(gl.isContextLost()) throw new Error('WebGL context lost');
     if (target && prepared?.target!==target) prepared=prepare(target);
@@ -1013,8 +1387,10 @@ function create(canvas, source, redraw) {
     gl.enable(gl.BLEND);
     gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
     const [x,,z]=pose?pose.center:target?D.along(target,progress):[0,0,0];
-    const pathAlpha=target ? actor??(1-D.phase(cut,.4,1)) : 0;
-    if(presence && pathAlpha>.001 && reader===undefined) {
+    const visibility=target ? actor??(1-D.phase(cut,.4,1)) : 0;
+    const point=pose?.point;
+    const pathAlpha=visibility*(1-(point?.spread || 0));
+    if(presence && visibility>.001 && reader===undefined) {
       // The route and row remain usable even without the optional character.
       try { reader=loadReader(); } catch { reader=null; }
     }
@@ -1024,7 +1400,9 @@ function create(canvas, source, redraw) {
       ink(dots,[.99,.80,.40],pathAlpha*.34);
       ink(dots.slice(0,Math.round(progress*(dots.length/36))*36),[1,.88,.52],pathAlpha);
       const center=[];
-      if(guideVisible && pose)shadow(pose,x,z,pathAlpha);
+      if(guideVisible && pose) {
+        if (!point) shadow(pose,x,z,pathAlpha);
+      }
       else disc(center,x,z,.051,.01,24);
       ink(center,[1,.87,.47],pathAlpha);
     }
@@ -1033,13 +1411,27 @@ function create(canvas, source, redraw) {
       ink(prepared.glow,[1,.57,.085],light*.19);
       ink(prepared.halo,[1,.66,.13],light*.44);
       ink(prepared.border,[1,.91,.52],light);
-      ink(prepared.arrow,[1,.82,.32],light);
+      ink(prepared.arrow,[1,.82,.32],light*(1-(guideVisible && point ? visibility:0)));
+    }
+    if (guideVisible && point && visibility>.001) {
+      // In the cutaway the reader is in front of the shelving, including
+      // the two aisle ends where a side wall would obscure the sleeve.
+      gl.depthMask(true);
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      gl.depthMask(false);
+      gl.uniformMatrix4fv(matrix,false,D.projection(point.camera,w/h));
+      compass(x,z,visibility*point.spread);
+      shadow(pose,x,z,visibility);
     }
     gl.disable(gl.BLEND);
     gl.depthMask(true);
     gl.enableVertexAttribArray(color);
-    if(guideVisible && pose && pathAlpha>.001){
-      opacity(pathAlpha,()=>reader.draw(pose,0,0,0,pathAlpha));
+    if(guideVisible && pose && visibility>.001){
+      opacity(visibility,()=>reader.draw(pose,0,0,0,visibility));
+      if (point) {
+        trail(point,visibility*point.glow,w/h);
+        gl.uniformMatrix4fv(matrix,false,D.projection(camera,w/h));
+      }
     }
     gl.uniform1i(mode,0);
     // A partially transparent desk must not write an opaque silhouette
@@ -1179,6 +1571,7 @@ const LibraryRoomGuide = (() => {
     function toFlat(failed=false) {
       cancelAnimationFrame(frame);
       frame=0; flight=null; enabled=false;
+      delete world.dataset.pointing;
       world.hidden=true;
       for(const button of buttons)button.disabled=true;
       flat.hidden=false;
@@ -1223,7 +1616,7 @@ const LibraryRoomGuide = (() => {
       if(quiet()||direct)flight=null;
       else if (intro) {
         const walk=presence()?itinerary():null;
-        const duration=walk?(walk.land+2.04)*1000:2450+target.distance*235;
+        const duration=walk?(walk.land+(target.level ? LibraryPoint.afterLanding : 2.04))*1000:2450+target.distance*235;
         flight={intro, walk, duration, from:prev, lead:prev?860:0};
       } else if (prev) flight={from:prev, duration: id==='room'||prev.camera.cut<.5?960:630, lead:0};
       panels(); schedule();
@@ -1242,7 +1635,7 @@ const LibraryRoomGuide = (() => {
         if(t>=1)flight=null;
         else if(flight.intro && elapsed>=flight.lead){
           const time=(elapsed-flight.lead)/1000;
-          current=flight.walk?D.performance(target,flight.walk,time,aspect):D.flight(target,t,aspect);
+          current=flight.walk?LibraryPoint.perform(target,flight.walk,time,aspect):D.flight(target,t,aspect);
           const atShelf=flight.walk && time>=flight.walk.turnEnd-.06;
           if(atShelf && !flight.announced){
             flight.announced=true;
@@ -1271,6 +1664,12 @@ const LibraryRoomGuide = (() => {
         current={camera:D.view(target,mode,aspect),progress:1,light:1,pose:mode==='room'?rest():null};
         if(world.dataset.mode!==mode)panels();
       }
+      const pointing = flight?.intro && current.pose?.point?.beam > .12 && current.actor>.94;
+      if(pointing && !world.dataset.pointing) {
+        world.dataset.pointing=target.level.key;
+        signal.textContent='棚全体で上から ' + target.row + ' 段目';
+        if(caption)caption.textContent=target.unit+'の'+target.title+'です。';
+      } else if (!pointing && world.dataset.pointing) delete world.dataset.pointing;
       try {
         shared.renderer.draw(target,current.camera,current.progress,current.light,presence(),current.pose,current.actor);
       } catch(error) {
@@ -1548,7 +1947,7 @@ function directory(host, asset, fallback, groups = []) {
   const presence = () => asset.hasReader() && document.body.classList.contains('pwa-librarian-presence');
   const quiet = () => reduce.matches || document.body.classList.contains('pwa-quiet-motion');
   let id, plan, target, start, last, blend, follow = false;
-  let group;
+  let group, pointing;
   let raf = 0, active = false, dead = false;
   const renderer = LibraryRoomRenderer.create(canvas,asset,schedule);
   const levels = roomLevels(host,frame,asset.map,schedule);
@@ -1563,12 +1962,18 @@ function directory(host, asset, fallback, groups = []) {
   function finish() {
     start = undefined;
     blend = null;
+    if (pointing) pointing.start = pointing.entered = -Infinity;
     if (active && target && Boolean(plan) !== presence()) {
       plan = presence() ? LibraryMotion.plan(target.path, target.yaw, .225) : null;
     }
     schedule();
   }
+  function clearPoint() {
+    pointing = null;
+    delete frame.dataset.pointing;
+  }
   function setView(close, seconds) {
+    clearPoint();
     levels.reset();
     follow = close;
     blend = seconds && !quiet() && last ? {from:last, seconds} : null;
@@ -1660,7 +2065,23 @@ function directory(host, asset, fallback, groups = []) {
     try {
       const settled = follow && target && !blend && time >= duration;
       const focus = settled ? levels.layout(target,group,camera,w,h) : scene;
-      renderer.draw(focus,camera,progress,light,presence(),pose,actor);
+      if (settled && plan && presence() && focus?.level) {
+        if (pointing?.focus !== focus) {
+          // Retarget the hand without restarting or skipping the entrance fade.
+          pointing = {focus,start:now,entered:pointing?.entered ?? now,previous:pointing?.pose?.point};
+          frame.dataset.pointing = focus.level.key;
+        }
+        const t = quiet() ? LibraryPoint.duration : Math.min(LibraryPoint.duration,(now-pointing.start)/1000);
+        const previous = pointing.previous;
+        const cue = LibraryPoint.point(focus,plan,camera,aspect,t,{directory:true,previous});
+        pointing.pose = cue;
+        const opacity = quiet() ? 1 : D.phase(now-pointing.entered,0,240);
+        renderer.draw(focus,camera,progress,light,true,cue,opacity);
+        if (t<LibraryPoint.duration) schedule();
+      } else {
+        if (pointing) clearPoint();
+        renderer.draw(focus,camera,progress,light,presence(),pose,actor);
+      }
       last = {target:scene,camera,light,actor,pose,progress};
     } catch {
       lost();
@@ -1683,6 +2104,7 @@ function directory(host, asset, fallback, groups = []) {
           camera:{...overview, yaw:overview.yaw-.11, pitch:.94, span:overview.span*1.13}}};
       }
     } else {
+      clearPoint();
       levels.reset();
       cancelAnimationFrame(raf);
       raf = 0;
@@ -1700,6 +2122,7 @@ function directory(host, asset, fallback, groups = []) {
   }
   function close() {
     dead = true;
+    clearPoint();
     levels.reset();
     cancelAnimationFrame(raf);
     observer.disconnect();
