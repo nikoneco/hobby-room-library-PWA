@@ -138,67 +138,109 @@ const COVER_CACHE = 'shumi-library-covers-v1';
 const COVER_LIMIT = 120;
 const COVER_BYTES = 256 * 1024;
 const COVER_TIMEOUT = 3500;
+const COVER_RECHECK_WINDOW = 7 * 24 * 3600 * 1000;
 const COVER_URL = /^https:\/\/img\.hanmoto\.com\/bd\/img\/(?:\d{13}|\d{9}[\dXx])_600\.jpg\?shumi-cover=1$/;
 let coverWrites = Promise.resolve();
-
-async function readCover_(key) {
-  const cache = await caches.open(COVER_CACHE);
-  const hit = await cache.match(key);
-  if (hit && Number(hit.headers.get('X-Cover-Expires')) > Date.now()) return hit;
-  if (hit) await cache.delete(key);
-}
+const coverRequests = new Map();
 
 function coverExpiry_(headers) {
   const policy = headers.get('cache-control') || '';
   if (/\b(?:no-store|no-cache|private)\b/i.test(policy)) return 0;
   const maxAge = Number(policy.match(/(?:^|,)\s*max-age=(\d+)\s*(?:,|$)/i)?.[1]);
-  const ttl = Math.min(21600, maxAge) - Number(headers.get('age') || 0);
+  const age = Math.max(0, Number(headers.get('age') || 0));
+  const ttl = Math.min(21600, maxAge) - age;
   return ttl > 0 ? Date.now() + ttl * 1000 : 0;
 }
 
-async function saveCover_(key, blob, expires) {
-  if (!expires || !blob.size || blob.size > COVER_BYTES || typeof createImageBitmap !== 'function') return;
-  // Validate off the display path. Never persist a decode failure or the
-  // provider's "no image" thumbnail. The page retains its own fallback chain.
-  const bitmap = await createImageBitmap(blob);
-  const usable = bitmap.width && bitmap.height && !(bitmap.width === 50 && bitmap.height === 71);
-  bitmap.close();
-  if (!usable) return;
+function coverTag_(headers) {
+  const tag = headers.get('etag') || '';
+  return /^"[^"]{1,256}"$/.test(tag) ? tag : '';
+}
+
+function writeCover_(key, blob, expires, tag) {
   // Serialize only mutation/eviction, never network or cache reads.
   coverWrites = coverWrites.then(async () => {
     const cache = await caches.open(COVER_CACHE);
+    if (!blob) return cache.delete(key);
     const keys = await cache.keys();
     const excess = keys.length + (keys.some(item => item.url === key) ? 0 : 1) - COVER_LIMIT;
     for (let i = 0; i < excess; i++) await cache.delete(keys[i]);
     await cache.put(key, new Response(blob, { headers: {
-      'Content-Type': 'image/jpeg', 'X-Cover-Expires': String(expires)
+      'Content-Type': 'image/jpeg', 'X-Cover-Expires': String(expires),
+      'X-Cover-Checked': String(Date.now()), 'ETag': tag
     }}));
   }).catch(() => {}); // Storage can be full or unavailable in a private tab.
   return coverWrites;
 }
 
-async function loadCover_(key) {
-  const hit = await readCover_(key).catch(() => null);
-  if (hit) return { response: hit };
+async function saveCover_(key, blob, headers) {
+  const expires = coverExpiry_(headers);
+  if (!expires || !blob.size || blob.size > COVER_BYTES || typeof createImageBitmap !== 'function') return;
+  // Never persist a decode failure or the provider's "no image" thumbnail.
+  const bitmap = await createImageBitmap(blob);
+  const usable = bitmap.width && bitmap.height && !(bitmap.width === 50 && bitmap.height === 71);
+  bitmap.close();
+  if (usable) return writeCover_(key, blob, expires, coverTag_(headers));
+}
+
+function isCoverJpeg_(response) {
+  return response?.status === 200 && /^image\/jpeg(?:;|$)/i.test(response.headers.get('content-type') || '');
+}
+
+async function fetchCover_(key, hit) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), COVER_TIMEOUT);
   try {
     const url = new URL(key);
     url.search = '';
-    const response = await fetch(url.href, {
-      mode: 'cors', credentials: 'omit', redirect: 'error', signal: controller.signal
-    });
-    if (response.status !== 200 || !/^image\/jpeg(?:;|$)/i.test(response.headers.get('content-type') || '')) {
-      return { response: new Response(null, { status: response.status === 404 ? 404 : 502 }) };
+    const options = { mode: 'cors', credentials: 'omit', redirect: 'error', signal: controller.signal };
+    const tag = hit && coverTag_(hit.headers);
+    const elapsed = hit && Date.now() - Number(hit.headers.get('X-Cover-Checked'));
+    if (tag && elapsed >= 0 && elapsed < COVER_RECHECK_WINDOW) {
+      // An explicit If-None-Match header requires a preflight this host rejects.
+      // A simple HEAD can validate the saved bytes without downloading them.
+      const head = await fetch(url.href, { ...options, method: 'HEAD', cache: 'no-store' }).catch(() => null);
+      if (isCoverJpeg_(head) && coverTag_(head.headers) === tag) {
+        const expires = coverExpiry_(head.headers);
+        const blob = expires && await hit.blob().catch(() => null);
+        if (blob?.size && blob.size <= COVER_BYTES) {
+          return { blob, save: writeCover_(key, blob, expires, tag) };
+        }
+      }
     }
+    const response = await fetch(url.href, { ...options, cache: hit ? 'reload' : 'default' });
+    if (response.status === 404 || response.status === 410) {
+      // <img> can't distinguish HTTP status from DNS/timeout errors. Reuse
+      // the existing 50x71 missing-cover signal without displaying or caching it.
+      return { missing: true, save: hit && writeCover_(key, null) };
+    }
+    if (!isCoverJpeg_(response)) return {};
     const blob = await response.blob();
-    return {
-      response: new Response(blob, { headers: { 'Content-Type': 'image/jpeg' } }),
-      save: saveCover_(key, blob, coverExpiry_(response.headers)).catch(() => {})
-    };
+    const clear = hit ? writeCover_(key, null) : Promise.resolve();
+    const save = clear.then(() => saveCover_(key, blob, response.headers)).catch(() => {});
+    return { blob, save };
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function loadCover_(key) {
+  const hit = await caches.open(COVER_CACHE).then(cache => cache.match(key)).catch(() => null);
+  if (hit && Number(hit.headers.get('X-Cover-Expires')) > Date.now()) return { response: hit };
+  // Share one validation or download, but give each <img> its own response.
+  let pending = coverRequests.get(key);
+  if (!pending) {
+    pending = fetchCover_(key, hit).catch(() => ({}));
+    coverRequests.set(key, pending);
+    pending.then(item => item.save).finally(() => coverRequests.delete(key));
+  }
+  const { missing, blob, save } = await pending;
+  const response = missing
+    ? new Response('<svg xmlns="http://www.w3.org/2000/svg" width="50" height="71"/>',
+      { headers: { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'no-store' } })
+    : blob ? new Response(blob, { headers: { 'Content-Type': 'image/jpeg' } })
+      : new Response(null, { status: 502 });
+  return { response, save };
 }
 
 self.addEventListener('fetch', event => {

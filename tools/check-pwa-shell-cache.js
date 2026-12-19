@@ -191,6 +191,12 @@ async function checkCoverCache(source) {
   const url = n => base + (9780000000000 + n) + '_600.jpg?shumi-cover=1';
   const image = { mode: 'no-cors', destination: 'image' };
   let now = Date.now();
+  const methods = [];
+  let etag = '"first"';
+  let version = '0';
+  let headStatus = 200;
+  let responsePolicy = 'public, max-age=86400';
+  let age = 0;
   const worker = createWorker(source, {
     globals: {
       Date: { now: () => now },
@@ -207,7 +213,18 @@ async function checkCoverCache(source) {
       assert.equal(options.redirect, 'error');
       assert.equal(new URL(request).search, '');
       const id = Number(request.slice(base.length, base.length + 13)) - 9780000000000;
+      if (id === 0) {
+        const head = options.method === 'HEAD';
+        methods.push(options.method || 'GET');
+        if (head) assert.equal(options.cache, 'no-store');
+        return new Response(head ? null : version, {
+          status: head ? headStatus : 200,
+          headers: { 'Content-Type': 'image/jpeg', ETag: etag, 'Cache-Control': responsePolicy, Age: String(age) }
+        });
+      }
       if (id === 1) return new Response(null, { status: 404 });
+      if (id === 201) return new Response(null, { status: 410 });
+      if (id === 202) return new Response(null, { status: 503 });
       if (id === 2) throw Error('DNS failure');
       if (id === 3) return new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(Error('timeout'))));
       const body = ({ 4: 'dummy', 5: 'broken', 6: 'x'.repeat(256 * 1024 + 1) })[id] || String(id);
@@ -221,15 +238,55 @@ async function checkCoverCache(source) {
   assert.equal(await worker.request(url(0).split('?')[0], image), undefined);
   assert.equal(await worker.request(url(0).replace('img.hanmoto.com', 'other.test'), image), undefined);
   assert.equal(await worker.request(url(0), { ...image, destination: 'script' }), undefined);
+  const cache = await worker.caches.open(cacheName);
+  await cache.put(url(1), new Response('prior version', {
+    headers: { 'Content-Type': 'image/jpeg', 'X-Cover-Expires': String(now + 1000) }
+  }));
+  assert.equal(await (await request(1)).text(), 'prior version', 'keep a still-fresh cover saved before validators');
+  assert.equal(worker.requests.length, 0);
   assert.equal(await (await request(0)).text(), '0');
   assert.equal(await (await request(0)).text(), '0');
   assert.equal(worker.requests.length, 1, 'reopening the image uses its own cache');
   now += 6 * 3600 * 1000;
+  const parallel = await Promise.all([request(0), request(0), request(0)]);
+  for (const item of parallel) assert.equal(await item.text(), '0');
+  assert.deepEqual(methods.splice(0), ['GET', 'HEAD'], 'one validation is shared, without a second image download');
   await request(0);
-  assert.equal(worker.requests.length, 2, 'a cover is checked again in at most six hours');
-  for (const id of [1, 2, 3, 7]) assert.equal((await request(id)).ok, false);
+  assert.equal(methods.length, 0, 'a matching tag renews the fresh window');
+  now += 24 * 3600 * 1000;
+  etag = '"second"';
+  version = '1';
+  assert.equal(await (await request(0)).text(), '1', 'changed bytes must replace the old JPEG');
+  assert.deepEqual(methods.splice(0), ['HEAD', 'GET']);
+  now += 24 * 3600 * 1000;
+  headStatus = 405;
+  assert.equal(await (await request(0)).text(), '1');
+  assert.deepEqual(methods.splice(0), ['HEAD', 'GET'], 'a rejected HEAD cannot break GET');
+  headStatus = 200;
+  now += 7 * 24 * 3600 * 1000;
+  etag = 'W/"weak"';
+  await request(0);
+  assert.deepEqual(methods.splice(0), ['GET'], 'a week-old copy requires a regular download');
+  now += 24 * 3600 * 1000;
+  etag = '"third"';
+  age = 21598;
+  await request(0);
+  assert.deepEqual(methods.splice(0), ['GET'], 'weak validators do not prove identical bytes');
+  now += 2500;
+  responsePolicy = 'private, max-age=86400';
+  age = 0;
+  await request(0);
+  assert.deepEqual(methods.splice(0), ['HEAD', 'GET'], 'respect Age and a changed storage policy');
+  assert.equal(await worker.caches.match(url(0)), undefined);
+  responsePolicy = 'public, max-age=21600';
+  await request(0);
+  for (const id of [1, 201]) {
+    const missing = await request(id);
+    assert.equal(missing.headers.get('Cache-Control'), 'no-store');
+    assert.match(await missing.text(), /width="50" height="71"/, 'only confirmed absence takes the fast fallback');
+  }
+  for (const id of [2, 3, 7, 202]) assert.equal((await request(id)).ok, false);
   for (const id of [4, 5, 6, 8, 9]) assert.equal((await request(id)).ok, true);
-  const cache = await worker.caches.open(cacheName);
   assert.deepEqual((await cache.keys()).map(key => key.url), [url(0)], 'only decodable public covers are saved');
   await Promise.all(Array.from({ length: 121 }, (_, n) => request(10 + n)));
   assert.equal((await cache.keys()).length, 120);

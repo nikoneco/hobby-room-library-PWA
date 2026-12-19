@@ -33,6 +33,38 @@ function harness() {
 }
 const svg = url => decodeURIComponent(url.split(',').slice(1).join(','));
 
+const rakutenBook = {
+  title: '楽天の書影', isbn: '9784757564510', fallbackImageSource: 'RakutenBooks',
+  fallbackImg: 'https://thumbnail.image.rakuten.co.jp/example.jpg?_ex=200x200'
+};
+const hanmotoDirect = 'https://img.hanmoto.com/bd/img/9784757564510_600.jpg?shumi-cover=1';
+const hanmotoLegacy = 'https://hanmoto.com/bd/img/9784757564510_600.jpg';
+const routeStorageKey = 'shumiLibrary.coverRouteHints.v1';
+const routeTtl = 48 * 60 * 60 * 1000;
+
+function routeHarness(storage = new Map(), time = 1000) {
+  const { context, image } = harness();
+  let reads = 0, writes = 0;
+  Object.assign(context.window, {
+    ShumiLibraryPwa: { isPwaShell: true },
+    navigator: { serviceWorker: { controller: {} } }
+  });
+  context.Date = { now: () => time };
+  context.localStorage = {
+    getItem(key) { if (key === routeStorageKey) reads++; return storage.get(key) ?? null; },
+    setItem(key, value) { if (key === routeStorageKey) writes++; storage.set(key, value); }
+  };
+  return {
+    context, storage, setTime(value) { time = value; },
+    counts() { return { reads, writes }; },
+    open(book = rakutenBook) {
+      const img = image();
+      context.setupBookImageElement_(img, book);
+      return img;
+    }
+  };
+}
+
 {
   const { context: c, image } = harness();
   c.window.ShumiLibraryPwa = { isPwaShell: true };
@@ -61,6 +93,168 @@ const svg = url => decodeURIComponent(url.split(',').slice(1).join(','));
   assert.equal(c.buildBookImageCandidates_(b)[0].url, legacy);
   c.localStorage.getItem = () => null;
   assert.equal(c.buildBookImageCandidates_(b)[0].detail, 'SavedCover');
+}
+
+{
+  const h = routeHarness();
+  const img = h.open();
+  assert.equal(img.src, hanmotoDirect);
+  img.load(50, 71);
+  assert.equal(img.src, rakutenBook.fallbackImg, 'confirmed direct absence bypasses legacy');
+  img.onerror();
+  assert.equal(img.src, hanmotoLegacy, 'the original host is still available once');
+  img.load(50, 71);
+  assert.match(img.src, /^data:image\/svg/);
+  assert.deepEqual(img.assignments.slice(0, -1), [hanmotoDirect, rakutenBook.fallbackImg, hanmotoLegacy]);
+  assert.deepEqual(h.counts(), { reads: 1, writes: 0 }, 'failed fallback does not create a hint');
+
+  for (const fallbackImg of ['', hanmotoLegacy, hanmotoDirect]) {
+    const withoutAlternate = h.open({ ...rakutenBook, fallbackImg });
+    withoutAlternate.load(50, 71);
+    assert.equal(withoutAlternate.src, hanmotoLegacy, 'no distinct alternate keeps legacy next');
+  }
+  delete h.context.window.navigator.serviceWorker.controller;
+  const unmanaged = h.open({ ...rakutenBook, fallbackImageSource: 'OpenBD', fallbackImg: 'https://example.test/alternate.jpg' });
+  assert.equal(unmanaged.src, hanmotoDirect.split('?')[0]);
+  unmanaged.load(50, 71);
+  assert.equal(unmanaged.src, 'https://example.test/alternate.jpg', 'an existing CDN dummy also advances to the alternate');
+}
+
+{
+  const h = routeHarness();
+  const img = h.open();
+  img.load(50, 71);
+  img.load();
+  assert.deepEqual(img.assignments, [hanmotoDirect, rakutenBook.fallbackImg]);
+  assert.equal(h.open().src, rakutenBook.fallbackImg, 'the useful route is reused immediately');
+  assert.deepEqual(JSON.parse(h.storage.get(routeStorageKey)), [[rakutenBook.isbn, rakutenBook.fallbackImg, 1000]]);
+  assert.deepEqual(h.counts(), { reads: 1, writes: 1 });
+
+  const reloaded = routeHarness(h.storage, 1000 + routeTtl - 1);
+  const reused = reloaded.open();
+  assert.equal(reused.src, rakutenBook.fallbackImg, 'a fresh page uses the matching, live candidate');
+  reused.load();
+  assert.deepEqual(reused.assignments, [rakutenBook.fallbackImg]);
+  assert.deepEqual(reloaded.counts(), { reads: 1, writes: 0 }, 'reuse never extends the timestamp');
+  for (const changes of [
+    { fallbackImg: 'https://thumbnail.image.rakuten.co.jp/new.jpg' },
+    { fallbackImageSource: 'OpenBD' },
+    { isbn: '9784098501809' },
+    { img: 'https://example.test/custom.jpg' }
+  ]) {
+    assert.notEqual(reloaded.open({ ...rakutenBook, ...changes }).src, rakutenBook.fallbackImg);
+  }
+  assert.deepEqual(reloaded.counts(), { reads: 1, writes: 0 }, 'candidate plans share a single storage read');
+  reloaded.setTime(1000 + routeTtl);
+  assert.equal(reloaded.open().src, hanmotoDirect, 'reuse expires in the same open page');
+  assert.equal(routeHarness(h.storage, 1000 + routeTtl).open().src, hanmotoDirect, 'reuse expires on reload');
+  h.setTime(1000 + routeTtl);
+  assert.equal(h.open().src, hanmotoDirect, 'learning the hint does not leave an unbounded in-memory route');
+}
+
+for (const fail of [img => img.onerror(), img => img.load(50, 71)]) {
+  const h = routeHarness(new Map([[routeStorageKey, JSON.stringify([[rakutenBook.isbn, rakutenBook.fallbackImg, 1000]])]]));
+  const img = h.open();
+  assert.equal(img.src, rakutenBook.fallbackImg);
+  fail(img);
+  assert.equal(img.src, hanmotoDirect, 'a failed hint falls through to direct');
+  img.load(50, 71);
+  assert.equal(img.src, hanmotoLegacy, 'known missing direct never retries the same failing Rakuten candidate');
+  img.onerror();
+  assert.match(img.src, /^data:image\/svg/);
+  assert.deepEqual(img.assignments.slice(0, -1), [rakutenBook.fallbackImg, hanmotoDirect, hanmotoLegacy]);
+  assert.deepEqual(JSON.parse(h.storage.get(routeStorageKey)), []);
+  assert.equal(routeHarness(h.storage).open().src, hanmotoDirect, 'hint invalidation survives reload');
+}
+
+{
+  const h = routeHarness();
+  const transient = h.open();
+  transient.onerror();
+  assert.equal(transient.src, hanmotoLegacy, 'a network error keeps the original provider first');
+  transient.onerror();
+  transient.load();
+  assert.deepEqual(transient.assignments, [hanmotoDirect, hanmotoLegacy, rakutenBook.fallbackImg]);
+  assert.equal(h.counts().writes, 0, 'a success after transient failure cannot create a hint');
+
+  const resolved = h.open();
+  assert.equal(resolved.src, rakutenBook.fallbackImg, 'existing same-page resolution still applies');
+  resolved.onerror();
+  resolved.load(50, 71);
+  assert.equal(resolved.src, hanmotoLegacy, 'direct absence cannot requeue a failed resolved URL');
+  resolved.load();
+  const legacyResolved = h.open();
+  assert.equal(legacyResolved.src, hanmotoLegacy);
+  legacyResolved.onerror();
+  legacyResolved.load(50, 71);
+  legacyResolved.onerror();
+  assert.match(legacyResolved.src, /^data:image\/svg/);
+  assert.deepEqual(legacyResolved.assignments.slice(0, -1), [hanmotoLegacy, hanmotoDirect, rakutenBook.fallbackImg]);
+}
+
+{
+  const h = routeHarness(new Map([[routeStorageKey, JSON.stringify([[rakutenBook.isbn, rakutenBook.fallbackImg, 1000]])]]));
+  const manualUrl = 'https://example.test/manual.jpg';
+  assert.equal(h.open({ ...rakutenBook, fallbackImageSource: 'Manual', fallbackImg: manualUrl }).src, manualUrl);
+  const sensitive = { ...rakutenBook, isSensitive: true };
+  assert.equal(h.open(sensitive).src, h.context.NO_IMAGE_URL);
+  h.storage.set('sensitive', '1');
+  const revealed = h.open(sensitive);
+  assert.equal(revealed.src, hanmotoLegacy);
+  revealed.load(50, 71);
+  revealed.load();
+  h.storage.delete('sensitive');
+  h.context.savedSearchSources_ = new WeakMap([[rakutenBook, { status: 'checking', checked: { then() {} } }]]);
+  assert.match(h.open().src, /^data:image\/svg/, 'a valid hint cannot bypass saved-index verification');
+  assert.deepEqual(h.counts(), { reads: 0, writes: 0 });
+  const gas = routeHarness(h.storage);
+  gas.context.window.ShumiLibraryPwa.isPwaShell = false;
+  assert.equal(gas.open().src, hanmotoLegacy, 'GAS never reads or uses a hint');
+  assert.deepEqual(gas.counts(), { reads: 0, writes: 0 });
+}
+
+for (const changes of [
+  { fallbackImageSource: 'OpenBD' },
+  { fallbackImg: 'https://thumbnail.image.rakuten.co.jp.example.test/example.jpg' },
+  { isbn: '9784757564511' }
+]) {
+  const h = routeHarness();
+  const book = { ...rakutenBook, ...changes };
+  const img = h.open(book);
+  img.load(50, 71);
+  assert.equal(img.src, book.fallbackImg);
+  img.load();
+  assert.deepEqual(h.counts(), { reads: 0, writes: 0 }, 'only a validated Rakuten route is stored');
+}
+
+{
+  const h = routeHarness();
+  for (let index = 0; index <= 120; index++) {
+    const digits = '978400000' + String(index).padStart(3, '0');
+    const sum = [...digits].reduce((total, digit, position) => total + Number(digit) * (position % 2 ? 3 : 1), 0);
+    const isbn = digits + (10 - sum % 10) % 10;
+    const img = h.open({ ...rakutenBook, isbn });
+    img.load(50, 71);
+    img.load();
+  }
+  const entries = JSON.parse(h.storage.get(routeStorageKey));
+  assert.equal(entries.length, 120);
+  assert(entries[0][0].startsWith('978400000001'), 'the oldest route is evicted');
+  assert.equal(h.counts().reads, 1);
+}
+
+{
+  const h = routeHarness(new Map([[routeStorageKey, '{bad JSON']]));
+  assert.equal(h.open().src, hanmotoDirect);
+  const blocked = routeHarness();
+  const failStorage = () => { throw new Error('Storage disabled'); };
+  blocked.context.localStorage = { getItem: failStorage, setItem: failStorage };
+  const img = blocked.open();
+  assert.equal(img.src, hanmotoDirect);
+  img.load(50, 71);
+  img.load();
+  assert.equal(img.src, rakutenBook.fallbackImg);
+  assert.equal(blocked.open().src, rakutenBook.fallbackImg, 'the in-memory hint works with storage disabled');
 }
 
 {

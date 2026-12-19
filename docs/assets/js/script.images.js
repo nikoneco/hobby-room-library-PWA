@@ -1,8 +1,12 @@
 const IMAGE_LOAD_STATS_QUERY_KEY = 'debugImageStats';
 const IMAGE_LOAD_STATS_STORAGE_KEY = 'shumiLibrary.debugImageStats';
 const BOOK_IMAGE_RESOLVED_CACHE_LIMIT = 256;
+const BOOK_IMAGE_ROUTE_HINT_STORAGE_KEY = 'shumiLibrary.coverRouteHints.v1';
+const BOOK_IMAGE_ROUTE_HINT_LIMIT = 120;
+const BOOK_IMAGE_ROUTE_HINT_TTL_MS = 48 * 60 * 60 * 1000;
 const bookImageResolvedUrls_ = new Map();
 const bookGeneratedCoverUrls_ = new Map();
+let bookImageRouteHints_;
 
 let IMAGE_LOAD_STATS = null;
 let IMAGE_LOAD_STATS_RUN_ID = 0;
@@ -23,6 +27,71 @@ function normalizeBookImageIsbn_(value) {
   const digits = String(value || '').replace(/[^0-9Xx]/g, '').toUpperCase();
   if (digits.length === 10 || digits.length === 13) return digits;
   return '';
+}
+
+function isBookImageRouteHintIsbn_(isbn) {
+  if (/^97[89]\d{10}$/.test(isbn)) {
+    const sum = Array.from(isbn).reduce((total, digit, index) => total + Number(digit) * (index % 2 ? 3 : 1), 0);
+    return sum % 10 === 0;
+  }
+  if (/^\d{9}[\dX]$/.test(isbn)) {
+    const sum = Array.from(isbn).reduce((total, digit, index) => total + (digit === 'X' ? 10 : Number(digit)) * (10 - index), 0);
+    return sum % 11 === 0;
+  }
+  return false;
+}
+
+function isBookImageRouteHintUrl_(url) {
+  return typeof url === 'string' && url.length <= 2048 && url.startsWith('https://thumbnail.image.rakuten.co.jp/');
+}
+
+function isBookImageRouteHintFresh_(confirmedAt, now) {
+  return Number.isSafeInteger(confirmedAt) && confirmedAt >= 0 && confirmedAt <= now &&
+    now - confirmedAt < BOOK_IMAGE_ROUTE_HINT_TTL_MS;
+}
+
+function getBookImageRouteHints_() {
+  if (bookImageRouteHints_) return bookImageRouteHints_;
+  bookImageRouteHints_ = new Map();
+  try {
+    const entries = JSON.parse(localStorage.getItem(BOOK_IMAGE_ROUTE_HINT_STORAGE_KEY));
+    if (!Array.isArray(entries)) return bookImageRouteHints_;
+    const now = Date.now();
+    for (const entry of entries.slice(-BOOK_IMAGE_ROUTE_HINT_LIMIT)) {
+      if (!Array.isArray(entry) || entry.length !== 3) continue;
+      const [isbn, url, confirmedAt] = entry;
+      if (typeof isbn === 'string' && isBookImageRouteHintIsbn_(isbn) && isBookImageRouteHintUrl_(url) &&
+          isBookImageRouteHintFresh_(confirmedAt, now)) {
+        bookImageRouteHints_.set(isbn, { url, confirmedAt });
+      }
+    }
+  } catch (error) {
+    // Storage is optional. Keep the same fallback path when it is unavailable.
+  }
+  return bookImageRouteHints_;
+}
+
+function saveBookImageRouteHints_() {
+  const now = Date.now();
+  const entries = [];
+  for (const [isbn, hint] of bookImageRouteHints_) {
+    if (isBookImageRouteHintFresh_(hint.confirmedAt, now)) entries.push([isbn, hint.url, hint.confirmedAt]);
+  }
+  try {
+    localStorage.setItem(BOOK_IMAGE_ROUTE_HINT_STORAGE_KEY, JSON.stringify(entries));
+  } catch (error) {
+    // The in-memory hint still works when storage is full or disabled.
+  }
+}
+
+function rememberBookImageRouteHint_(route, hint, now) {
+  const { isbn, candidate } = route;
+  if (hint?.url === candidate.url && isBookImageRouteHintFresh_(hint.confirmedAt, now)) return;
+  const hints = getBookImageRouteHints_();
+  hints.delete(isbn);
+  hints.set(isbn, { url: candidate.url, confirmedAt: now });
+  if (hints.size > BOOK_IMAGE_ROUTE_HINT_LIMIT) hints.delete(hints.keys().next().value);
+  saveBookImageRouteHints_();
 }
 
 function buildHanmotoImageUrlFromBook_(book, size) {
@@ -515,12 +584,21 @@ function getBookImageLoadPlan_(book) {
   // Key by the complete current policy, so edited/manual/hidden covers cannot
   // inherit a URL from an older book record or visibility setting.
   const key = JSON.stringify(candidates.map(item => item.url));
-  const resolvedUrl = bookImageResolvedUrls_.get(key);
-  const resolvedIndex = candidates.findIndex(item => item.url === resolvedUrl);
-  if (resolvedIndex > 0) {
-    candidates.unshift(candidates.splice(resolvedIndex, 1)[0]);
+  const rakuten = candidates.find(item => item.label === 'Fallback' && item.detail === 'RakutenBooks' &&
+    isBookImageRouteHintUrl_(item.url));
+  const isbn = rakuten && candidates.some(item => item.detail === 'HanmotoDirect')
+    ? String(book.isbn).replace(/[\s-]/g, '').toUpperCase() : '';
+  const route = isBookImageRouteHintIsbn_(isbn) ? { isbn, candidate: rakuten } : null;
+  const hint = route && getBookImageRouteHints_().get(isbn);
+  // A stored hint can promote a current candidate only. Its URL is never requested directly.
+  const hintedUrl = hint && hint.url === rakuten.url && isBookImageRouteHintFresh_(hint.confirmedAt, Date.now())
+    ? rakuten.url : '';
+  const preferredUrl = bookImageResolvedUrls_.get(key) || hintedUrl;
+  const preferredIndex = candidates.findIndex(item => item.url === preferredUrl);
+  if (preferredIndex > 0) {
+    candidates.unshift(candidates.splice(preferredIndex, 1)[0]);
   }
-  return { key, candidates };
+  return { key, candidates, route, hintedUrl };
 }
 
 const COVER_PREVIEW_DELAY_MS = 150;
@@ -683,6 +761,7 @@ function setupBookImageElement_(img, book, options) {
 
   let currentIndex = -1;
   let settled = false;
+  let directMissing = false;
 
   img.classList.remove('book-image-loaded', 'book-image-preview-kept');
   img.classList.remove('book-image-generated-cover');
@@ -711,9 +790,20 @@ function setupBookImageElement_(img, book, options) {
     if (current && current.label !== 'NO_IMAGE' && img.naturalWidth > 0 &&
         !(img.naturalWidth === 50 && img.naturalHeight === 71)) {
       bookImageResolvedUrls_.delete(plan.key);
-      bookImageResolvedUrls_.set(plan.key, current.url);
-      if (bookImageResolvedUrls_.size > BOOK_IMAGE_RESOLVED_CACHE_LIMIT) {
-        bookImageResolvedUrls_.delete(bookImageResolvedUrls_.keys().next().value);
+      const route = current === plan.route?.candidate ? plan.route : null;
+      const hint = route && getBookImageRouteHints_().get(route.isbn);
+      const now = route && Date.now();
+      const hinted = route && (directMissing || plan.hintedUrl ||
+        (hint?.url === current.url && isBookImageRouteHintFresh_(hint.confirmedAt, now)));
+      if (directMissing && route && !isSensitiveBook_(book) && !savedCoverSource_(book)) {
+        rememberBookImageRouteHint_(route, hint, now);
+      }
+      // A hinted success must also expire in an open tab.
+      if (!hinted) {
+        bookImageResolvedUrls_.set(plan.key, current.url);
+        if (bookImageResolvedUrls_.size > BOOK_IMAGE_RESOLVED_CACHE_LIMIT) {
+          bookImageResolvedUrls_.delete(bookImageResolvedUrls_.keys().next().value);
+        }
       }
     }
 
@@ -738,6 +828,13 @@ function setupBookImageElement_(img, book, options) {
     if (current && bookImageResolvedUrls_.get(plan.key) === current.url) {
       bookImageResolvedUrls_.delete(plan.key);
     }
+    if (current && current === plan.route?.candidate) {
+      const hints = getBookImageRouteHints_();
+      if (hints.get(plan.route.isbn)?.url === current.url) {
+        hints.delete(plan.route.isbn);
+        saveBookImageRouteHints_();
+      }
+    }
     const nextIndex = currentIndex + 1;
     if (nextIndex < candidates.length) {
       setCandidate(nextIndex);
@@ -748,12 +845,12 @@ function setupBookImageElement_(img, book, options) {
   }
 
   img.onerror = function() {
-    if (bookImageLoads_.get(img) !== load) return;
+    if (settled || bookImageLoads_.get(img) !== load) return;
     moveNextCandidate();
   };
 
   img.onload = function() {
-    if (bookImageLoads_.get(img) !== load) return;
+    if (settled || bookImageLoads_.get(img) !== load) return;
     const current = candidates[currentIndex];
 
     if (!current) {
@@ -767,6 +864,14 @@ function setupBookImageElement_(img, book, options) {
       img.naturalHeight === 71 &&
       current.label !== 'NO_IMAGE'
     ) {
+      if (current.detail === 'HanmotoDirect') {
+        directMissing = true;
+        const nextIndex = currentIndex + 1;
+        // Confirmed absence can skip the slow legacy host. Keep it once if the
+        // alternate fails. Network errors take the original order via onerror.
+        const fallbackIndex = candidates.findIndex((item, index) => index >= nextIndex && item.label === 'Fallback');
+        if (fallbackIndex > nextIndex) candidates.splice(nextIndex, 0, candidates.splice(fallbackIndex, 1)[0]);
+      }
       moveNextCandidate();
       return;
     }
