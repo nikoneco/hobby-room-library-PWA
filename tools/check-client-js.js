@@ -1154,6 +1154,39 @@ assertEqual(groupedSearchPresentation.displayItemCount, 5, 'search presentation 
 assertEqual(groupedSearchPresentation.entries[0].kind, 'series', 'first repeated series becomes one series result');
 assertEqual(groupedSearchPresentation.entries[0].title, 'フラジャイル', 'series result uses canonical series title');
 assertEqual(groupedSearchPresentation.entries[0].representativeBook.title, 'フラジャイル 1', 'series result uses first matching cover representative');
+{
+  const originalCreateElement = sandbox.document.createElement;
+  const cover = { naturalWidth: 300, naturalHeight: 430 };
+  const frame = sandbox.__createRenderNode();
+  const foil = { classList: createMutableClassList() };
+  const side = sandbox.__createRenderNode();
+  side.replaceChildren = () => { side.children = []; };
+  const parts = { '.series-box-frame': frame, '.series-box-foil': foil, '.series-box-spines': side };
+  const draws = [];
+  sandbox.document.createElement = tag => {
+    if (tag === 'canvas') return { getContext: () => ({ drawImage: image => draws.push(image) }) };
+    assertEqual(tag, 'span', 'a box never creates additional cover images');
+    return { isConnected: true, style: createStyle(), querySelector: selector => parts[selector] };
+  };
+  try {
+    const title = '長い題名 <特別版> & 続編';
+    const box = sandbox.createSeriesBox_(cover, title, 123);
+    assertEqual(frame.children[0], cover, 'the box keeps the existing representative image');
+    assertEqual(foil.textContent, title, 'foil lettering uses unparsed text');
+    box.finishCover(cover, { label: 'Hanmoto600' });
+    assertEqual(draws.length, 15, 'spine decoration is bounded even for long series');
+    assert(draws.every(image => image === cover), 'spines sample only the displayed jacket');
+    assertEqual(side.children.length, 1, 'the spine strip uses one canvas');
+    box.finishCover(cover, { label: 'NO_IMAGE', detail: 'SensitiveHidden' });
+    assertEqual(side.children.length, 0, 'hidden covers leave no spine artwork');
+    box.finishCover(cover, { generated: true });
+    assertEqual(draws.length, 15, 'hidden and generated covers are never sampled');
+    sandbox.createSeriesBox_(cover, title, 2).finishCover(cover, { label: 'Manual' });
+    assertEqual(draws.length, 17, 'a two-volume series gets exactly two spines');
+  } finally {
+    sandbox.document.createElement = originalCreateElement;
+  }
+}
 assertEqual(
   groupedSearchPresentation.entries[0].genreMeta.map(item => `${item.category}:${item.name}`).join(','),
   'story:医療,status:連載中,theme:仕事',

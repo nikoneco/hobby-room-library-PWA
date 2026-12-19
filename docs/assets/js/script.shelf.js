@@ -2010,6 +2010,60 @@ function renderShelfView_(data, result) {
   return container;
 }
 
+// A cloth slipcase has a fixed front and a deeper opening for longer series.
+// All three planes share the same edges, including on affine-only renderers.
+function createSeriesBox_(img, title, ownedCount) {
+  const colors = ['#263458', '#593854', '#55303a', '#144639', '#51412a', '#144663', '#833c27'];
+  let hash = 0;
+  for (const letter of title) hash = (Math.imul(hash, 31) + letter.codePointAt(0)) >>> 0;
+  const spines = Math.max(2, Math.min(15, Math.floor(ownedCount) || 2));
+  const depth = 52 + spines * 4;
+  const width = 202 + depth;
+  const stage = document.createElement('span');
+  stage.className = 'series-box-stage';
+  stage.style.setProperty('--case-cloth', colors[hash % colors.length]);
+  stage.style.setProperty('--case-ratio', String(width / 340));
+  stage.style.setProperty('--case-face', (202 / width * 100) + '%');
+  stage.style.setProperty('--case-skew', -Math.atan(28 / depth) + 'rad');
+  stage.style.setProperty('--case-stripe', (100 / spines) + '%');
+  stage.innerHTML = `
+    <span class="series-box">
+      <span class="series-box-top" aria-hidden="true"></span>
+      <span class="series-box-front">
+        <span class="series-box-frame"></span>
+        <span class="series-box-foil" aria-hidden="true"></span>
+      </span>
+      <span class="series-box-side" aria-hidden="true"><span class="series-box-spines"></span></span>
+    </span>`;
+  stage.querySelector('.series-box-frame').appendChild(img);
+  const foil = stage.querySelector('.series-box-foil');
+  foil.textContent = title;
+  if (title.length > 11) foil.classList.add('compact');
+
+  // Paint only from the existing, policy-checked cover. No per-volume requests,
+  // pixel reads, or saved copies. The spine pattern is decorative, not inventory.
+  function finishCover(cover, candidate) {
+    const side = stage.querySelector('.series-box-spines');
+    side.replaceChildren();
+    if (!stage.isConnected || !cover.naturalWidth || !cover.naturalHeight ||
+        !candidate || candidate.label === 'NO_IMAGE' || candidate.generated) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = depth;
+    canvas.height = 182;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const step = depth / spines;
+    const slice = Math.min(cover.naturalWidth, cover.naturalHeight * step / canvas.height);
+    for (let i = 0; i < spines; i++) {
+      // Stagger the jacket samples so adjacent spines don't form a squeezed face.
+      const x = (cover.naturalWidth - slice) * ((0.5 + i * 0.618) % 1);
+      ctx.drawImage(cover, x, 0, slice, cover.naturalHeight, i * step, 0, step + 0.5, canvas.height);
+    }
+    side.appendChild(canvas);
+  }
+  return { stage, finishCover };
+}
+
 let revealResultBookForReturn_ = null;
 
 function resetResultRenderQueue_() {
@@ -2269,29 +2323,33 @@ function createSearchResultSeriesCard_(group, viewMode, displayIndex) {
   const representativeBook = group && group.representativeBook ? group.representativeBook : {};
   const title = getSearchResultSeriesTitle_(group);
   const matchCount = Array.isArray(group && group.books) ? group.books.length : 0;
+  const ownedCount = group.ownedCount || matchCount;
+  const isList = viewMode === 'list';
   const genreMeta = Array.isArray(group && group.genreMeta)
     ? group.genreMeta
     : getSearchResultSeriesGenreMeta_(group);
   const card = document.createElement('button');
   card.type = 'button';
-  card.className = viewMode === 'list'
+  card.className = isList
     ? 'book-card list search-series-card'
     : 'book-card search-series-card';
   card.dataset.bookLiftIndex = displayIndex;
-  card.setAttribute('aria-label', `${title}。シリーズの所蔵${group.ownedCount || matchCount}冊を見る。検索一致${matchCount}冊`);
+  card.setAttribute('aria-label', `${title}。シリーズの所蔵${ownedCount}冊${isList ? 'を見る' : 'の箱を開く'}。検索一致${matchCount}冊`);
   setBookRevealIndex_(card, displayIndex);
   card.onclick = function() {
     showSearchResultSeriesPanel_(group);
   };
 
   const img = document.createElement('img');
-  img.className = viewMode === 'list' ? 'list-thumb search-series-cover' : 'book-cover search-series-cover';
+  img.className = isList ? 'list-thumb search-series-cover' : 'book-cover search-series-cover';
   img.alt = representativeBook.title || `${title}の代表表紙`;
+  const box = isList ? null : createSeriesBox_(img, title, ownedCount);
   setupBookImageElement_(img, representativeBook, {
+    onSettled: box?.finishCover,
     track: true,
     trackKey: getBookImageTrackKey_(representativeBook, group.originalIndex),
-    loading: displayIndex < (viewMode === 'list' ? 8 : 4) ? 'eager' : 'lazy',
-    fetchPriority: displayIndex < (viewMode === 'list' ? 8 : 4) ? 'high' : 'low'
+    loading: displayIndex < (isList ? 8 : 4) ? 'eager' : 'lazy',
+    fetchPriority: displayIndex < (isList ? 8 : 4) ? 'high' : 'low'
   });
 
   const content = document.createElement('div');
@@ -2300,18 +2358,18 @@ function createSearchResultSeriesCard_(group, viewMode, displayIndex) {
     <div class="search-series-kicker">${uiIcon_('collection', 'ui-icon-inline')}<span>シリーズ</span></div>
     <div class="book-title">${escapeHtml(title)}</div>
     <div class="genre-chip-wrap search-series-genres">${buildGenreChips({ genreMeta }, { limit: 3, interactive: false })}</div>
-    <div class="search-series-match-count">所蔵 ${group.ownedCount || matchCount}冊・検索一致 ${matchCount}冊</div>
-    <div class="book-open-cue${viewMode === 'list' ? ' list-open-cue' : ''}" aria-hidden="true"><span>シリーズ全体を見る</span>${uiIcon_('chevronDown', 'book-open-cue-icon')}</div>
+    <div class="search-series-match-count">所蔵 ${ownedCount}冊・検索一致 ${matchCount}冊</div>
+    <div class="book-open-cue${isList ? ' list-open-cue' : ''}" aria-hidden="true"><span>${isList ? 'シリーズ全体を見る' : '箱を開く'}</span>${uiIcon_('chevronDown', 'book-open-cue-icon')}</div>
   `;
 
-  if (viewMode === 'list') {
+  if (isList) {
     const row = document.createElement('div');
     row.className = 'list-row search-series-list-row';
     row.appendChild(img);
     row.appendChild(content);
     card.appendChild(row);
   } else {
-    card.appendChild(img);
+    card.appendChild(box.stage);
     card.appendChild(content);
   }
 

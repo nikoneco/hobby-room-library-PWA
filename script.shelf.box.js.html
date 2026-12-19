@@ -1,0 +1,55 @@
+<script>
+// A cloth slipcase has a fixed front and a deeper opening for longer series.
+// All three planes share the same edges, including on affine-only renderers.
+function createSeriesBox_(img, title, ownedCount) {
+  const colors = ['#263458', '#593854', '#55303a', '#144639', '#51412a', '#144663', '#833c27'];
+  let hash = 0;
+  for (const letter of title) hash = (Math.imul(hash, 31) + letter.codePointAt(0)) >>> 0;
+  const spines = Math.max(2, Math.min(15, Math.floor(ownedCount) || 2));
+  const depth = 52 + spines * 4;
+  const width = 202 + depth;
+  const stage = document.createElement('span');
+  stage.className = 'series-box-stage';
+  stage.style.setProperty('--case-cloth', colors[hash % colors.length]);
+  stage.style.setProperty('--case-ratio', String(width / 340));
+  stage.style.setProperty('--case-face', (202 / width * 100) + '%');
+  stage.style.setProperty('--case-skew', -Math.atan(28 / depth) + 'rad');
+  stage.style.setProperty('--case-stripe', (100 / spines) + '%');
+  stage.innerHTML = `
+    <span class="series-box">
+      <span class="series-box-top" aria-hidden="true"></span>
+      <span class="series-box-front">
+        <span class="series-box-frame"></span>
+        <span class="series-box-foil" aria-hidden="true"></span>
+      </span>
+      <span class="series-box-side" aria-hidden="true"><span class="series-box-spines"></span></span>
+    </span>`;
+  stage.querySelector('.series-box-frame').appendChild(img);
+  const foil = stage.querySelector('.series-box-foil');
+  foil.textContent = title;
+  if (title.length > 11) foil.classList.add('compact');
+
+  // Paint only from the existing, policy-checked cover. No per-volume requests,
+  // pixel reads, or saved copies. The spine pattern is decorative, not inventory.
+  function finishCover(cover, candidate) {
+    const side = stage.querySelector('.series-box-spines');
+    side.replaceChildren();
+    if (!stage.isConnected || !cover.naturalWidth || !cover.naturalHeight ||
+        !candidate || candidate.label === 'NO_IMAGE' || candidate.generated) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = depth;
+    canvas.height = 182;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const step = depth / spines;
+    const slice = Math.min(cover.naturalWidth, cover.naturalHeight * step / canvas.height);
+    for (let i = 0; i < spines; i++) {
+      // Stagger the jacket samples so adjacent spines don't form a squeezed face.
+      const x = (cover.naturalWidth - slice) * ((0.5 + i * 0.618) % 1);
+      ctx.drawImage(cover, x, 0, slice, cover.naturalHeight, i * step, 0, step + 0.5, canvas.height);
+    }
+    side.appendChild(canvas);
+  }
+  return { stage, finishCover };
+}
+</script>

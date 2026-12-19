@@ -258,29 +258,33 @@ function createSearchResultSeriesCard_(group, viewMode, displayIndex) {
   const representativeBook = group && group.representativeBook ? group.representativeBook : {};
   const title = getSearchResultSeriesTitle_(group);
   const matchCount = Array.isArray(group && group.books) ? group.books.length : 0;
+  const ownedCount = group.ownedCount || matchCount;
+  const isList = viewMode === 'list';
   const genreMeta = Array.isArray(group && group.genreMeta)
     ? group.genreMeta
     : getSearchResultSeriesGenreMeta_(group);
   const card = document.createElement('button');
   card.type = 'button';
-  card.className = viewMode === 'list'
+  card.className = isList
     ? 'book-card list search-series-card'
     : 'book-card search-series-card';
   card.dataset.bookLiftIndex = displayIndex;
-  card.setAttribute('aria-label', `${title}。シリーズの所蔵${group.ownedCount || matchCount}冊を見る。検索一致${matchCount}冊`);
+  card.setAttribute('aria-label', `${title}。シリーズの所蔵${ownedCount}冊${isList ? 'を見る' : 'の箱を開く'}。検索一致${matchCount}冊`);
   setBookRevealIndex_(card, displayIndex);
   card.onclick = function() {
     showSearchResultSeriesPanel_(group);
   };
 
   const img = document.createElement('img');
-  img.className = viewMode === 'list' ? 'list-thumb search-series-cover' : 'book-cover search-series-cover';
+  img.className = isList ? 'list-thumb search-series-cover' : 'book-cover search-series-cover';
   img.alt = representativeBook.title || `${title}の代表表紙`;
+  const box = isList ? null : createSeriesBox_(img, title, ownedCount);
   setupBookImageElement_(img, representativeBook, {
+    onSettled: box?.finishCover,
     track: true,
     trackKey: getBookImageTrackKey_(representativeBook, group.originalIndex),
-    loading: displayIndex < (viewMode === 'list' ? 8 : 4) ? 'eager' : 'lazy',
-    fetchPriority: displayIndex < (viewMode === 'list' ? 8 : 4) ? 'high' : 'low'
+    loading: displayIndex < (isList ? 8 : 4) ? 'eager' : 'lazy',
+    fetchPriority: displayIndex < (isList ? 8 : 4) ? 'high' : 'low'
   });
 
   const content = document.createElement('div');
@@ -289,18 +293,18 @@ function createSearchResultSeriesCard_(group, viewMode, displayIndex) {
     <div class="search-series-kicker">${uiIcon_('collection', 'ui-icon-inline')}<span>シリーズ</span></div>
     <div class="book-title">${escapeHtml(title)}</div>
     <div class="genre-chip-wrap search-series-genres">${buildGenreChips({ genreMeta }, { limit: 3, interactive: false })}</div>
-    <div class="search-series-match-count">所蔵 ${group.ownedCount || matchCount}冊・検索一致 ${matchCount}冊</div>
-    <div class="book-open-cue${viewMode === 'list' ? ' list-open-cue' : ''}" aria-hidden="true"><span>シリーズ全体を見る</span>${uiIcon_('chevronDown', 'book-open-cue-icon')}</div>
+    <div class="search-series-match-count">所蔵 ${ownedCount}冊・検索一致 ${matchCount}冊</div>
+    <div class="book-open-cue${isList ? ' list-open-cue' : ''}" aria-hidden="true"><span>${isList ? 'シリーズ全体を見る' : '箱を開く'}</span>${uiIcon_('chevronDown', 'book-open-cue-icon')}</div>
   `;
 
-  if (viewMode === 'list') {
+  if (isList) {
     const row = document.createElement('div');
     row.className = 'list-row search-series-list-row';
     row.appendChild(img);
     row.appendChild(content);
     card.appendChild(row);
   } else {
-    card.appendChild(img);
+    card.appendChild(box.stage);
     card.appendChild(content);
   }
 
