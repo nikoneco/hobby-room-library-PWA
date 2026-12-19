@@ -2010,6 +2010,126 @@ function renderShelfView_(data, result) {
   return container;
 }
 
+// One small, public image per missing slot. Never feed a thumbnail to the
+// full-cover resolver or let its fallback chain turn a miss into a full JPEG.
+function seriesSpineThumbnailUrl_(book) {
+  if (!window.ShumiLibraryPwa?.isPwaShell || !book || savedCoverSource_(book) ||
+      isSensitiveBook_(book) || String(book.fallbackImageSource || '').trim() === 'Manual') return '';
+  const isbn = normalizeBookImageIsbn_(book.isbn);
+  if (!isBookImageRouteHintIsbn_(isbn)) return '';
+  const candidates = buildBookImageCandidates_(book);
+  const direct = candidates.find(c => c.detail === 'HanmotoDirect');
+  if (!direct) return '';
+  const alternate = candidates.find(c => c.label === 'Fallback' && c.detail === 'RakutenBooks');
+  const match = alternate?.url.match(/^(https:\/\/thumbnail\.image\.rakuten\.co\.jp\/@0_mall\/book\/cabinet\/\d+\/([\dX]+)(?:_\d+)*\.jpg)(?:\?_ex=\d+x\d+)?$/);
+  // Some older Japanese jackets use the eight digits between 9784 and the
+  // check digit. Resize only the book's registered URL, never guess a path.
+  if (match && (match[2] === isbn || (isbn.startsWith('9784') && match[2] === isbn.slice(4, 12)))) {
+    return match[1] + '?_ex=120x120';
+  }
+  return 'https://img.hanmoto.com/bd/img/' + isbn + '_200.jpg';
+}
+
+const spineThumbnailQueue_ = new Map();
+const activeSpineThumbnails_ = new Set();
+let spineThumbnailObserver_ = null;
+
+function canLoadSpineThumbnails_() {
+  return !document.hidden &&
+    !document.body.matches('.modal-open, .cover-fullscreen-open, .pwa-settings-open, .shelf-room-map-modal-open') &&
+    window.navigator.onLine !== false && !window.navigator.connection?.saveData;
+}
+
+function cancelSpineThumbnails_(stage) {
+  const work = spineThumbnailQueue_.get(stage);
+  if (work) {
+    window.clearTimeout(work.timer);
+    spineThumbnailObserver_.unobserve(stage);
+    spineThumbnailQueue_.delete(stage);
+  }
+  for (const request of activeSpineThumbnails_) {
+    if (request.stage === stage) request.cancel();
+  }
+}
+
+function resetSpineThumbnails_() {
+  for (const stage of spineThumbnailQueue_.keys()) cancelSpineThumbnails_(stage);
+  for (const request of activeSpineThumbnails_) request.cancel();
+}
+
+function loadSpineThumbnail_(stage, job) {
+  const image = new window.Image();
+  image.decoding = 'async';
+  image.fetchPriority = 'low';
+  image.referrerPolicy = 'no-referrer';
+  const request = { stage, cancel: () => finish(false) };
+  const timeout = window.setTimeout(request.cancel, 7000);
+  activeSpineThumbnails_.add(request);
+  function finish(ok) {
+    if (!activeSpineThumbnails_.delete(request)) return;
+    window.clearTimeout(timeout);
+    image.onload = image.onerror = null;
+    if (!ok) image.removeAttribute('src');
+    try {
+      if (ok && stage.isConnected && image.naturalWidth > 1 && image.naturalHeight > 1 &&
+          !(image.naturalWidth === 50 && image.naturalHeight === 71)) job.paint(image);
+    } finally {
+      // Never start another request partway through discarding a result view.
+      Promise.resolve().then(pumpSpineThumbnails_);
+    }
+  }
+  image.onload = () => finish(true);
+  image.onerror = request.cancel;
+  image.src = job.url;
+}
+
+function pumpSpineThumbnails_() {
+  if (!spineThumbnailQueue_.size || !canLoadSpineThumbnails_()) return;
+  // Move a box to the back after each slot so neighbouring boxes make progress.
+  while (activeSpineThumbnails_.size < 2) {
+    const work = Array.from(spineThumbnailQueue_.values()).find(item => item.ready);
+    if (!work) break;
+    const { stage, jobs } = work;
+    if (!stage.isConnected) {
+      cancelSpineThumbnails_(stage);
+      continue;
+    }
+    const job = jobs.shift();
+    spineThumbnailQueue_.delete(stage);
+    if (jobs.length) spineThumbnailQueue_.set(stage, work);
+    else spineThumbnailObserver_.unobserve(stage);
+    if (job.current()) loadSpineThumbnail_(stage, job);
+  }
+}
+
+function queueSpineThumbnails_(stage, jobs) {
+  if (!jobs.length || !window.Image || !window.IntersectionObserver) return;
+  if (!spineThumbnailObserver_) {
+    spineThumbnailObserver_ = new window.IntersectionObserver(entries => {
+      for (const entry of entries) {
+        const work = spineThumbnailQueue_.get(entry.target);
+        if (!work) continue;
+        window.clearTimeout(work.timer);
+        work.ready = false;
+        if (!entry.isIntersecting || entry.intersectionRatio < 0.35) continue;
+        work.timer = window.setTimeout(() => {
+          work.ready = true;
+          pumpSpineThumbnails_();
+        }, 400);
+      }
+    }, { threshold: 0.35 });
+    document.addEventListener('visibilitychange', pumpSpineThumbnails_);
+    window.addEventListener('online', pumpSpineThumbnails_);
+    window.navigator.connection?.addEventListener?.('change', pumpSpineThumbnails_);
+    // The normal volume picker wins whenever it opens over the results.
+    new window.MutationObserver(pumpSpineThumbnails_).observe(document.body, {
+      attributes: true, attributeFilter: ['class']
+    });
+  }
+  spineThumbnailQueue_.set(stage, { stage, jobs, ready: false });
+  spineThumbnailObserver_.observe(stage);
+}
+
 const queuedSeriesBoxSpines_ = new Set();
 let seriesBoxSpineFramePending_ = false;
 
@@ -2041,8 +2161,7 @@ function seriesBoxMembers_(group, count) {
   return sortSeriesBooksForDisplay_(books);
 }
 
-// A cache miss is final. Sending even a normal <img> request for the same URL
-// would trigger a download or validation in the service worker.
+// Read the full-size cache directly. A miss may use only a separate thumbnail.
 const seriesSpineReaders_ = new Map();
 let seriesSpineObserver_ = null;
 let activeSpineReads_ = 0;
@@ -2050,6 +2169,7 @@ let activeSpineReads_ = 0;
 function resetSeriesSpineReaders_() {
   seriesSpineObserver_?.disconnect();
   seriesSpineReaders_.clear();
+  resetSpineThumbnails_();
 }
 
 function drainSeriesSpineReaders_() {
@@ -2068,7 +2188,7 @@ function drainSeriesSpineReaders_() {
 }
 
 function queueSeriesSpineRead_(stage, run) {
-  if (!window.createImageBitmap || !window.IntersectionObserver) return;
+  if (!window.IntersectionObserver) return;
   if (!seriesSpineObserver_) {
     seriesSpineObserver_ = new window.IntersectionObserver(entries => {
       for (const entry of entries) {
@@ -2089,6 +2209,7 @@ function cachedSpineUrl_(book) {
 }
 
 async function readCachedSpine_(url, paint) {
+  if (!window.createImageBitmap) return;
   const hit = await window.caches?.match(url, { cacheName: 'shumi-library-covers-v1' });
   const expires = Number(hit?.headers.get('X-Cover-Expires'));
   if (!(expires > Date.now()) || hit.headers.get('Content-Type') !== 'image/jpeg') return;
@@ -2142,7 +2263,9 @@ function restoreSeriesSpine_(book, ctx, x) {
   if (!memory || memory.revision !== currentDatasetRevision) return false;
   const id = seriesSpineIdentity_(book);
   const entry = id && memory.slots.find(s => s.id === id);
-  if (!entry || entry.expires <= Date.now() || getBookImageLoadPlan_(book).candidates[0]?.url !== entry.url) return false;
+  if (!entry || entry.expires <= Date.now() ||
+      (getBookImageLoadPlan_(book).candidates[0]?.url !== entry.url &&
+       seriesSpineThumbnailUrl_(book) !== entry.url)) return false;
   ctx.drawImage(memory.canvas, entry.offset, 0, SERIES_SPINE_WIDTH, SERIES_SPINE_HEIGHT,
     x, 0, SERIES_SPINE_WIDTH, SERIES_SPINE_HEIGHT);
   return true;
@@ -2190,7 +2313,7 @@ function createSeriesBox_(img, title, ownedCount, group) {
   let pendingPaint = null;
   let coverObserver = null;
 
-  // Keep the foil and cloth for unvisited volumes. A missing jacket should
+  // Keep the foil and cloth for unavailable volumes. A missing jacket should
   // never be filled by repeating a neighbour's illustration.
   function drawBinding(ctx, slot) {
     const x = slot * spineWidth;
@@ -2276,16 +2399,32 @@ function createSeriesBox_(img, title, ownedCount, group) {
     };
     applyPanelCovers();
     if (members.length > filled.size) queueSeriesSpineRead_(stage, async function() {
+      const jobs = [];
       for (const [slot, book] of members.entries()) {
         if (!valid()) return;
         if (filled.has(slot)) continue;
         const url = cachedSpineUrl_(book);
-        if (!url) continue;
-        await readCachedSpine_(url, bitmap => {
+        if (url) await readCachedSpine_(url, bitmap => {
           if (!valid() || filled.has(slot) || cachedSpineUrl_(book) !== url) return;
           drawJacket(ctx, slot, bitmap);
-        }).catch(() => {}); // A broken local entry leaves this one binding intact.
+          filled.add(slot);
+        }).catch(() => {}); // A broken local entry may still have a thumbnail.
+        if (!valid() || filled.has(slot)) continue;
+        const thumbnail = seriesSpineThumbnailUrl_(book);
+        if (!thumbnail) continue;
+        const current = () => valid() && !filled.has(slot) && !fromPanel.has(slot) &&
+          seriesSpineThumbnailUrl_(book) === thumbnail;
+        jobs.push({
+          url: thumbnail, current,
+          paint(image) {
+            if (!current()) return;
+            drawJacket(ctx, slot, image);
+            filled.add(slot);
+            rememberSeriesSpine_(book, thumbnail, canvas, slot * spineWidth);
+          }
+        });
       }
+      if (valid()) queueSpineThumbnails_(stage, jobs);
     });
     return true;
   }
@@ -2297,6 +2436,7 @@ function createSeriesBox_(img, title, ownedCount, group) {
     applyPanelCovers = null;
     seriesSpineReaders_.delete(stage);
     seriesSpineObserver_?.unobserve(stage);
+    cancelSpineThumbnails_(stage);
     coverObserver?.disconnect();
     coverObserver = null;
     side.replaceChildren();

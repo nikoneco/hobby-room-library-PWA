@@ -30,8 +30,7 @@ function seriesBoxMembers_(group, count) {
   return sortSeriesBooksForDisplay_(books);
 }
 
-// A cache miss is final. Sending even a normal <img> request for the same URL
-// would trigger a download or validation in the service worker.
+// Read the full-size cache directly. A miss may use only a separate thumbnail.
 const seriesSpineReaders_ = new Map();
 let seriesSpineObserver_ = null;
 let activeSpineReads_ = 0;
@@ -39,6 +38,7 @@ let activeSpineReads_ = 0;
 function resetSeriesSpineReaders_() {
   seriesSpineObserver_?.disconnect();
   seriesSpineReaders_.clear();
+  resetSpineThumbnails_();
 }
 
 function drainSeriesSpineReaders_() {
@@ -57,7 +57,7 @@ function drainSeriesSpineReaders_() {
 }
 
 function queueSeriesSpineRead_(stage, run) {
-  if (!window.createImageBitmap || !window.IntersectionObserver) return;
+  if (!window.IntersectionObserver) return;
   if (!seriesSpineObserver_) {
     seriesSpineObserver_ = new window.IntersectionObserver(entries => {
       for (const entry of entries) {
@@ -78,6 +78,7 @@ function cachedSpineUrl_(book) {
 }
 
 async function readCachedSpine_(url, paint) {
+  if (!window.createImageBitmap) return;
   const hit = await window.caches?.match(url, { cacheName: 'shumi-library-covers-v1' });
   const expires = Number(hit?.headers.get('X-Cover-Expires'));
   if (!(expires > Date.now()) || hit.headers.get('Content-Type') !== 'image/jpeg') return;
@@ -131,7 +132,9 @@ function restoreSeriesSpine_(book, ctx, x) {
   if (!memory || memory.revision !== currentDatasetRevision) return false;
   const id = seriesSpineIdentity_(book);
   const entry = id && memory.slots.find(s => s.id === id);
-  if (!entry || entry.expires <= Date.now() || getBookImageLoadPlan_(book).candidates[0]?.url !== entry.url) return false;
+  if (!entry || entry.expires <= Date.now() ||
+      (getBookImageLoadPlan_(book).candidates[0]?.url !== entry.url &&
+       seriesSpineThumbnailUrl_(book) !== entry.url)) return false;
   ctx.drawImage(memory.canvas, entry.offset, 0, SERIES_SPINE_WIDTH, SERIES_SPINE_HEIGHT,
     x, 0, SERIES_SPINE_WIDTH, SERIES_SPINE_HEIGHT);
   return true;
@@ -179,7 +182,7 @@ function createSeriesBox_(img, title, ownedCount, group) {
   let pendingPaint = null;
   let coverObserver = null;
 
-  // Keep the foil and cloth for unvisited volumes. A missing jacket should
+  // Keep the foil and cloth for unavailable volumes. A missing jacket should
   // never be filled by repeating a neighbour's illustration.
   function drawBinding(ctx, slot) {
     const x = slot * spineWidth;
@@ -265,16 +268,32 @@ function createSeriesBox_(img, title, ownedCount, group) {
     };
     applyPanelCovers();
     if (members.length > filled.size) queueSeriesSpineRead_(stage, async function() {
+      const jobs = [];
       for (const [slot, book] of members.entries()) {
         if (!valid()) return;
         if (filled.has(slot)) continue;
         const url = cachedSpineUrl_(book);
-        if (!url) continue;
-        await readCachedSpine_(url, bitmap => {
+        if (url) await readCachedSpine_(url, bitmap => {
           if (!valid() || filled.has(slot) || cachedSpineUrl_(book) !== url) return;
           drawJacket(ctx, slot, bitmap);
-        }).catch(() => {}); // A broken local entry leaves this one binding intact.
+          filled.add(slot);
+        }).catch(() => {}); // A broken local entry may still have a thumbnail.
+        if (!valid() || filled.has(slot)) continue;
+        const thumbnail = seriesSpineThumbnailUrl_(book);
+        if (!thumbnail) continue;
+        const current = () => valid() && !filled.has(slot) && !fromPanel.has(slot) &&
+          seriesSpineThumbnailUrl_(book) === thumbnail;
+        jobs.push({
+          url: thumbnail, current,
+          paint(image) {
+            if (!current()) return;
+            drawJacket(ctx, slot, image);
+            filled.add(slot);
+            rememberSeriesSpine_(book, thumbnail, canvas, slot * spineWidth);
+          }
+        });
       }
+      if (valid()) queueSpineThumbnails_(stage, jobs);
     });
     return true;
   }
@@ -286,6 +305,7 @@ function createSeriesBox_(img, title, ownedCount, group) {
     applyPanelCovers = null;
     seriesSpineReaders_.delete(stage);
     seriesSpineObserver_?.unobserve(stage);
+    cancelSpineThumbnails_(stage);
     coverObserver?.disconnect();
     coverObserver = null;
     side.replaceChildren();

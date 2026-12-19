@@ -1225,6 +1225,31 @@ assertEqual(groupedSearchPresentation.entries[0].representativeBook.title, 'フ�
     sandbox.window.MutationObserver = originalObserver;
   }
 }
+{
+  const originalPwa = sandbox.window.ShumiLibraryPwa;
+  const url = sandbox.seriesSpineThumbnailUrl_;
+  const prefix = 'https://thumbnail.image.rakuten.co.jp/@0_mall/book/cabinet/';
+  const book = { isbn: '9784088736235', fallbackImageSource: 'RakutenBooks',
+    fallbackImg: prefix + '6235/9784088736235_1_2.jpg?_ex=600x600' };
+  try {
+    sandbox.window.ShumiLibraryPwa = { isPwaShell: false };
+    assertEqual(url(book), '', 'no automatic series requests outside the PWA');
+    sandbox.window.ShumiLibraryPwa.isPwaShell = true;
+    assertEqual(url(book), prefix + '6235/9784088736235_1_2.jpg?_ex=120x120', 'resize the current registered cover');
+    assertEqual(url({ ...book, fallbackImg: prefix + '0887/08873623.jpg?_ex=600x600' }),
+      prefix + '0887/08873623.jpg?_ex=120x120', 'legacy eight-digit Japanese cover');
+    for (const fallbackImg of ['', prefix + '0887/08873632.jpg', 'https://example.test/9784088736235.jpg']) {
+      assertEqual(url({ ...book, fallbackImg }), 'https://img.hanmoto.com/bd/img/9784088736235_200.jpg',
+        'do not guess a provider URL or use a different book');
+    }
+    for (const props of [{ isSensitive: true }, { fallbackImageSource: 'Manual' },
+      { img: 'https://example.test/custom.jpg' }, { isbn: '9784088736236' }]) {
+      assertEqual(url({ ...book, ...props }), '', 'automatic spine requests require an eligible public ISBN cover');
+    }
+  } finally {
+    sandbox.window.ShumiLibraryPwa = originalPwa;
+  }
+}
 assertEqual(
   groupedSearchPresentation.entries[0].genreMeta.map(item => `${item.category}:${item.name}`).join(','),
   'story:医療,status:連載中,theme:仕事',

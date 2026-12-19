@@ -1,0 +1,121 @@
+<script>
+// One small, public image per missing slot. Never feed a thumbnail to the
+// full-cover resolver or let its fallback chain turn a miss into a full JPEG.
+function seriesSpineThumbnailUrl_(book) {
+  if (!window.ShumiLibraryPwa?.isPwaShell || !book || savedCoverSource_(book) ||
+      isSensitiveBook_(book) || String(book.fallbackImageSource || '').trim() === 'Manual') return '';
+  const isbn = normalizeBookImageIsbn_(book.isbn);
+  if (!isBookImageRouteHintIsbn_(isbn)) return '';
+  const candidates = buildBookImageCandidates_(book);
+  const direct = candidates.find(c => c.detail === 'HanmotoDirect');
+  if (!direct) return '';
+  const alternate = candidates.find(c => c.label === 'Fallback' && c.detail === 'RakutenBooks');
+  const match = alternate?.url.match(/^(https:\/\/thumbnail\.image\.rakuten\.co\.jp\/@0_mall\/book\/cabinet\/\d+\/([\dX]+)(?:_\d+)*\.jpg)(?:\?_ex=\d+x\d+)?$/);
+  // Some older Japanese jackets use the eight digits between 9784 and the
+  // check digit. Resize only the book's registered URL, never guess a path.
+  if (match && (match[2] === isbn || (isbn.startsWith('9784') && match[2] === isbn.slice(4, 12)))) {
+    return match[1] + '?_ex=120x120';
+  }
+  return 'https://img.hanmoto.com/bd/img/' + isbn + '_200.jpg';
+}
+
+const spineThumbnailQueue_ = new Map();
+const activeSpineThumbnails_ = new Set();
+let spineThumbnailObserver_ = null;
+
+function canLoadSpineThumbnails_() {
+  return !document.hidden &&
+    !document.body.matches('.modal-open, .cover-fullscreen-open, .pwa-settings-open, .shelf-room-map-modal-open') &&
+    window.navigator.onLine !== false && !window.navigator.connection?.saveData;
+}
+
+function cancelSpineThumbnails_(stage) {
+  const work = spineThumbnailQueue_.get(stage);
+  if (work) {
+    window.clearTimeout(work.timer);
+    spineThumbnailObserver_.unobserve(stage);
+    spineThumbnailQueue_.delete(stage);
+  }
+  for (const request of activeSpineThumbnails_) {
+    if (request.stage === stage) request.cancel();
+  }
+}
+
+function resetSpineThumbnails_() {
+  for (const stage of spineThumbnailQueue_.keys()) cancelSpineThumbnails_(stage);
+  for (const request of activeSpineThumbnails_) request.cancel();
+}
+
+function loadSpineThumbnail_(stage, job) {
+  const image = new window.Image();
+  image.decoding = 'async';
+  image.fetchPriority = 'low';
+  image.referrerPolicy = 'no-referrer';
+  const request = { stage, cancel: () => finish(false) };
+  const timeout = window.setTimeout(request.cancel, 7000);
+  activeSpineThumbnails_.add(request);
+  function finish(ok) {
+    if (!activeSpineThumbnails_.delete(request)) return;
+    window.clearTimeout(timeout);
+    image.onload = image.onerror = null;
+    if (!ok) image.removeAttribute('src');
+    try {
+      if (ok && stage.isConnected && image.naturalWidth > 1 && image.naturalHeight > 1 &&
+          !(image.naturalWidth === 50 && image.naturalHeight === 71)) job.paint(image);
+    } finally {
+      // Never start another request partway through discarding a result view.
+      Promise.resolve().then(pumpSpineThumbnails_);
+    }
+  }
+  image.onload = () => finish(true);
+  image.onerror = request.cancel;
+  image.src = job.url;
+}
+
+function pumpSpineThumbnails_() {
+  if (!spineThumbnailQueue_.size || !canLoadSpineThumbnails_()) return;
+  // Move a box to the back after each slot so neighbouring boxes make progress.
+  while (activeSpineThumbnails_.size < 2) {
+    const work = Array.from(spineThumbnailQueue_.values()).find(item => item.ready);
+    if (!work) break;
+    const { stage, jobs } = work;
+    if (!stage.isConnected) {
+      cancelSpineThumbnails_(stage);
+      continue;
+    }
+    const job = jobs.shift();
+    spineThumbnailQueue_.delete(stage);
+    if (jobs.length) spineThumbnailQueue_.set(stage, work);
+    else spineThumbnailObserver_.unobserve(stage);
+    if (job.current()) loadSpineThumbnail_(stage, job);
+  }
+}
+
+function queueSpineThumbnails_(stage, jobs) {
+  if (!jobs.length || !window.Image || !window.IntersectionObserver) return;
+  if (!spineThumbnailObserver_) {
+    spineThumbnailObserver_ = new window.IntersectionObserver(entries => {
+      for (const entry of entries) {
+        const work = spineThumbnailQueue_.get(entry.target);
+        if (!work) continue;
+        window.clearTimeout(work.timer);
+        work.ready = false;
+        if (!entry.isIntersecting || entry.intersectionRatio < 0.35) continue;
+        work.timer = window.setTimeout(() => {
+          work.ready = true;
+          pumpSpineThumbnails_();
+        }, 400);
+      }
+    }, { threshold: 0.35 });
+    document.addEventListener('visibilitychange', pumpSpineThumbnails_);
+    window.addEventListener('online', pumpSpineThumbnails_);
+    window.navigator.connection?.addEventListener?.('change', pumpSpineThumbnails_);
+    // The normal volume picker wins whenever it opens over the results.
+    new window.MutationObserver(pumpSpineThumbnails_).observe(document.body, {
+      attributes: true, attributeFilter: ['class']
+    });
+  }
+  spineThumbnailQueue_.set(stage, { stage, jobs, ready: false });
+  spineThumbnailObserver_.observe(stage);
+}
+</script>

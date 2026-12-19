@@ -3,8 +3,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const source = fs.readFileSync(path.join(__dirname, '..', 'script.shelf.box.js.html'), 'utf8')
-  .replace(/^\s*<script>\s*/, '').replace(/\s*<\/script>\s*$/, '');
+const source = ['script.shelf.thumbnails.js.html', 'script.shelf.box.js.html']
+  .map(name => fs.readFileSync(path.join(__dirname, '..', name), 'utf8')
+    .replace(/^\s*<script>\s*/, '').replace(/\s*<\/script>\s*$/, ''))
+  .join('\n');
 const manual = { label: 'Manual' };
 
 function harness() {
@@ -310,6 +312,100 @@ async function main() {
     assert.deepEqual(reads, [3, 1, 7, 8, 9], 'skip representative, hidden, saved and non-managed covers');
     assert.deepEqual(draws.map(d => d.slot), [3, 0], 'use full order and only a valid, current cached image');
     assert.deepEqual(closed, [3, 9], 'release decoded bitmaps even if the dataset changed');
+  }
+
+  {
+    const { context, makeBox, draws, advanceFrame, mutation } = harness();
+    const { window, document } = context;
+    let covered = false;
+    const timers = new Map();
+    const enter = [];
+    const images = [];
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+    function advanceDelay() {
+      for (const [callback, delay] of timers) {
+        if (delay !== 400) continue;
+        timers.delete(callback);
+        callback();
+      }
+    }
+    document.addEventListener = () => {};
+    document.body = { matches: () => covered };
+    Object.assign(window, {
+      ShumiLibraryPwa: { isPwaShell: true },
+      navigator: { onLine: true, connection: { saveData: true } },
+      addEventListener() {},
+      setTimeout(fn, delay) { timers.set(fn, delay); return fn; },
+      clearTimeout(fn) { timers.delete(fn); },
+      IntersectionObserver: class {
+        constructor(fn) {
+          enter.push(ratio => fn([{ target: box.stage, isIntersecting: ratio > 0, intersectionRatio: ratio }]));
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+      Image: class {
+        constructor() { images.push(this); this.naturalWidth = 84; this.naturalHeight = 120; }
+        removeAttribute(key) { delete this[key]; }
+      }
+    });
+    context.normalizeBookImageIsbn_ = value => value;
+    context.isBookImageRouteHintIsbn_ = () => true;
+    const box = makeBox(10);
+    box.books.forEach((book, i) => { book.isbn = String(i); });
+    box.books[1].sensitive = true;
+    box.books[2].saved = true;
+    box.books[3].fallbackImageSource = 'Manual';
+    box.settle();
+    advanceFrame();
+    advanceFrame();
+    enter[0](1);
+    await flush();
+    enter[1](1);
+    enter[1](0);
+    advanceDelay();
+    assert.equal(images.length, 0, 'passing through the viewport schedules no downloads');
+    enter[1](1);
+    advanceDelay();
+    assert.equal(images.length, 0, 'honour reduced data mode');
+    window.navigator.connection.saveData = false;
+    window.navigator.onLine = false;
+    context.pumpSpineThumbnails_();
+    assert.equal(images.length, 0, 'offline');
+    window.navigator.onLine = true;
+    covered = true;
+    mutation(document.body);
+    assert.equal(images.length, 0, 'a volume picker has priority');
+    covered = false;
+    mutation(document.body);
+    assert.deepEqual(images.map(i => i.src), [4, 5].map(i => 'https://img.hanmoto.com/bd/img/' + i + '_200.jpg'),
+      'load two small public covers, skipping the front, hidden, saved and manual images');
+    const book = box.books[4];
+    const full = { ...box.cover, getAttribute: () => book.candidate.url };
+    box.group.onSpineCover(4, book, full, book.candidate);
+    images[0].onload();
+    images[1].onload();
+    advanceFrame();
+    await flush();
+    assert.deepEqual(draws.map(d => d.slot), [0, 5, 4]);
+    assert.equal(draws.at(-1).cover, full, 'a late thumbnail cannot paint over the panel cover');
+    assert.equal(images.length, 4);
+    enter[1](0);
+    images[2].onerror();
+    images[3].naturalWidth = 50;
+    images[3].naturalHeight = 71;
+    images[3].onload();
+    await flush();
+    assert.equal(draws.length, 3, 'no placeholder or fallback for a failed small image');
+    assert.equal(images.length, 4, 'no further requests outside the viewport');
+    enter[1](1);
+    advanceDelay();
+    assert.equal(images.length, 6);
+    context.resetSeriesSpineReaders_();
+    await flush();
+    assert(images.slice(4).every(i => !i.src && !i.onload));
+    assert.equal(timers.size, 0, 'changing results releases all active downloads and timers');
   }
 
   console.log('deferred series spine checks ok');
