@@ -597,6 +597,34 @@ for (const [stage, method] of [
   assert.deepEqual(t.lookup.yomi, t.books.slice(0, 11).map(b => b.uuid));
 }
 
+// Replay the slow single-book stage timings with no savings assumed from
+// registry verification, negative caching or the empty Kobo check.
+for (const inputRows of [0, 1, 5, 6, 50]) {
+  const t = fixture({ bookCount: 1 });
+  const c = t.context;
+  c.SpreadsheetApp.getUi = () => ({ Button: { OK: 1 }, ButtonSet: {}, alert: () => 1 });
+  c.readLibraryInputFinishPlan_ = () => ({
+    incompleteRows: [], runs: inputRows ? [{ row: 2, count: inputRows }] : []
+  });
+  for (const [name, ms] of Object.entries({
+    refreshSeriesKeyAutoForImport_: 61755, repairBookUuidsAll_: 3205,
+    fillMissingYomiganaForImport_: 14716, batchFetchSynopsisRawByLimit_: 18421,
+    retryNotFoundSynopsisFromRakutenKoboByLimit_: 6504, batchFillFallbackImageUrlsByLimit_: 6374
+  })) c[name] = () => { c.Utilities.sleep(ms); return { changed: 0 }; };
+  const result = t.runSlice(() => c.enrichNewBooksAfterImport());
+  const pending = c.readPendingNewBookImport_();
+  assert.equal(result.more, inputRows > 5);
+  if (inputRows > 5) {
+    assert.equal(pending.stage, 1);
+    t.runSlice(() => t.retry(t.workers()[0]));
+  } else {
+    assert.equal(pending, null);
+    assert.equal(c.Date.now() - Date.UTC(2026, 0, 1), 110975);
+  }
+  assert.equal(c.readPendingNewBookImport_(), null);
+  assert.equal(t.messages.filter(text => text.startsWith('シリーズ ')).length, 1);
+}
+
 // A manual click before Retry-After expires cannot promise a new trigger
 // when the import has already hit the attempt limit.
 {

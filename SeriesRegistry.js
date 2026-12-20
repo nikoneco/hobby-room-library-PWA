@@ -2461,7 +2461,9 @@ function syncSeriesRegistryFromCatalog_() {
     const title = String(titles[index] ? titles[index][0] || '' : '').trim();
     if (title) item.titles.push(title);
   });
-  const registry = loadSeriesRegistryLookup_();
+  // The sync below already read X, titles and notes. It needs all alias
+  // columns, but never the separate catalog lifecycle/merge analysis.
+  const registry = loadSeriesOwnershipLookup_(true);
   if (!registry) return { active: true, added: 0, keys: counts.size };
   const integrityBlockers = getSeriesRegistryIntegrityBlockers_(registry);
   if (integrityBlockers.length) {
@@ -2581,7 +2583,7 @@ function syncSeriesRegistryFromCatalog_() {
   if (newAliasRows.length) {
     appendSeriesRegistryRows_(registry.aliasSheet, newAliasRows, 6, true);
   }
-  const usage = refreshSeriesRegistryUsageCountsFromCatalog_(sheet);
+  const usage = refreshSeriesRegistryUsageCountsFromCatalog_(sheet, { deferredEdit: true });
   return {
     active: true,
     added,
@@ -2598,7 +2600,9 @@ function syncSeriesRegistryFromCatalog_() {
  */
 function refreshSeriesRegistryUsageCountsFromCatalog_(catalogSheet, options) {
   const exactKeys = options && options.exactKeys;
+  const verified = options && options.verifiedImport;
   if (!isSeriesRegistryV2Active_()) {
+    if (verified) return null;
     if (exactKeys && exactKeys.size) throw new Error('Series registry deactivated during edit.');
     return { active: false, masterCountsChanged: 0, aliasCountsChanged: 0 };
   }
@@ -2606,6 +2610,19 @@ function refreshSeriesRegistryUsageCountsFromCatalog_(catalogSheet, options) {
   // Always reload the registry and X after the edit. Counts below are based
   // solely on current X and alias ownership, never on titles or manual notes.
   const registry = loadSeriesOwnershipLookup_(options && options.deferredEdit);
+  if (verified) {
+    if (getSeriesRegistryIntegrityBlockers_(registry).length ||
+        registry.allMasterById.size !== verified.allMasterById.size ||
+        registry.allAliasRows.length !== verified.allAliasRows.length) return null;
+    // A genre change can affect extra-volume classification even with an
+    // unchanged alias key and owner. Reject any drift in either input table.
+    const sameRow = (a, b) => b && a.row === b.row && a.rawRow.length === b.rawRow.length &&
+      a.rawRow.every((value, i) => value === b.rawRow[i]);
+    for (const [id, master] of registry.allMasterById) {
+      if (!sameRow(master, verified.allMasterById.get(id))) return null;
+    }
+    if (registry.allAliasRows.some((alias, i) => !sameRow(alias, verified.allAliasRows[i]))) return null;
+  }
   // A user can edit the registry while ScriptLock is held. Never commit counts
   // or retire the queue entry based only on the earlier shared lookup.
   if (exactKeys && exactKeys.size) {
@@ -2625,22 +2642,36 @@ function refreshSeriesRegistryUsageCountsFromCatalog_(catalogSheet, options) {
   const keyCounts = new Map();
   const seriesCounts = new Map();
   if (lastRow >= 2) {
-    sheet
-      .getRange(2, CONFIG.COL.SERIES_KEY_AUTO, lastRow - 1, 1)
-      .getDisplayValues()
-      .forEach(row => {
-        const key = normalizeSeriesAliasKey_(row[0]);
-        if (!key) return;
-        keyCounts.set(key, (keyCounts.get(key) || 0) + 1);
-        const resolved = resolveSeriesRegistryKey_(key, registry);
-        if (!resolved) return;
-        seriesCounts.set(
-          resolved.seriesId,
-          (seriesCounts.get(resolved.seriesId) || 0) + 1
-        );
-      });
+    const keyRange = sheet.getRange(2, CONFIG.COL.SERIES_KEY_AUTO, lastRow - 1, 1);
+    const current = keyRange.getDisplayValues();
+    if (verified) {
+      // Formula results and manual markers can change even under ScriptLock.
+      const plan = options.importPlan;
+      const differs = (values, before) => values.length !== before.length ||
+        values.some((row, i) => String(row[0] || '') !== String(before[i][0] || ''));
+      if (differs(current, plan.currentKeys) || differs(keyRange.getNotes(), plan.currentNotes) ||
+          differs(sheet.getRange(2, CONFIG.COL.BOOK_UUID, lastRow - 1, 1).getValues(), plan.currentUuids) ||
+          differs(sheet.getRange(2, CONFIG.COL.TITLE, lastRow - 1, 1).getValues(), plan.currentTitles)) return null;
+    }
+    current.forEach(row => {
+      const key = normalizeSeriesAliasKey_(row[0]);
+      if (!key) return;
+      keyCounts.set(key, (keyCounts.get(key) || 0) + 1);
+      const resolved = resolveSeriesRegistryKey_(key, registry);
+      if (!resolved) return;
+      seriesCounts.set(resolved.seriesId, (seriesCounts.get(resolved.seriesId) || 0) + 1);
+    });
   }
 
+  if (verified) {
+    // If X or its owner changed during the scan, abandon the quick path
+    // before writing anything. The full import can add aliases and masters.
+    const usage = verified.catalogUsage;
+    if (lastRow - 1 !== usage.checkedBooks || keyCounts.size !== usage.keyCounts.size) return null;
+    for (const [key, count] of keyCounts) {
+      if (count !== usage.keyCounts.get(key)) return null;
+    }
+  }
   const masterLastRow = getLastDataRow(registry.masterSheet, 1);
   let masterCountsChanged = 0;
   if (masterLastRow >= 2) {

@@ -21,10 +21,20 @@ function retryNotFoundSynopsisFromRakutenKoboTest10_() {
  * NOT_FOUND行だけを楽天Koboで救済する指定件数バッチ。
  * API検索の失敗時はNOT_FOUNDを保ち、その回のバッチを終了する。
  * @param {number} limit
+ * @param {Object=} slice 新刊登録後処理の継続状態
  * @returns {Object}
  */
 function retryNotFoundSynopsisFromRakutenKoboByLimit_(limit, slice) {
   const sheet = getSheet(CONFIG.SHEETS.MAIN);
+  if (slice) {
+    // 新刊登録後処理で列は準備済み。前の工程が書いた NOT_FOUND も含め、
+    // 目録全体の現在のSOURCEを確認してから救済が必要かを判断する。
+    const last = sheet.getLastRow();
+    if (last < 2 || !sheet.getRange(2, CONFIG.COL.SUMMARY_SOURCE, last - 1, 1).getDisplayValues()
+      .some(([source]) => source === SYNOPSIS_SOURCE.NOT_FOUND)) {
+      return buildKoboRetryBatchResult_(0, 0, 0, 0, 0);
+    }
+  }
   ensureSynopsisColumns_(sheet);
 
   // Kobo救済では RakutenKobo / NOT_FOUND. を書き込むため、

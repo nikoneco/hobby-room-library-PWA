@@ -1753,6 +1753,88 @@ function testScheduledAttemptIsCheckpointedBeforeHeavyWork() {
   assert.equal(fixture.context.readLibraryEditQueue_()[0].data.attempts, 1, 'failure does not count the same attempt twice');
 }
 
+function queuedTitleDraft(options = {}) {
+  const isbn = options.isbn ?? '9784098501809';
+  const f = makeFixture({
+    books: [makeBook('Early draft', options.oldKey, { uuid: options.uuid }), makeBook('', '')],
+    masters: [makeMaster('owner', { canonical: 'final title' })],
+    aliases: [makeAlias('final title', 'owner')],
+    extraSheets: [{ name: 'series_order', rows: [['owner']] }]
+  });
+  const row = f.catalogSheet.rows[1];
+  row[18] = isbn;
+  f.setLockAvailable(false);
+  triggerLibraryEdit(f, { range: f.catalogSheet.getRange(2, 9) });
+  row[8] = 'Final title 1';
+  row[10] = '手直しした著者';
+  row[21] = editUuid(1);
+  row[23] = 'final title';
+  f.setLockAvailable(true);
+  return f;
+}
+
+function testOnlyReconciledTitleDraftCanRetireWithoutBinding() {
+  const f = queuedTitleDraft();
+  const before = snapshotWrites(f);
+  const saved = [...f.sheets.values()].map(sheet => JSON.stringify(sheet.rows));
+  const write = f.properties.set.bind(f.properties);
+  f.properties.set = (key, value) => {
+    assert.doesNotMatch(key, /\.[ab]0$/, 'an ISBN match must never create a binding or proposal');
+    return write(key, value);
+  };
+  const result = retryQueuedEdits(f);
+  assert.equal(result.processed, 1);
+  assert.equal(result.pending, 0);
+  assert.equal(snapshotWrites(f), before);
+  assert.deepEqual([...f.sheets.values()].map(sheet => JSON.stringify(sheet.rows)), saved);
+  assert.equal(retryQueuedEdits(f).pending, 0);
+  assert.equal(f.triggers.length, 0, 'the idle successor must stop');
+}
+
+function testUnsafeTitleDraftStaysQueued() {
+  const cases = [
+    ['wrong checksum', { isbn: '9784098501800' }],
+    ['non-ISBN EAN', { isbn: '4006381333931' }],
+    ['empty ISBN', { isbn: '' }],
+    ['malformed old UUID', { uuid: 'bad' }],
+    ['lost UUID', { uuid: editUuid(2) }],
+    ['old key', { oldKey: 'curated' }],
+    ['lost binding', {}, (f, row, key) => f.properties.set(key + '.b0', editUuid(2))],
+    ['lost proposal', {}, (f, row, key) => f.properties.set(key + '.a0', editUuid(2))],
+    ['duplicate ISBN', {}, f => { f.catalogSheet.rows[2][18] = '9784098501809'; }],
+    ['equivalent ISBN-10', {}, f => { f.catalogSheet.rows[2][18] = '4-0985-0180-5'; }],
+    ['duplicate UUID', {}, f => { f.catalogSheet.rows[2][21] = editUuid(1); }],
+    ['unissued UUID', {}, (f, row) => { row[21] = ''; }],
+    ['missing key', {}, (f, row) => { row[23] = ''; }],
+    ['title still being edited', {}, (f, row) => { row[8] = 'Further correction'; }],
+    ['metadata loading', {}, (f, row) => { row[1] = '=HONNO_BOOK_XML(S2)'; row[10] = '#N/A'; }],
+    ['manual', {}, f => f.catalogSheet.notes.set('2:24', '[library.series-key:v1:MANUAL]')],
+    ['reset', {}, f => f.catalogSheet.notes.set('2:24', '[library.series-key:v1:AUTO_RESET_PENDING]')],
+    ['no owner', {}, f => { f.aliasSheet.rows.pop(); }],
+    ...['title', 'duplicate', 'manual'].map(change => [change + ' after preflight', {}, f => {
+      const plan = f.context.preflightSeriesKeyAutoRange_;
+      f.context.preflightSeriesKeyAutoRange_ = (...args) => {
+        const result = plan(...args);
+        if (change === 'title') f.catalogSheet.rows[1][8] = 'Further correction';
+        if (change === 'duplicate') f.catalogSheet.rows[2][18] = '9784098501809';
+        if (change === 'manual') f.catalogSheet.notes.set('2:24', '[library.series-key:v1:MANUAL]');
+        return result;
+      };
+    }])
+  ];
+  for (const [name, options, change] of cases) {
+    const f = queuedTitleDraft(options);
+    const key = f.context.readLibraryEditQueue_()[0].key;
+    if (change) change(f, f.catalogSheet.rows[1], key);
+    const before = snapshotWrites(f);
+    const result = retryQueuedEdits(f);
+    assert.match(result.error, /UUID is missing or ambiguous/, name);
+    assert.equal(result.pending, 1, name);
+    assert.equal(f.context.readLibraryEditQueue_()[0].key, key, name);
+    assert.equal(snapshotWrites(f), before, name);
+  }
+}
+
 function testUnresolvableDraftCannotExhaustOtherQueuedEdits() {
   const fixture = makeFixture({
     masters: [makeMaster('old-owner', { canonical: 'old' })],
@@ -2379,6 +2461,94 @@ function trackSeriesReads(fixture) {
   return counts;
 }
 
+function testVerifiedImportKeepsCountsAndChecksLiveOwnership() {
+  const make = () => {
+    const f = makeFixture({
+      masters: [makeMaster('series-a', { canonical: 'known', count: 99 })],
+      aliases: [makeAlias('known', 'series-a', { count: 99 })],
+      books: [makeBook('Known 2', 'known', { uuid: editUuid(1) })]
+    });
+    f.sheets.delete('series_match_review_v2');
+    return f;
+  };
+  const f = make();
+  const reads = trackSeriesReads(f);
+  const result = f.context.refreshSeriesKeyAutoForImport_(f.catalogSheet);
+  assert.equal(result.registry.verified, true);
+  assert.equal(result.changed, 0);
+  assert.equal(result.integrity.checkedBooks, 1);
+  assert.equal(result.registry.masterCountsChanged, 1);
+  assert.equal(result.registry.aliasCountsChanged, 1);
+  assert.equal(f.masterSheet.rows[1][7], 1);
+  assert.equal(f.aliasSheet.rows[1][4], 1);
+  assert.equal(result.cleanup.changed, false);
+  assert.ok(result.cleanup.blockers.includes('review reference scan incomplete'));
+  assert.deepEqual(reads, { registry: 2, catalog: 1, refresh: 1 });
+
+  // Same X plan, missing alias. Sync must run and establish the new master.
+  const missing = make();
+  missing.catalogSheet.rows[1][8] = 'New series 2';
+  missing.catalogSheet.rows[1][23] = 'new series';
+  const synced = missing.context.refreshSeriesKeyAutoForImport_(missing.catalogSheet);
+  assert.ok(!synced.registry.verified);
+  assert.equal(synced.registry.mastersAdded, 1);
+  assert.equal(synced.integrity.unresolvedCatalogKeys, 0);
+  assert.equal(missing.context.resolveSeriesRegistryKey_('new series').matchedBy, 'EXACT_ALIAS');
+
+  // Simulate a manual change after classification, before the counter read.
+  const edited = make();
+  const refresh = edited.context.refreshSeriesRegistryUsageCountsFromCatalog_;
+  let interrupted = false;
+  edited.context.refreshSeriesRegistryUsageCountsFromCatalog_ = (sheet, options) => {
+    if (options && options.verifiedImport) {
+      interrupted = true;
+      sheet.rows[1][23] = 'manual';
+      sheet.notes.set('2:24', '[library.series-key:v1:MANUAL]');
+      const result = refresh(sheet, options);
+      assert.equal(result, null);
+      assert.equal(edited.masterSheet.rows[1][7], 99);
+      return result;
+    }
+    return refresh(sheet, options);
+  };
+  const done = edited.context.refreshSeriesKeyAutoForImport_(edited.catalogSheet);
+  assert.ok(interrupted && !done.registry.verified);
+  assert.equal(edited.catalogSheet.rows[1][23], 'manual');
+  assert.equal(done.integrity.unresolvedCatalogKeys, 0);
+
+  const drift = make();
+  const refreshCounts = drift.context.refreshSeriesRegistryUsageCountsFromCatalog_;
+  let rejected = false;
+  drift.context.refreshSeriesRegistryUsageCountsFromCatalog_ = (sheet, options) => {
+    if (!options || !options.verifiedImport) return refreshCounts(sheet, options);
+    drift.masterSheet.rows[1][2] = '手修正';
+    const result = refreshCounts(sheet, options);
+    assert.equal(result, null);
+    rejected = true;
+    return result;
+  };
+  const after = drift.context.refreshSeriesKeyAutoForImport_(drift.catalogSheet);
+  assert.ok(rejected && !after.registry.verified);
+  assert.equal(drift.masterSheet.rows[1][2], '手修正');
+
+  for (const change of ['title', 'uuid', 'note']) {
+    const raced = make();
+    const c = raced.context;
+    const original = c.preflightSeriesKeyAutoClassification_;
+    c.preflightSeriesKeyAutoClassification_ = (...args) => {
+      const plan = original(...args);
+      if (change === 'title') raced.catalogSheet.rows[1][8] = 'Different title';
+      if (change === 'uuid') raced.catalogSheet.rows[1][21] = editUuid(2);
+      if (change === 'note') raced.catalogSheet.notes.set('2:24', '[library.series-key:v1:MANUAL]');
+      return plan;
+    };
+    const checked = c.refreshSeriesKeyAutoForImport_(raced.catalogSheet);
+    assert.ok(!checked.registry.verified, change);
+    assert.equal(raced.catalogSheet.rows[1][23], change === 'title' ? 'different title' : 'known');
+    assert.equal(c.auditSeriesKeyAutoConsistency_().changed, 0);
+  }
+}
+
 function testDeferredRegistryReadBudgetsAndFinalCounts() {
   for (const [title, key, column, expectedKey, registry, catalog] of [
     ['known 2', 'known', 9, 'known', 2, 1],
@@ -2582,6 +2752,9 @@ function testCatalogReadWidthAndProfile() {
 }
 
 const tests = [
+  testVerifiedImportKeepsCountsAndChecksLiveOwnership,
+  testOnlyReconciledTitleDraftCanRetireWithoutBinding,
+  testUnsafeTitleDraftStaysQueued,
   testSharedExactAliasesRevalidatedBeforeCounts,
   testIdleScansAndExistingWork,
   testCatalogReadWidthAndProfile,

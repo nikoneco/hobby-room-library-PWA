@@ -563,6 +563,52 @@ function journalLibraryEditUuidRepairs_(sheet, plan, currentUuids, recoveryRecor
   return journaled ? catalog : null;
 }
 
+// A title can change several times before V exists. ISBN only identifies a
+// candidate to check for completed work. Never bind or write on that basis.
+function canRetireLibraryTitleDraft_(sheet, catalog, record, index) {
+  const anchor = record.data.rows[index];
+  if (record.data.kind !== 'title' || anchor.uuid !== '' || anchor.oldKey !== '' ||
+      record.bindings[index] || record.allocations[index] || !String(anchor.title || '').trim()) return false;
+  const isbn = anchor.isbn;
+  if (typeof isbn !== 'string' || !/^97[89]\d{10}$/.test(isbn) ||
+      [...isbn].reduce((sum, digit, i) => sum + Number(digit) * (i % 2 ? 3 : 1), 0) % 10) return false;
+
+  // Count equivalent formatted/ISBN-10 copies as conflicts, but accept only
+  // an exact match of the original scanner digits as a candidate.
+  const matches = catalog.filter(row => normalizeIsbn13ForImage_(row.isbn) === isbn);
+  if (matches.length !== 1) return false;
+  const book = matches[0];
+  if (book.isbn !== isbn || !book.title.trim() || book.title === anchor.title || !book.key.trim() ||
+      !isValidBookUuid_(book.uuid) || catalog.filter(row => row.uuid === book.uuid).length !== 1) return false;
+  const col = CONFIG.COL;
+  const keyCell = sheet.getRange(book.row, col.SERIES_KEY_AUTO);
+  const note = keyCell.getNote();
+  if (hasSeriesKeyManualNote_(note) || hasSeriesKeyAutoResetNote_(note)) return false;
+  const registry = loadSeriesRegistryLookup_();
+  if (!registry || !registry.catalogUsage.complete || registry.catalogUsage.unresolved.length ||
+      getSeriesRegistryIntegrityBlockers_(registry).length) return false;
+  const owner = resolveSeriesRegistryKey_(book.key, registry);
+  if (!owner || owner.matchedBy !== 'EXACT_ALIAS') return false;
+  const plan = preflightSeriesKeyAutoRange_(sheet, book.row, 1, { registry });
+  if (plan.changed || plan.values[0][0] !== book.key) return false;
+
+  // Recheck the row after registry reads. An unfinished fetch, moved row,
+  // manual key or pending reset must retain its queued intent.
+  const last = sheet.getLastRow();
+  if (last < book.row) return false;
+  const identities = sheet.getRange(2, col.ISBN, last - 1, col.BOOK_UUID - col.ISBN + 1).getDisplayValues();
+  if (identities.some((row, i) => i + 2 !== book.row &&
+      (normalizeIsbn13ForImage_(row[0]) === isbn || normalizeBookUuid_(row[col.BOOK_UUID - col.ISBN]) === book.uuid))) return false;
+  const range = sheet.getRange(book.row, 2, 1, col.SERIES_KEY_AUTO - 1);
+  const values = range.getDisplayValues();
+  const formulas = range.getFormulas();
+  return values[0][col.TITLE - 2] === book.title && values[0][col.ISBN - 2] === isbn &&
+    normalizeBookUuid_(values[0][col.BOOK_UUID - 2]) === book.uuid &&
+    values[0][col.SERIES_KEY_AUTO - 2] === book.key && keyCell.getNote() === note &&
+    !formulas[0][col.BOOK_UUID - 2] && !formulas[0][col.SERIES_KEY_AUTO - 2] &&
+    !buildLibraryInputFinishPlan_(values, formulas).incompleteRows.length;
+}
+
 function resolveLibraryEditAnchor_(sheet, catalog, record, index, resolved) {
   const anchor = record.data.rows[index];
   if (!anchor.uuid && !anchor.title && !anchor.isbn && !anchor.oldKey) return null;
@@ -582,6 +628,7 @@ function resolveLibraryEditAnchor_(sheet, catalog, record, index, resolved) {
     // only when the captured title and ISBN still identify exactly one book.
     // Established UUIDs/bindings never fall back to text or obsolete row numbers.
     matches = catalog.filter(row => row.title === anchor.title && row.isbn === anchor.isbn);
+    if (!matches.length && !uuid && canRetireLibraryTitleDraft_(sheet, catalog, record, index)) return null;
     if (matches.length === 1 && anchor.title) {
       const target = matches[0];
       const previousUuid = target.uuid;

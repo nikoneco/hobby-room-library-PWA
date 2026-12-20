@@ -690,7 +690,9 @@ function buildSeriesKeyAutoSheetPlan_(sheet, startRow, rowCount, extraLookup) {
     .getDisplayValues();
   const keyRange = sheet.getRange(startRow, CONFIG.COL.SERIES_KEY_AUTO, rowCount, 1);
   const currentKeys = keyRange.getValues();
-  const plan = buildSeriesKeyAutoRepairPlan_(titles, genres, currentKeys, extraLookup, keyRange.getNotes());
+  const notes = keyRange.getNotes();
+  const plan = buildSeriesKeyAutoRepairPlan_(titles, genres, currentKeys, extraLookup, notes);
+  plan.currentNotes = notes;
   plan.currentTitles = titles;
   plan.currentUuids = sheet.getRange(startRow, CONFIG.COL.BOOK_UUID, rowCount, 1).getValues();
   plan.checked = rowCount;

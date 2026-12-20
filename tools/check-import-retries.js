@@ -568,6 +568,57 @@ test('provider transport errors cannot expose credentials to import diagnostics'
   }
 });
 
+test('reading misses skip only their ISBN, use no slots and expire even when read again', () => {
+  const ids = ['a', 'b'];
+  const second = '9784098501816';
+  const f = fixture(ids.map((BOOK_UUID, i) => ({ TITLE: '本', ISBN: i ? second : isbn, BOOK_UUID })));
+  const { context: c, state } = f;
+  const cache = new Map();
+  c.CacheService = { getScriptCache: () => ({
+    get(key) { const entry = cache.get(key); return entry && state.now < entry.until ? entry.value : null; },
+    put(key, value, seconds) { cache.set(key, { value, until: state.now + seconds * 1000 }); }
+  }) };
+  c.normalizeBookUuid_ = id => id;
+  c.isValidBookUuid_ = id => ids.includes(id);
+  const run = importId => c.fillMissingYomiganaForImport_(c.getSheet(), 1, {
+    limit: 1, remaining: 1, after: '', deadline: state.now + 60000, lastStart: null, importId
+  });
+  assert.equal(run('first').notFound, 1);
+  assert.equal(state.requests.length, 1);
+  state.now += 5 * 3600000;
+  state.response = ok({ Items: [{ Item: { isbn: second, titleKana: 'ホン' } }] });
+  const result = run('second');
+  assert.equal(result.cachedMisses, 1);
+  assert.equal(result.changed, 1);
+  assert.equal(f.value(1, 'YOMIGANA'), 'ほん');
+  assert.equal(state.requests.length, 2);
+  state.now += 3600000;
+  state.response = kana;
+  assert.equal(run('third').changed, 1);
+  assert.equal(state.requests.length, 3);
+});
+
+test('reading errors, malformed replies and mismatches never suppress a later lookup', () => {
+  for (const response of [ok({ Items: [], error_description: 'provider' }),
+    ...[1, 'bad', {}, [], false, null].map(count => ok({ Items: [], count })),
+    ok({ Items: [{}] }), ok({ Items: [{ Item: { isbn: '9784098501816' } }] }),
+    { status: 503, body: '{}' }, { status: 200, body: 'not json' }]) {
+    const f = fixture([pending()]);
+    const c = f.context;
+    const entries = new Map();
+    c.CacheService = { getScriptCache: () => entries };
+    entries.put = (key, value) => entries.set(key, value);
+    f.state.response = response;
+    try { c.fetchYomiganaFromRakutenBooksByIsbn_(isbn, 'attempt'); }
+    catch (error) { assert.match(String(error), /HTTP|応答/); }
+    assert.equal(c.hasRecentYomiganaMiss_(isbn), false);
+    c.CacheService.getScriptCache = () => { throw Error('cache unavailable'); };
+    assert.equal(c.hasRecentYomiganaMiss_(isbn), false);
+    f.state.response = kana;
+    assert.equal(c.fetchYomiganaFromRakutenBooksByIsbn_(isbn, 'again'), 'てすと の ほん');
+  }
+});
+
 test('one timing sample per synopsis pass and no stale writes across a resume', () => {
   const ids = [1, 2, 3].map(n => '00000000-0000-4000-8000-' + String(n).padStart(12, '0'));
   const f = fixture(ids.map(BOOK_UUID => ({ TITLE: '計測用の本', ISBN: isbn, BOOK_UUID })));
@@ -793,4 +844,5 @@ test('one Rakuten Books call supplies reading, synopsis and cover even across se
 
 console.log(`Import retry checks passed (${cases} cases).`);
 require('./check-rakuten-import-cache.js');
+require('./check-import-kobo-fast.js');
 require('./check-synopsis-fetch.js');

@@ -200,7 +200,7 @@ assert(
   'new-book enrichment flushes sheet writes before invalidating caches'
 );
 assert(
-  /function\s+enrichNewBooksAfterImport\s*\(\)\s*{[\s\S]*?SpreadsheetApp\.getUi\(\)[\s\S]*?ui\.ButtonSet\.OK_CANCEL[\s\S]*?response\s*!==\s*ui\.Button\.OK[\s\S]*?return enrichNewBooksAfterImport_\(\);/.test(newBookImportSource),
+  /function\s+enrichNewBooksAfterImport\s*\(\)\s*{[\s\S]*?SpreadsheetApp\.getUi\(\)[\s\S]*?ui\.ButtonSet\.OK_CANCEL[\s\S]*?response\s*!==\s*ui\.Button\.OK[\s\S]*?readLibraryInputFinishPlan_[\s\S]*?return enrichNewBooksAfterImport_\(inputRows\);/.test(newBookImportSource),
   'the spreadsheet drawing entrypoint requires explicit Sheets UI confirmation before enrichment'
 );
 assert(

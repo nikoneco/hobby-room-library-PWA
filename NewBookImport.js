@@ -5,6 +5,8 @@ const NEW_BOOK_IMPORT_CONFIG = {
   TEST_LIMIT: 5,
   LOCK_WAIT_MS: 10000,
   MANUAL_SLICE_MS: 60000,
+  SMALL_INPUT_LIMIT: 5,
+  YOMIGANA_MISS_SECONDS: 6 * 60 * 60,
   AUTO_SLICE_MS: 120000,
   RETRY_SLICE_MS: 45000,
   WATCHDOG_MARGIN_MS: 5000,
@@ -34,7 +36,7 @@ function enrichNewBooksAfterImport() {
 
   // Re-read after the confirmation dialog. Do not create a request, spend a
   // retry or hold a lock while the warning is displayed.
-  const { incompleteRows } = readLibraryInputFinishPlan_(getSheet(CONFIG.SHEETS.MAIN));
+  const { incompleteRows, runs } = readLibraryInputFinishPlan_(getSheet(CONFIG.SHEETS.MAIN));
   if (incompleteRows.length) {
     ui.alert(
       '書誌情報の取得が未完了です（' + incompleteRows.length + '冊）',
@@ -46,7 +48,11 @@ function enrichNewBooksAfterImport() {
     return { started: false, incompleteRows };
   }
   SpreadsheetApp.getActive().toast('新刊登録後処理を開始します。');
-  return enrichNewBooksAfterImport_();
+  // The input scan already knows how many rows still have import formulas.
+  // Hand edits can remove them all. This hint only affects the first deadline,
+  // never which books we consider, the per-stage cap or a paused request.
+  const inputRows = runs.reduce((n, run) => n + run.count, 0);
+  return enrichNewBooksAfterImport_(inputRows);
 }
 
 // The input scan returns row numbers in ascending order. Keep even a large
@@ -69,7 +75,7 @@ function formatIncompleteBookRows_(rows) {
 const IMPORT_STAGES_ = ['series', 'bookUuids', 'yomigana', 'synopsis', 'synopsisKobo', 'fallbackImage'];
 const IMPORT_LABELS_ = ['シリーズ', 'UUID', '読み', 'あらすじ', 'Kobo', '書影'];
 
-function enrichNewBooksAfterImport_() {
+function enrichNewBooksAfterImport_(inputRows) {
   const spreadsheet = getLibrarySpreadsheet_();
   rememberLibraryEditSource_(spreadsheet);
   // Publish one durable request even when an edit already owns ScriptLock.
@@ -82,7 +88,8 @@ function enrichNewBooksAfterImport_() {
     if (!request) {
       request = {
         id: Utilities.getUuid(), source: spreadsheet.getId(), limit: NEW_BOOK_IMPORT_CONFIG.DEFAULT_LIMIT,
-        attempts: 0, stage: 0, after: '', totals: {}, slices: 0
+        attempts: 0, stage: 0, after: '', totals: {}, slices: 0,
+        smallInput: Number.isInteger(inputRows) && inputRows >= 0 && inputRows <= NEW_BOOK_IMPORT_CONFIG.SMALL_INPUT_LIMIT
       };
       saveNewBookRequest_(request);
     }
@@ -389,8 +396,9 @@ function runNewBookImportSlice_(sheet, request, automatic, retrying) {
   const started = Date.now();
   // A failed or interrupted execution gets the shorter window on retry,
   // including when the button restarts a stopped request.
+  const smallFirstRun = request.slices === 0 && request.smallInput === true;
   const budget = retrying ? NEW_BOOK_IMPORT_CONFIG.RETRY_SLICE_MS
-    : automatic ? NEW_BOOK_IMPORT_CONFIG.AUTO_SLICE_MS : NEW_BOOK_IMPORT_CONFIG.MANUAL_SLICE_MS;
+    : automatic || smallFirstRun ? NEW_BOOK_IMPORT_CONFIG.AUTO_SLICE_MS : NEW_BOOK_IMPORT_CONFIG.MANUAL_SLICE_MS;
   const slice = { deadline: started + budget, automatic: automatic && !retrying, importId: request.id,
     limit: request.limit, lastStart: null, hanmotoResumeAt: request.hanmotoResumeAt || 0,
     synopsisSampled: request.synopsisSampled === true, hanmotoSerial: request.hanmotoSerial === true };
@@ -417,6 +425,8 @@ function runNewBookImportSlice_(sheet, request, automatic, retrying) {
     else delete request.hanmotoResumeAt;
     // Exclude the full UUID repair plan, registry internals and book data.
     const counts = {};
+    if (stats.cachedMisses) counts.cachedMisses = stats.cachedMisses;
+    if (stats.registry) counts.verifiedSeries = stats.registry.verified === true;
     const totals = request.totals[name] || (request.totals[name] = {});
     for (const key of ['processed', 'changed', 'success', 'skippedChanged', 'error', 'notFound']) {
       if (!Number.isFinite(stats[key])) continue;
@@ -453,7 +463,7 @@ function runNewBookImportSlice_(sheet, request, automatic, retrying) {
   result.more = request.stage < IMPORT_STAGES_.length;
   result.stopped = request.attempts >= NEW_BOOK_IMPORT_CONFIG.MAX_QUEUED_ATTEMPTS;
   console.log(JSON.stringify({ operation: 'newBookImportSlice', ms: Date.now() - started, slices: request.slices,
-    next: IMPORT_STAGES_[request.stage] || 'done', candidates: totalCandidates }));
+    next: IMPORT_STAGES_[request.stage] || 'done', candidates: totalCandidates, budgetMs: budget }));
   return result;
 }
 
@@ -498,6 +508,7 @@ function fillMissingYomiganaForImport_(sheet, limit, slice) {
   let skippedChanged = 0;
   let notFound = 0;
   let error = 0;
+  let cachedMisses = 0;
 
   // Scan at most one full cycle; unresolved rows cannot monopolize every run.
   for (const i of newBookImportRows_(rows, slice, startIndex)) {
@@ -523,6 +534,12 @@ function fillMissingYomiganaForImport_(sheet, limit, slice) {
       continue;
     }
 
+    // Check before spending a slot. A skipped miss must not advance the UUID
+    // checkpoint past an attempted lookup that still needs to be retried.
+    if (slice && hasRecentYomiganaMiss_(isbn)) {
+      cachedMisses++;
+      continue;
+    }
     if (!acceptImportCandidate_(slice, row)) break;
     processed++;
     // Checkpoint before external I/O so even an interrupted execution advances.
@@ -549,7 +566,7 @@ function fillMissingYomiganaForImport_(sheet, limit, slice) {
     Utilities.sleep(120);
   }
 
-  return buildYomiganaImportResult_(
+  const result = buildYomiganaImportResult_(
     processed,
     changed,
     skippedDone,
@@ -559,6 +576,8 @@ function fillMissingYomiganaForImport_(sheet, limit, slice) {
     error,
     skippedChanged
   );
+  if (cachedMisses) result.cachedMisses = cachedMisses;
+  return result;
 }
 
 // ScriptLock does not prevent edits in Sheets. Check just the candidate row
@@ -582,6 +601,12 @@ function canWriteImportRow_(sheet, rowNumber, expected, target, width) {
   }
 }
 
+function hasRecentYomiganaMiss_(isbn) {
+  try {
+    return CacheService.getScriptCache().get('import-kana-miss:v1:' + isbn) === '1';
+  } catch (_) { return false; }
+}
+
 function fetchYomiganaFromRakutenBooksByIsbn_(isbn, importId) {
   const safeIsbn = normalizeIsbn_(isbn);
   if (!safeIsbn) return '';
@@ -590,11 +615,11 @@ function fetchYomiganaFromRakutenBooksByIsbn_(isbn, importId) {
   if (!credentials) throw new Error('楽天Booksの認証設定が不足しています。');
 
   const url = buildRakutenBooksSearchUrl_(safeIsbn, credentials);
-  const json = importId ? readImportRakuten_(importId, safeIsbn) ||
-    rememberImportRakuten_(importId, safeIsbn, fetchRakutenBooksJson_(url)) : fetchRakutenBooksJson_(url);
+  const cached = importId && readImportRakuten_(importId, safeIsbn);
+  const json = cached || (importId
+    ? rememberImportRakuten_(importId, safeIsbn, fetchRakutenBooksJson_(url))
+    : fetchRakutenBooksJson_(url));
   const items = json && Array.isArray(json.Items) ? json.Items : [];
-  if (!items.length) return '';
-
   for (let i = 0; i < items.length; i++) {
     const item = items[i] && items[i].Item ? items[i].Item : null;
     if (!item) continue;
@@ -607,6 +632,18 @@ function fetchYomiganaFromRakutenBooksByIsbn_(isbn, importId) {
     if (yomi) return yomi;
   }
 
+  // Only a successful provider response can suppress the next lookup. Never
+  // persist a failure, malformed payload or an unrelated book as a miss.
+  if (importId && !cached && importRakutenCacheKey_(importId, safeIsbn) && json && !json.error &&
+      !json.error_description && Array.isArray(json.Items) &&
+      (items.length || json.count === undefined || json.count === 0 || json.count === '0') &&
+      items.every(entry => entry && entry.Item && normalizeIsbn_(entry.Item.isbn) === safeIsbn &&
+        (entry.Item.titleKana == null || typeof entry.Item.titleKana === 'string'))) {
+    try {
+      CacheService.getScriptCache().put('import-kana-miss:v1:' + safeIsbn, '1',
+        NEW_BOOK_IMPORT_CONFIG.YOMIGANA_MISS_SECONDS);
+    } catch (_) { /* Optional cache. The next registration can try again. */ }
+  }
   return '';
 }
 
@@ -644,13 +681,29 @@ function buildYomiganaImportResult_(
   };
 }
 
+// A zero-X-change plan alone cannot rule out a new series or a missing
+// alias. Only reuse a complete, exact match, and recheck live ownership and
+// X in the normal counter update before accepting this shortcut.
+function verifyImportSeriesCounts_(sheet, plan, registry) {
+  if (!registry || !plan.checked || plan.changed || !registry.catalogUsage.complete ||
+      registry.catalogUsage.unresolved.length) return null;
+  for (const key of registry.catalogUsage.keyCounts.keys()) {
+    const owner = resolveSeriesRegistryKey_(key, registry);
+    if (!owner || owner.matchedBy !== 'EXACT_ALIAS') return null;
+  }
+  return refreshSeriesRegistryUsageCountsFromCatalog_(sheet, {
+    deferredEdit: true, verifiedImport: registry, importPlan: plan
+  });
+}
+
 function refreshSeriesKeyAutoForImport_(sheet) {
   const targetSheet = sheet || getSheet(CONFIG.SHEETS.MAIN);
   if (!isSeriesRegistryV2Active_()) {
     return summarizeSeriesKeyAutoPlan_(refreshSeriesKeyAutoAfterDerivedChange_(targetSheet));
   }
 
-  preflightSeriesKeyAutoClassification_(targetSheet);
+  const initial = {};
+  const plan = preflightSeriesKeyAutoClassification_(targetSheet, initial);
   const stats = {
     passes: 0,
     mastersAdded: 0,
@@ -660,7 +713,9 @@ function refreshSeriesKeyAutoForImport_(sheet) {
     aliasCountsChanged: 0,
     changedCatalogRows: new Set()
   };
-  const initialExtraAliases = ensureSeriesRegistryExtraAliases_();
+  // ensureSeriesRegistryExtraAliases_ invalidates the snapshot before any
+  // additions or conflict handling. Such cases always take the full path.
+  const initialExtraAliases = ensureSeriesRegistryExtraAliases_(initial);
   stats.extraAliasesAdded += Number(initialExtraAliases.added || 0);
   stats.orphanMastersDeleted = Number(
     initialExtraAliases.reconciledOrphans && initialExtraAliases.reconciledOrphans.deletedMasters || 0
@@ -671,9 +726,16 @@ function refreshSeriesKeyAutoForImport_(sheet) {
   stats.orphanAliasesRehomed = Number(
     initialExtraAliases.reconciledOrphans && initialExtraAliases.reconciledOrphans.rehomedAliases || 0
   );
-  let stable = false;
-  let converged = null;
-  for (let pass = 0; pass < 3; pass++) {
+  const verified = verifyImportSeriesCounts_(targetSheet, plan, initial.registry);
+  let stable = Boolean(verified);
+  let converged = verified ? plan : null;
+  if (verified) {
+    stats.verified = true;
+    stats.passes = 1;
+    stats.masterCountsChanged = verified.masterCountsChanged;
+    stats.aliasCountsChanged = verified.aliasCountsChanged;
+  }
+  for (let pass = 0; !stable && pass < 3; pass++) {
     stats.passes = pass + 1;
     converged = refreshSeriesKeyAutoAfterDerivedChange_(targetSheet);
     const changedIndices = Array.isArray(converged && converged.changedIndices)
@@ -707,11 +769,17 @@ function refreshSeriesKeyAutoForImport_(sheet) {
     throw new Error('Series registry classification did not converge after three passes.');
   }
 
-  const cleanup = cleanupSeriesRegistryLifecycleCore_();
+  // Without the review sheet lifecycle changes are always blocked. Do not
+  // scan every external sheet or re-read the whole catalog just to report it.
+  const noReview = !getLibrarySpreadsheet_().getSheetByName(SERIES_REGISTRY_CONFIG_.REVIEW_SHEET);
+  const cleanup = noReview
+    ? Object.assign({ active: true, changed: false },
+        summarizeSeriesRegistryLifecyclePlan_({ blockers: ['review reference scan incomplete'] }))
+    : cleanupSeriesRegistryLifecycleCore_();
   const usage = cleanup.changed
     ? refreshSeriesRegistryUsageCountsFromCatalog_(targetSheet)
     : { masterCountsChanged: 0, aliasCountsChanged: 0 };
-  const registry = loadSeriesRegistryLookup_();
+  const registry = noReview && verified ? initial.registry : loadSeriesRegistryLookup_();
   const integrity = registry
     ? {
         masters: registry.allMasterById.size,
