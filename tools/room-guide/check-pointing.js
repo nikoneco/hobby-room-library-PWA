@@ -17,7 +17,7 @@ assert.deepEqual(arm.map(b=>b.name),[
   'Little1.L','Little2.L','Little3.L','Thumb1.L','Thumb2.L'
 ]);
 
-// Use the shipped skin. Vertex ranges below are from Luna v13 rig.json,
+// Use the shipped skin. Vertex ranges below are from Luna v15 rig.json,
 // so the checks need neither a local Blender project nor a GLB in CI.
 const dir=path.resolve(__dirname,'../../docs/assets/room');
 const readers=fs.readdirSync(dir).filter(name=>/^librarian\.[0-9a-f]+\.bin$/.test(name));
@@ -48,8 +48,8 @@ for(const block of blocks){
       near(Math.hypot(normals.readInt8(j),normals.readInt8(j+1),normals.readInt8(j+2)),127,1);
       heights.push(xyz.readInt16LE(6*i+2)/40000);
     }
-    near(Math.min(...heights),.401875);
-    near(Math.max(...heights),.631525);
+    near(Math.min(...heights),0.40315);
+    near(Math.max(...heights),0.6219);
     continue;
   }
   const joints=bytes('joints'), weights=bytes('weights');
@@ -70,10 +70,12 @@ for(const block of blocks){
   if(block.name==='Attire')boundTo(24622,734,'Atlas'); // book
   if(block.name==='Embroidery'){
     boundTo(9102,2245,'Shoulder.L','UpperArm.L','Forearm.L'); // left sleeve
-    boundTo(11347,1912,'UpperArm.L','Forearm.L'); // gold thread
-    boundTo(13259,1577,'Forearm.L'); // lace cuff
-    boundTo(14836,5230,'Atlas'); // right sleeve, trim and cuff
-    boundTo(20066,2660,...arm.slice(2).map(b=>b.name)); // left hand and fingers
+    boundTo(11347,1912,'UpperArm.L','Forearm.L'); // left sleeve gold thread
+    boundTo(13259,1577,'Forearm.L'); // left lace cuff
+    boundTo(14836,2281,'Atlas'); // right sleeve
+    boundTo(17117,1414,'Atlas'); // right sleeve gold thread
+    boundTo(18531,1535,'Atlas'); // right lace cuff
+    boundTo(20066,2660,'Forearm.L','Hand.L','Index1.L','Index2.L','Middle1.L','Middle2.L','Middle3.L','Ring1.L','Ring2.L','Ring3.L','Little1.L','Little2.L','Little3.L','Thumb1.L','Thumb2.L'); // left hand and fingers
     boundTo(22726,2290,'Atlas'); // right grip
     boundTo(25016,1195,'Atlas'); // book trim
   }
@@ -232,4 +234,4 @@ for(const [key,shelf] of Object.entries(map.shelves)) {
 }
 assert.equal(rows,57);
 assert.equal(cases,57*aspects.length*3);
-console.log('Pointing OK:',rows,'rows,',cases,'projections,',frames,'frames, v13 grip, fingertip and pinned feet');
+console.log('Pointing OK:',rows,'rows,',cases,'projections,',frames,'frames, v15 grip, fingertip and pinned feet');

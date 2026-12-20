@@ -1,6 +1,6 @@
 // One-time, local import. Pages and CI need only the resulting fingerprinted bin.
 // node tools/room-guide/pack-librarian.js Luna-Motion.glb Viewer portrait.webp output-dir
-// Viewer is the v13 source folder. Do not distribute the project or its comparison scenes.
+// Viewer contains the v13-compatible v15 shader and shadow projection. Do not distribute the project or its comparison scenes.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -14,10 +14,10 @@ const bytes = fs.readFileSync(input);
 const hash = b => createHash('sha256').update(b).digest('hex');
 const encode = a => Buffer.from(a.buffer, a.byteOffset, a.byteLength).toString('base64');
 // One native skin. Check the specific asset, shader, projection and badge together.
-assert.equal(hash(bytes), '31d5a51947c0973360f570e31711ef7dcd8c0e61f3838cfc4d9753cb13766546');
+assert.equal(hash(bytes), '610e229858c77f473e42e36148aefac460e7cbcd65106c8a36ca007ed1c16a12');
 const length = bytes.readUInt32LE(12);
 const g = JSON.parse(bytes.toString('utf8', 20, 20 + length));
-assert.equal(g.asset.generator, 'Moonlight | Luna v13');
+assert.equal(g.asset.generator, 'Moonlight | Luna v15');
 function view(index) {
   const b = g.bufferViews[index];
   const start = 28 + length + (b.byteOffset || 0);
@@ -109,12 +109,12 @@ assert.equal(joints.length,46);
 assert.equal(g.nodes.find(n=>n.name==='IndexTip.L').translation[2],-.0142);
 const blocks = ['Attire','Indigo','Embroidery','Locks','Fringe','Gaze'].map(pack);
 const shader = fs.readFileSync(path.join(viewer,'v13.glsl'));
-assert.equal(hash(shader),'6887672e3790e5510355407cd49ba558d99f352faa05c7c54f9cb609e1d4cee3');
+assert.equal(hash(shader),'b4b04d12801232da1a2ef90b83990099078bc97e7291dadd5df9b83d6fd28d11');
 const pigment = shader.toString('utf8').split('vec3 pigment4(')[0].trim();
 const shade = fs.readFileSync(path.join(viewer,'shade.png'));
-assert.equal(hash(shade),'189a59b719bacf089f4d2f0275cb182dd4bbfa2466f2a0a747b1bbb67e8954de');
+assert.equal(hash(shade),'3e8d8852239e2dc4a9ada5854b8fa7e8d88b7a96803e047803167ec084924bad');
 const webp = fs.readFileSync(badge);
-assert.equal(hash(webp),'b1bea51dacff6f4ca2b9e50b34efcfbf81a5128a2176a072075ed345aa9345e4');
+assert.equal(hash(webp),'020be3ab4f55d0ed47dd8efafc48106919390e1c852afaed67357641d6ec743b');
 assert.equal(webp.toString('ascii',8,12),'WEBP');
 // Tiny fallback for drivers that cannot compile the detailed skin shader.
 // Keep just the resting, closed-eye smile and ordinary blink of 72 full cels.

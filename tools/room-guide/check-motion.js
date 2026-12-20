@@ -132,11 +132,11 @@ if(fromPreview && process.argv[3]){
   assert.equal(glb.readUInt32LE(8),glb.length);
   const len=glb.readUInt32LE(12);
   const doc=JSON.parse(glb.toString('utf8',20,20+len));
-  if(doc.asset.generator==='Moonlight | Luna v13')checkLunaExport(doc,glb,28+len);
+  if(['Moonlight | Luna v13','Moonlight | Luna v14','Moonlight | Luna v15'].includes(doc.asset.generator))checkLunaExport(doc,glb,28+len);
   else checkLegacyClip(doc,glb,28+len);
 }
 
-// The v13 export uses sparse STEP scales to select one face at a time.
+// The Luna v13-compatible exports use sparse STEP scales to select one face at a time.
 // The only weights channel animates the fringe, not the eyelids.
 function checkLunaExport(doc,glb,bin){
   const ids=doc.skins[0].joints;
@@ -187,7 +187,7 @@ function checkLunaExport(doc,glb,bin){
       }
     }
   }
-  console.log('OK: Luna v13 GLB, five clips, face visibility, 17 arm joints and IndexTip.L.');
+  console.log('OK: Luna GLB, five clips, face visibility, 17 arm joints and IndexTip.L.');
 }
 
 function checkLegacyClip(doc,glb,bin){
