@@ -542,12 +542,18 @@ function clearCachedJson_(key) {
 /**
  * 図書館検索用キャッシュを破棄
  */
-function clearLibrarySearchCache_() {
+function clearLibrarySearchCache_(simpleOnly) {
   // 先にrevisionを進める。構築中の旧revisionキャッシュが後から書かれても、
   // 読取時のrevision照合と構築後の再確認で無効化できる順序にする。
   const nextRevision = bumpLibraryDatasetRevision_();
   clearCachedJson_(CACHE_CONFIG.LIBRARY_DATASET_KEY);
   clearCachedJson_(CACHE_CONFIG.SHELF_DATASET_KEY);
+  // Also covers scripted writes (sync, import, exit from ISBN mode and menus).
+  // Scheduling failures must never interrupt those operations.
+  if (!simpleOnly) {
+    try { requestSearchSnapshot_(); }
+    catch (error) { console.error('Search snapshot scheduling failed', String(error)); }
+  }
   return nextRevision;
 }
 

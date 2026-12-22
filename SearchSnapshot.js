@@ -9,6 +9,8 @@ const SEARCH_SNAPSHOT_ = Object.freeze({
   COMMIT: 'library.search.commit.v1',
   REPAIR: 'library.search.repair.v1',
   RETRY_REVISION: 'library.search.retryRevision.v1',
+  HOURLY: 'library.search.hourly.v1',
+  PENDING: 'library.search.pending.v1',
   QUIET_MS: 5 * 60 * 1000,
   CHUNK: 40000,
   LIMIT: 128
@@ -126,15 +128,27 @@ function setupSearchSnapshot_() {
     rememberLibraryEditSource_(ss);
     if (!previous) props.setProperty(cfg.BINDING, JSON.stringify(binding));
     const triggers = ScriptApp.getProjectTriggers();
-    if (!triggers.some(t => t.getHandlerFunction() === 'checkSearchSnapshot_')) {
-      ScriptApp.newTrigger('checkSearchSnapshot_').timeBased().everyMinutes(5).create();
-    }
     if (!triggers.some(t => t.getHandlerFunction() === 'searchStructureChanged_' &&
         t.getTriggerSourceId() === ss.getId())) {
       ScriptApp.newTrigger('searchStructureChanged_').forSpreadsheet(ss).onChange().create();
     }
-    if (!previous) scheduleSearchRemainder_(cfg.QUIET_MS);
-    ss.toast('自動保存を設定しました。最終編集から5分以上経ち、同期が終わってから保存します。', '図書館', 10);
+    // Trigger objects do not expose the interval. Record the ID we installed
+    // with everyHours(1), replacing only this worker's older clock triggers.
+    const checks = triggers.filter(t => isSnapshotClock_(t, 'checkSearchSnapshot_'));
+    const hourlyId = props.getProperty(cfg.HOURLY);
+    const hourly = checks.find(t => String(t.getUniqueId()) === hourlyId);
+    if (!hourly) {
+      const created = ScriptApp.newTrigger('checkSearchSnapshot_').timeBased().everyHours(1).create();
+      props.setProperty(cfg.HOURLY, String(created.getUniqueId()));
+    }
+    // Release the old slot before creating the one-shot. Even if that fails,
+    // the hourly worker is already active and setup can retry a missing save.
+    checks.filter(t => t !== hourly).forEach(t => ScriptApp.deleteTrigger(t));
+    if (!previous || !hourly || !currentSearchCommit_(props, getLibraryDatasetRevision_())) {
+      scheduleSearchRemainder_(cfg.QUIET_MS);
+    }
+    console.log(JSON.stringify({ operation: 'setupSearchSnapshot', everyHours: 1, replaced: checks.length - (hourly ? 1 : 0) }));
+    ss.toast('自動保存を設定しました。最終更新から5分後に保存を試み、1時間ごとに保存漏れを確認します。', '図書館', 10);
   } finally { lock.releaseLock(); }
 }
 
@@ -146,18 +160,71 @@ function searchStructureChanged_(e) {
   if (props.getProperty(LIBRARY_EDIT_CONFIG_.SOURCE_PROPERTY) === e.source.getId()) clearLibrarySearchCache_();
 }
 
-// One inexpensive check every five minutes, including after a failed execution.
-// When an edit falls between ticks, schedule just the remaining quiet time.
+function isSnapshotClock_(trigger, handler) {
+  return trigger.getHandlerFunction() === handler && trigger.getEventType() === ScriptApp.EventType.CLOCK;
+}
+
+function pendingSearchSnapshot_(props) {
+  const raw = props.getProperty(SEARCH_SNAPSHOT_.PENDING);
+  if (!raw) return null;
+  let pending;
+  try { pending = JSON.parse(raw); }
+  catch (_) { return null; }
+  return pending && pending.id && Number.isFinite(pending.due) &&
+    pending.due <= Date.now() + SEARCH_SNAPSHOT_.QUIET_MS ? pending : null;
+}
+
+// Fast path for bursts of ISBN scans. The revision already tracks the last
+// change. Only the first edit needs to inspect or create a timer.
+function requestSearchSnapshot_() {
+  const cfg = SEARCH_SNAPSHOT_;
+  const props = PropertiesService.getScriptProperties();
+  const pending = pendingSearchSnapshot_(props);
+  if (pending && pending.due > Date.now()) return;
+  if (!props.getProperty(cfg.BINDING)) return;
+  // Keep UserLock available for the edit/import watchdog. A concurrent
+  // snapshot rechecks the revision after releasing its document lock.
+  const lock = LockService.getDocumentLock();
+  if (!lock || !lock.tryLock(250)) return;
+  try { scheduleSearchRemainder_(cfg.QUIET_MS); }
+  finally { lock.releaseLock(); }
+}
+
+// All callers hold DocumentLock. Never take ScriptLock for clock maintenance.
+// The hourly check can recover even if a timer or its receipt disappears.
 function scheduleSearchRemainder_(ms) {
-  if (ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'resumeSearchSnapshot_')) return;
-  ScriptApp.newTrigger('resumeSearchSnapshot_').timeBased().after(ms).create();
+  const cfg = SEARCH_SNAPSHOT_;
+  const props = PropertiesService.getScriptProperties();
+  const pending = pendingSearchSnapshot_(props);
+  const timers = ScriptApp.getProjectTriggers().filter(t => isSnapshotClock_(t, 'resumeSearchSnapshot_'));
+  // Allow a delayed clock to fire, but never trust an abandoned receipt forever.
+  if (pending && pending.due + cfg.QUIET_MS > Date.now() &&
+      timers.some(t => String(t.getUniqueId()) === pending.id)) return;
+  const timer = ScriptApp.newTrigger('resumeSearchSnapshot_').timeBased().after(ms).create();
+  props.setProperty(cfg.PENDING, JSON.stringify({ id: String(timer.getUniqueId()), due: Date.now() + ms }));
+  timers.forEach(t => ScriptApp.deleteTrigger(t));
 }
 
 function resumeSearchSnapshot_(e) {
   if (!e || !e.triggerUid) return;
-  ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'resumeSearchSnapshot_' &&
-    String(t.getUniqueId()) === String(e.triggerUid)).forEach(t => ScriptApp.deleteTrigger(t));
+  const id = String(e.triggerUid);
+  const lock = LockService.getDocumentLock();
+  if (lock && lock.tryLock(1500)) {
+    try {
+      const props = PropertiesService.getScriptProperties();
+      const pending = pendingSearchSnapshot_(props);
+      if (pending && pending.id === id) props.deleteProperty(SEARCH_SNAPSHOT_.PENDING);
+      ScriptApp.getProjectTriggers().filter(t => isSnapshotClock_(t, 'resumeSearchSnapshot_') &&
+        String(t.getUniqueId()) === id).forEach(t => ScriptApp.deleteTrigger(t));
+    } catch (error) {
+      console.error('Search snapshot timer cleanup failed', String(error));
+    } finally { lock.releaseLock(); }
+  }
   return checkSearchSnapshot_();
+}
+
+function searchSnapshotMode_(ss) {
+  return ss.getSheetByName(CONFIG.SHEETS.MAIN).getRange('A1').getDisplayValue();
 }
 
 // Probe without waiting. Only DocumentLock is held across sheet reads,
@@ -167,7 +234,7 @@ function searchSnapshotIdle_(ss, revision) {
   if (!lock.tryLock(1)) return false;
   lock.releaseLock();
   return !readPendingNewBookImport_() && !readLibraryEditQueue_().length &&
-    ss.getSheetByName(CONFIG.SHEETS.MAIN).getRange('A1').getDisplayValue() === '機能選択' &&
+    searchSnapshotMode_(ss) === '機能選択' &&
     getLibraryDatasetRevision_() === revision;
 }
 
@@ -183,6 +250,7 @@ function checkSearchSnapshot_() {
   if (!retryRevision && current && getLibraryCache_().get(cfg.REPAIR) !== current.sha) return;
   const lock = LockService.getDocumentLock();
   if (!lock || !lock.tryLock(1)) return;
+  let watching = false;
   try {
     const binding = JSON.parse(props.getProperty(cfg.BINDING) || 'null');
     if (!binding || binding.source !== props.getProperty(LIBRARY_EDIT_CONFIG_.SOURCE_PROPERTY)) return;
@@ -196,15 +264,23 @@ function checkSearchSnapshot_() {
     // including edits that do not create a sync queue entry. Never clear it here.
     const editedAt = Number(revision.split('-')[0]) || 0;
     const wait = Math.max(binding.since, editedAt) + cfg.QUIET_MS - Date.now();
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    if (!ss || ss.getId() !== binding.source) return;
+    watching = true;
     if (wait > 0) {
-      scheduleSearchRemainder_(wait);
+      // The exit and filter commands invalidate before restoring A1. Keep
+      // their final save even if the old timer fires during that transition.
+      if (searchSnapshotMode_(ss) !== 'ISBN入力モード') scheduleSearchRemainder_(wait);
       return;
     }
-    const ss = SpreadsheetApp.getActiveSpreadsheet();
     const tab = searchSnapshotTab_(ss, binding);
     if (!searchSnapshotIdle_(ss, revision)) return;
     return withLibraryEditSpreadsheet_(ss, () => saveSearchSnapshot_(ss, tab, revision, props));
-  } finally { lock.releaseLock(); }
+  } finally {
+    lock.releaseLock();
+    // An edit can invalidate the build while this worker owns DocumentLock.
+    if (watching && getLibraryDatasetRevision_() !== revision) requestSearchSnapshot_();
+  }
 }
 
 function saveSearchSnapshot_(ss, tab, revision, props) {

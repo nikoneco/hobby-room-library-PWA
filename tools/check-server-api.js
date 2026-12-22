@@ -358,15 +358,19 @@ const invalidationOrder = vm.runInContext(`(() => {
   const events = [];
   bumpLibraryDatasetRevision_ = function() { events.push('bump'); return 'next'; };
   clearCachedJson_ = function(key) { events.push('clear:' + key); };
+  globalThis.requestSearchSnapshot_ = () => events.push('schedule');
   try {
     clearLibrarySearchCache_();
     return events;
   } finally {
     bumpLibraryDatasetRevision_ = originalBump;
     clearCachedJson_ = originalClear;
+    delete globalThis.requestSearchSnapshot_;
   }
 })()`, serverSandbox);
 assert(invalidationOrder[0] === 'bump', 'cache invalidation advances revision before removing old cache chunks');
+assert(invalidationOrder.join(',').match(/^bump,clear:[^,]+,clear:[^,]+,schedule$/),
+  'the one-shot snapshot reservation follows both invalidations');
 
 const cacheRaceResult = vm.runInContext(`(() => {
   const originalRevision = getLibraryDatasetRevision_;

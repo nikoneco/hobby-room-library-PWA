@@ -332,7 +332,8 @@ function captureLibraryEdit_(e, simpleOnly) {
   if ((!simpleOnly || single) && manualEventCurrent) markSeriesKeyManualOnEdit_(e);
   handleFallbackImageManualEdit_(e);
   if (name === CONFIG.SHEETS.MAIN) markSynopsisManualOnEdit_(e);
-  if (shouldClearLibrarySearchCacheOnEdit_(name, range)) clearLibrarySearchCache_();
+  // Only the installed edit handler can create a clock trigger.
+  if (shouldClearLibrarySearchCacheOnEdit_(name, range)) clearLibrarySearchCache_(simpleOnly);
   if (simpleOnly) return { captured: 0 };
   if (!manualEventCurrent) return { stale: true, captured: 0 };
   const kind = getLibraryEditKind_(range);

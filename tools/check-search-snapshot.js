@@ -9,12 +9,16 @@ const zlib = require('node:zlib');
 // Run the production worker and API with a synthetic workbook and deterministic time.
 // Hooks at build and write boundaries model another GAS execution changing shared state.
 const root = path.resolve(__dirname, '..');
-const source = ['config.js', 'Webアプリ.js', 'LibraryEdits.js', 'NewBookImport.js', 'SheetModes.js', 'SearchSnapshot.js']
+const source = [
+  'config.js', 'Webアプリ.js', 'コード.js', 'あらすじ取得_Main.js', 'SeriesRegistry.js',
+  'LibraryEdits.js', 'NewBookImport.js', 'SheetModes.js', 'SearchSnapshot.js'
+]
   .map(file => new vm.Script(fs.readFileSync(path.join(root, file), 'utf8'), { filename: file }));
 const quietMs = 5 * 60 * 1000;
 const snapshotName = '検索データ保存';
 const sheetMarker = 'shumi-library-search-v1';
 const sheetId = 'fixture-library';
+const bindingKey = 'library.search.binding.v1';
 const commitKey = 'library.search.commit.v1';
 const summary = '本文専用のあらすじ';
 const memo = '公開索引へ入れてはいけないメモ';
@@ -50,8 +54,15 @@ function makeSheet(state, name, spreadsheet) {
           Array.from({ length: width }, (_, x) => cells.get(key(row + y, col + x)) ?? ''));
       };
       return {
+        getSheet: () => sheet,
+        getA1Notation: () => String.fromCharCode(64 + col) + row,
+        getRow: () => row,
+        getColumn: () => col,
+        getNumRows: () => height,
+        getNumColumns: () => width,
         getValues,
         getDisplayValues: getValues,
+        getFormulas: () => Array.from({ length: height }, () => Array(width).fill('')),
         getValue: () => getValues()[0][0],
         getDisplayValue: () => String(getValues()[0][0]),
         setValue(value) { return this.setValues([[value]]); },
@@ -104,7 +115,8 @@ function makeBlob(value) {
 function fixture() {
   const state = {
     now: Date.UTC(2026, 11, 14), title: '検索対象の本', sequence: 0, hasUi: true, buildCount: 0,
-    snapshotReads: 0, writes: [], lockAttempts: [], locks: {}, errors: [],
+    snapshotReads: 0, triggerAccesses: 0, triggerLists: 0, failedTriggerCreations: 0,
+    writes: [], lockAttempts: [], locks: {}, errors: [],
     sheets: new Map(), properties: new Map(), triggers: [], cache: new Map()
   };
   const ss = {
@@ -137,6 +149,10 @@ function fixture() {
     remove: key => state.cache.delete(key),
     removeAll: keys => keys.forEach(key => state.cache.delete(key))
   });
+  function accessScriptApp() {
+    state.triggerAccesses++;
+    if (state.scriptAppBlocked) throw Error('Simple trigger cannot use ScriptApp');
+  }
   const api = vm.createContext({
     Date: class extends Date { static now() { return state.now; } },
     console: { log() {}, warn() {}, error: (...error) => state.errors.push(error) },
@@ -152,24 +168,38 @@ function fixture() {
       getDocumentProperties: () => documentProps
     },
     CacheService: { getScriptCache: getCache },
-    LockService: { getScriptLock: () => makeLock(state, 'script'), getDocumentLock: () => makeLock(state, 'document') },
+    LockService: {
+      getScriptLock: () => makeLock(state, 'script'),
+      getDocumentLock: () => makeLock(state, 'document')
+    },
     ScriptApp: {
-      EventType: { CLOCK: 'CLOCK' },
-      getProjectTriggers: () => state.triggers.slice(),
-      deleteTrigger: trigger => { state.triggers = state.triggers.filter(candidate => candidate !== trigger); },
+      EventType: { CLOCK: 'CLOCK', ON_CHANGE: 'ON_CHANGE', ON_EDIT: 'ON_EDIT' },
+      getProjectTriggers() { accessScriptApp(); state.triggerLists++; return state.triggers.slice(); },
+      deleteTrigger(trigger) {
+        accessScriptApp();
+        state.triggers = state.triggers.filter(candidate => candidate !== trigger);
+      },
       newTrigger(handler) {
-        let after, everyMinutes, sourceId, eventType;
+        accessScriptApp();
+        let after, everyMinutes, everyHours, sourceId, eventType;
         return {
           timeBased() { eventType = 'CLOCK'; return this; },
           forSpreadsheet(spreadsheet) { sourceId = spreadsheet.getId(); return this; },
           onChange() { eventType = 'ON_CHANGE'; return this; },
+          onEdit() { eventType = 'ON_EDIT'; return this; },
           after(ms) { after = ms; return this; },
           everyMinutes(minutes) { everyMinutes = minutes; return this; },
+          everyHours(hours) { everyHours = hours; return this; },
           create() {
+            if (state.failTriggerCreation === handler) {
+              state.failedTriggerCreations++;
+              throw Error('Trigger creation unavailable');
+            }
             const uid = `trigger-${++state.sequence}`;
             const trigger = {
               after,
               everyMinutes,
+              everyHours,
               scheduledFor: after === undefined ? null : state.now + after,
               getUniqueId: () => uid,
               getHandlerFunction: () => handler,
@@ -209,6 +239,9 @@ function fixture() {
   source.forEach(script => script.runInContext(api));
   const config = vm.runInContext('CONFIG', api);
   api.getSheet = name => api.getLibrarySpreadsheet_().getSheetByName(name);
+  // ISBN mode completion still uses the real command and cache invalidation.
+  api.resetAndSortFilter_ = () => {};
+  api.setDropdownNML_ = () => {};
   api.buildLibraryDataset_ = () => {
     state.buildCount++;
     const row = Array(20).fill('');
@@ -236,6 +269,14 @@ function fixture() {
     setup: () => api.setupSearchSnapshot_(),
     cycle: () => withoutUi(api.checkSearchSnapshot_),
     resume: trigger => withoutUi(() => api.resumeSearchSnapshot_({ triggerUid: trigger.getUniqueId() })),
+    timers: handler => state.triggers.filter(trigger =>
+      trigger.getEventType() === 'CLOCK' && trigger.getHandlerFunction() === handler),
+    editEvent(simpleOnly, value = '修正した著者') {
+      catalog.cells.set(`2:${config.COL.AUTHOR}`, value);
+      const event = { source: ss, range: catalog.getRange(2, config.COL.AUTHOR), value };
+      return withoutUi(() => simpleOnly ? api.onEdit(event) :
+        api.handleLibraryModeEdit_({ ...event, triggerUid: 'installed-edit' }));
+    },
     now: () => state.now,
     advance: ms => { state.now += ms; },
     edit(title = state.title) { state.title = title; return api.clearLibrarySearchCache_(); },
@@ -250,10 +291,15 @@ function fixture() {
   };
 }
 
-function prepared() {
+function withSnapshotTab() {
   const f = fixture();
   const sheet = f.ss.insertSheet(snapshotName);
   sheet.cells.set('1:1', sheetMarker);
+  return f;
+}
+
+function prepared() {
+  const f = withSnapshotTab();
   f.setup();
   f.edit();
   f.cycle();
@@ -263,7 +309,7 @@ function prepared() {
 function saved() {
   const f = prepared();
   f.advance(quietMs);
-  f.cycle();
+  f.resume(f.timers('resumeSearchSnapshot_')[0]);
   assert.equal(f.state.buildCount, 1, JSON.stringify(f.state.errors));
   assert.equal(f.snapshot().cells.get('1:1'), sheetMarker);
   assert.match(f.snapshot().cells.get('3:1'), /^z:/);
@@ -277,6 +323,168 @@ function currentTitle(payload) {
 function importQueue(f) {
   f.props.setProperty('newBookImport.pending.v1', JSON.stringify({ id: 'import', source: sheetId, limit: 20, attempts: 0 }));
 }
+
+test('setup migrates the legacy clock once, leaves unrelated triggers and primes a save', () => {
+  const f = withSnapshotTab();
+  const app = f.api.ScriptApp;
+  const previousBinding = JSON.stringify({ source: sheetId, tabId: f.snapshot().getSheetId(), since: f.now() - quietMs });
+  f.props.setProperty(bindingKey, previousBinding);
+  f.props.setProperty('library_dataset_revision_v1', `${f.now() - quietMs}-legacy`);
+  const legacy = app.newTrigger('checkSearchSnapshot_').timeBased().everyMinutes(5).create();
+  const retained = [
+    app.newTrigger('checkSearchSnapshot_').forSpreadsheet(f.ss).onEdit().create(),
+    app.newTrigger('searchStructureChanged_').forSpreadsheet(f.ss).onChange().create(),
+    app.newTrigger('handleLibraryModeEdit_').forSpreadsheet(f.ss).onEdit().create(),
+    app.newTrigger('retryLibraryEdits_').timeBased().after(60_000).create()
+  ];
+  f.setup();
+  const [hourly] = f.timers('checkSearchSnapshot_');
+  const [first] = f.timers('resumeSearchSnapshot_');
+  assert.equal(hourly?.everyHours, 1);
+  assert.equal(first?.after, quietMs);
+  assert.equal(f.state.triggers.includes(legacy), false);
+  assert.equal(f.props.getProperty(bindingKey), previousBinding);
+  f.setup();
+  assert.deepEqual(new Set(f.state.triggers), new Set([...retained, hourly, first]));
+  f.advance(quietMs);
+  f.resume(first);
+  assert.equal(f.state.buildCount, 1);
+  f.setup();
+  assert.deepEqual(new Set(f.state.triggers), new Set([...retained, hourly]));
+  assert.equal(f.state.buildCount, 1);
+});
+
+test('failed hourly trigger creation leaves the legacy clock available for a later retry', () => {
+  const f = withSnapshotTab();
+  const legacy = f.api.ScriptApp.newTrigger('checkSearchSnapshot_').timeBased().everyMinutes(5).create();
+  f.state.failTriggerCreation = 'checkSearchSnapshot_';
+  try { f.setup(); } catch (error) { assert.match(String(error), /Trigger creation unavailable/); }
+  assert.equal(f.state.failedTriggerCreations, 1);
+  assert.deepEqual(f.timers('checkSearchSnapshot_'), [legacy]);
+  delete f.state.failTriggerCreation;
+  f.setup();
+  assert.deepEqual(f.timers('checkSearchSnapshot_').map(trigger => trigger.everyHours), [1]);
+});
+
+test('failed initial one-shot leaves just the hourly clock and allows setup to retry', () => {
+  const f = withSnapshotTab();
+  f.api.ScriptApp.newTrigger('checkSearchSnapshot_').timeBased().everyMinutes(5).create();
+  f.state.failTriggerCreation = 'resumeSearchSnapshot_';
+  assert.throws(() => f.setup(), /Trigger creation unavailable/);
+  assert.deepEqual(f.timers('checkSearchSnapshot_').map(t => t.everyHours), [1]);
+  delete f.state.failTriggerCreation;
+  f.setup();
+  assert.deepEqual(f.timers('checkSearchSnapshot_').map(t => t.everyHours), [1]);
+  assert.deepEqual(f.timers('resumeSearchSnapshot_').map(t => t.after), [quietMs]);
+});
+
+test('50 invalidations reserve a single one-shot without repeatedly listing project triggers', () => {
+  const f = saved();
+  const lists = f.state.triggerLists;
+  f.edit('連続編集した本');
+  const [first] = f.timers('resumeSearchSnapshot_');
+  assert.equal(first?.scheduledFor, f.now() + quietMs);
+  for (let i = 1; i < 50; i++) f.editEvent(false, `著者${i}`);
+  assert.deepEqual(f.timers('resumeSearchSnapshot_'), [first]);
+  assert.ok(f.state.triggerLists - lists < 5, 'pending edits avoid repeated ScriptApp listing');
+  f.advance(quietMs);
+  f.resume(first);
+  assert.equal(f.state.buildCount, 2);
+  assert.equal(currentTitle(f.query()), '連続編集した本');
+});
+
+test('simple edits only invalidate and the installed edit reserves a refresh', () => {
+  const f = saved();
+  const initialRevision = f.api.getLibraryDatasetRevision_();
+  const accesses = f.state.triggerAccesses;
+  f.state.scriptAppBlocked = true;
+  f.editEvent(true);
+  assert.notEqual(f.api.getLibraryDatasetRevision_(), initialRevision);
+  assert.equal(f.state.triggerAccesses, accesses);
+  assert.deepEqual(f.timers('resumeSearchSnapshot_'), []);
+
+  f.state.scriptAppBlocked = false;
+  f.editEvent(false);
+  assert.deepEqual(f.timers('resumeSearchSnapshot_').map(trigger => trigger.after), [quietMs]);
+});
+
+test('failed edit-time trigger creation still invalidates and the hourly worker saves', () => {
+  const f = saved();
+  const revision = f.api.getLibraryDatasetRevision_();
+  f.state.failTriggerCreation = 'resumeSearchSnapshot_';
+  f.editEvent(false);
+  assert.equal(f.state.failedTriggerCreations, 1);
+  assert.notEqual(f.api.getLibraryDatasetRevision_(), revision);
+  assert.deepEqual(f.timers('resumeSearchSnapshot_'), []);
+  f.advance(60 * 60 * 1000);
+  f.cycle();
+  assert.equal(f.state.buildCount, 2);
+  assert.equal(f.query().revision, f.api.getLibraryDatasetRevision_());
+});
+
+test('a missing timer is replaced by the hourly check if still inside the quiet period', () => {
+  const f = saved();
+  f.edit();
+  const [missing] = f.timers('resumeSearchSnapshot_');
+  f.api.ScriptApp.deleteTrigger(missing);
+  f.advance(120000);
+  f.cycle();
+  const [replacement] = f.timers('resumeSearchSnapshot_');
+  assert.equal(replacement.after, quietMs - 120000);
+  f.advance(replacement.after);
+  f.resume(replacement);
+  assert.equal(f.state.buildCount, 2);
+  assert.equal(f.timers('resumeSearchSnapshot_').length, 0);
+});
+
+test('ISBN mode pauses one-shot refreshes until the completion command invalidates', () => {
+  const f = saved();
+  f.edit('入力モードで変更した本');
+  const [pending] = f.timers('resumeSearchSnapshot_');
+  assert.ok(pending);
+  f.catalog.cells.set('1:1', 'ISBN入力モード');
+  f.advance(quietMs / 2);
+  f.editEvent(false);
+  f.advance(quietMs / 2);
+  f.resume(pending);
+  assert.deepEqual(f.timers('resumeSearchSnapshot_'), []);
+  f.advance(quietMs);
+  f.cycle();
+  assert.deepEqual(f.timers('resumeSearchSnapshot_'), []);
+  assert.equal(f.state.buildCount, 1);
+
+  assert.equal(f.api.finishLibraryInputFromMenu_().completed, true);
+  assert.equal(f.catalog.cells.get('1:1'), '機能選択');
+  const [resumed] = f.timers('resumeSearchSnapshot_');
+  assert.equal(resumed?.scheduledFor, f.now() + quietMs);
+  f.advance(quietMs);
+  f.resume(resumed);
+  assert.equal(f.state.buildCount, 2);
+  assert.equal(currentTitle(f.query()), '入力モードで変更した本');
+});
+
+test('a timer firing between invalidation and the A1 reset retains the final save', () => {
+  for (const command of ['finishLibraryInputFromMenu_', 'resetLibraryFilterFromMenu_']) {
+    const f = saved();
+    f.catalog.cells.set('1:1', 'ISBN入力モード');
+    f.edit('終了直前に修正した本');
+    const [old] = f.timers('resumeSearchSnapshot_');
+    f.advance(quietMs - 1);
+    f.api.setDropdownNML_ = () => {
+      f.advance(1);
+      f.resume(old);
+      assert.equal(f.state.buildCount, 1);
+    };
+    assert.equal(f.api[command]().completed, true);
+    assert.equal(f.catalog.cells.get('1:1'), '機能選択');
+    const timers = f.timers('resumeSearchSnapshot_');
+    assert.deepEqual(timers.map(t => t.after), [quietMs - 1]);
+    f.advance(quietMs - 1);
+    f.resume(timers[0]);
+    assert.equal(f.state.buildCount, 2);
+    assert.equal(currentTitle(f.query()), '終了直前に修正した本');
+  }
+});
 
 test('repeated edits reset the five-minute quiet period and a current snapshot skips builds', () => {
   const f = prepared();
@@ -298,9 +506,10 @@ test('repeated edits reset the five-minute quiet period and a current snapshot s
   assert.equal(currentTitle(f.query()), '更新した本');
 });
 
-test('the one-shot worker reschedules the remaining quiet time after a structural edit', () => {
-  const f = prepared();
-  const resumes = () => f.state.triggers.filter(trigger => trigger.getHandlerFunction() === 'resumeSearchSnapshot_');
+test('the one-shot worker waits out a structural edit without duplicating refreshes', () => {
+  const f = saved();
+  const resumes = () => f.timers('resumeSearchSnapshot_');
+  f.edit();
   assert.equal(resumes().length, 1);
   const first = resumes()[0];
   const originalRevision = f.api.getLibraryDatasetRevision_();
@@ -312,19 +521,22 @@ test('the one-shot worker reschedules the remaining quiet time after a structura
   f.api.searchStructureChanged_({ ...event, changeType: 'INSERT_ROW' });
   const revision = f.api.getLibraryDatasetRevision_();
   assert.notEqual(revision, originalRevision);
-  f.cycle();
   assert.deepEqual(resumes(), [first]);
   f.advance(quietMs - elapsed);
   f.resume(first);
-  assert.equal(f.state.buildCount, 0);
+  assert.equal(f.state.buildCount, 1);
   assert.equal(resumes().length, 1);
   const remaining = resumes()[0];
   assert.notEqual(remaining, first);
   assert.equal(remaining.scheduledFor - f.now(), elapsed);
+  f.resume(first);
+  assert.deepEqual(resumes(), [remaining]);
+  assert.equal(f.state.buildCount, 1);
   f.advance(elapsed);
   f.resume(remaining);
+  f.resume(remaining);
   assert.equal(resumes().length, 0);
-  assert.equal(f.state.buildCount, 1);
+  assert.equal(f.state.buildCount, 2);
   assert.equal(f.query().revision, revision);
 });
 
@@ -491,15 +703,16 @@ test('revision changes during a build or write are discarded, then a quiet revis
       delete f.state[hook];
       f.edit('処理中に変更した本');
     };
-    f.cycle();
+    f.resume(f.timers('resumeSearchSnapshot_')[0]);
     assert.ok(!f.state[hook], JSON.stringify(f.state.errors));
     assert.equal(f.state.buildCount, 1);
     assert.equal(Boolean(f.state.locks.document), false);
     assert.equal(currentTitle(f.query()), '処理中に変更した本');
     assert.equal(f.state.buildCount, 2, 'discarded snapshot must not be served by the API');
-    f.cycle();
+    const timers = f.timers('resumeSearchSnapshot_');
+    assert.equal(timers.length, 1, 'the invalidated build re-armed after releasing its lock');
     f.advance(quietMs);
-    f.cycle();
+    f.resume(timers[0]);
     f.state.cache.clear();
     const builds = f.state.buildCount;
     assert.equal(currentTitle(f.query()), '処理中に変更した本');
