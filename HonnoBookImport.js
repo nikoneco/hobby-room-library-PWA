@@ -2,13 +2,13 @@
 
 /**
  * honno.infoの書誌情報を B:H の列順で返す。
- * @param {string|number} isbn ISBN-13またはISBN-10。
+ * @param {string|number} isbn ISBN-13、ISBN-10、または手入力の「無し」。
  * @return {string[][]} 出版社、発売日、著者、書名、価格、判型、レーベル。
  * @customfunction
  */
 function HONNO_BOOK_XML(isbn) {
   const fields = ['publisher', 'pdate', 'author', 'title', 'price', 'size', 'series'];
-  if (isbn === '' || isbn == null) return [fields.map(() => '')];
+  if (isbn === '' || isbn == null || isNoIsbnMarker_(isbn)) return [fields.map(() => '')];
   if (!SpreadsheetApp.getActiveSpreadsheet()) {
     throw new Error('スプレッドシートのセルから実行してください。');
   }

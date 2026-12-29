@@ -384,6 +384,21 @@ test('incomplete ISBN rows block a confirmed button click without any side effec
   assert.ok(f.state.stages.includes('uuid'));
 });
 
+test('a manual magazine can start alongside a ready book without hiding a failed ISBN lookup', () => {
+  const f = fixture();
+  f.state.busy = false;
+  const { alerts, values } = inputDialog(f, 2);
+  values[0][0] = values[1][0] = '#ERROR!';
+  values[0][17] = '無し';
+  assert.deepEqual([...f.context.enrichNewBooksAfterImport().incompleteRows], [3]);
+  assert.equal(f.properties.size, 0);
+  assert.equal(f.triggers.length, 0);
+  values[1][0] = '出版社';
+  assert.equal(f.context.enrichNewBooksAfterImport().more, false);
+  assert.equal(alerts.length, 3);
+  assert.ok(f.state.stages.includes('uuid'));
+});
+
 test('50 pending titles give one compact warning and preserve existing work', () => {
   const f = fixture();
   f.addEdit();

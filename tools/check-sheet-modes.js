@@ -30,6 +30,26 @@ assert.deepEqual(plain(context.buildLibraryInputFinishPlan_(sourceRows, sourceFo
   runs: [{ row: 4, count: 1 }], incompleteRows: [2, 3]
 });
 
+// An ISBN-less magazine can still show the old custom function's error in B.
+// Finish must clear that input helper, leaving committed magazines untouched.
+const manual = row('カメラ雑誌 2027.1', '無し');
+manual[0] = '#ERROR!';
+manual[9] = '雑誌';
+manual[10] = '出版社';
+const helper = ['=IF($S2="","",HONNO_BOOK_XML($S2))'];
+const withCell = (index, text) => Object.assign([...manual], { [index]: text });
+assert.deepEqual(plain(context.buildLibraryInputFinishPlan_(
+  [manual, withCell(0, ''), withCell(0, ''), row('', '')],
+  [helper, helper, [], helper]
+)), { runs: [{ row: 2, count: 2 }], incompleteRows: [] });
+const unsafe = [withCell(7, ''), withCell(7, '#N/A'), withCell(10, '#REF!'),
+  withCell(0, '#REF!'), withCell(0, '読み込み中…'), withCell(17, '978123'),
+  withCell(17, '入力ミス'), manual];
+const unsafeFormulas = unsafe.map(() => [...helper]);
+unsafeFormulas[7][7] = '=E9';
+assert.deepEqual(plain(context.buildLibraryInputFinishPlan_(unsafe, unsafeFormulas)),
+  { runs: [], incompleteRows: [2, 3, 4, 5, 6, 7, 8, 9] });
+
 // Loading output formulas must not be frozen. Literal titles, unused templates
 // and J's optional cover calculation must not block either action.
 const loadingRows = [row('Loading...', '1'), row('読み込み中…', '2'), row('Loading', '3'),
@@ -72,6 +92,10 @@ assert.throws(() => context.HONNO_BOOK_XML(9784065451397), /セルから/);
 assert.deepEqual(plain(context.HONNO_BOOK_XML('')), [['', '', '', '', '', '', '']]);
 assert.equal(fetchCount, 0);
 context.SpreadsheetApp.getActiveSpreadsheet = () => ({});
+assert.deepEqual(plain(context.HONNO_BOOK_XML('無し')), [['', '', '', '', '', '', '']]);
+assert.throws(() => context.HONNO_BOOK_XML('978123'), /ISBNを確認/);
+assert.throws(() => context.HONNO_BOOK_XML('入力ミス'), /ISBNを確認/);
+assert.equal(fetchCount, 0);
 const sparseBook = [['', '', '星野翼', 'ＭＡＸＴＯＯＮＡＧＥＲ(003)', '', '', '']];
 assert.deepEqual(plain(context.HONNO_BOOK_XML(9784065451397)), sparseBook);
 assert.equal(fetchCount, 2);

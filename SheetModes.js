@@ -165,8 +165,13 @@ function buildLibraryInputFinishPlan_(displayRows, formulaRows) {
     const pending = formulas.some((formula, col) => col !== CONFIG.COL.IMAGE - 2 && col < CONFIG.COL.ISBN - 2 && Boolean(formula));
     const outputColumns = [CONFIG.COL.TITLE, CONFIG.COL.AUTHOR, CONFIG.COL.PUBLISHER, 13, 14, 15, 16, 17, 18];
     const source = String(values[0] || '').trim();
+    // Sheets can retain the previous HONNO_BOOK_XML error until S changes.
+    // Accept only that helper error for an explicitly ISBN-less manual title.
+    // Keep the row in the finish plan and validate every output as usual.
+    const staleNoIsbnError = source === '#ERROR!' && isNoIsbnMarker_(isbn) &&
+      !formulas[CONFIG.COL.TITLE - 2];
     const sourcePending = /\bHONNO_BOOK_XML\s*\(/i.test(formulas[0] || '') &&
-      (errorValue.test(source) || loading.test(source));
+      !staleNoIsbnError && (errorValue.test(source) || loading.test(source));
     if (!title || errorValue.test(title) || sourcePending ||
         (pending && outputColumns.some(col => {
           const value = String(values[col - 2] || '').trim();

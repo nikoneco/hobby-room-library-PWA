@@ -158,6 +158,12 @@ function escapeSheetFormulaText_(value) {
   return /^[\s　]*[=+\-@]/.test(text) ? `'${text}` : text;
 }
 
+// Explicit catalog marker for manually entered books and magazines. A blank
+// input template or a malformed ISBN must never opt into this exception.
+function isNoIsbnMarker_(value) {
+  return typeof value === 'string' && value.trim() === '無し';
+}
+
 /**
  * ISBNをWebアプリ内部で扱いやすい文字列に正規化する
  * - 全角数字 → 半角数字
