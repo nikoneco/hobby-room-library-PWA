@@ -25,6 +25,29 @@ function retryNotFoundSynopsisFromRakutenKoboTest10_() {
  * @returns {Object}
  */
 function retryNotFoundSynopsisFromRakutenKoboByLimit_(limit, slice) {
+  if (!slice) return runKoboRetryBatch_(limit, null, null);
+
+  // The search results belong only to this invocation. Never put credentials,
+  // responses, book data or search terms into checkpoints or timing logs.
+  const started = Date.now();
+  const timing = {
+    operation: 'koboImportTiming', keywords: 0, cacheHits: 0, requests: 0,
+    http429: 0, lastHttpError: 0, networkRetries: 0, earlyStops: 0, setupMs: 0, fetchMs: 0,
+    retrySleepMs: 0, paceMs: 0, checkMs: 0, writeMs: 0
+  };
+  const batch = { started, timing, responses: new Map(), cacheChars: 0, nextAt: 0 };
+  try {
+    const result = runKoboRetryBatch_(limit, slice, batch);
+    Object.assign(timing, result);
+    return result;
+  } finally {
+    timing.ms = Date.now() - started;
+    if (!batch.ready) timing.setupMs = timing.ms;
+    console.log(JSON.stringify(timing));
+  }
+}
+
+function runKoboRetryBatch_(limit, slice, batch) {
   const sheet = getSheet(CONFIG.SHEETS.MAIN);
   if (slice) {
     // 新刊登録後処理で列は準備済み。前の工程が書いた NOT_FOUND も含め、
@@ -59,7 +82,12 @@ function retryNotFoundSynopsisFromRakutenKoboByLimit_(limit, slice) {
   let skippedChanged = 0;
   let error = 0;
 
-  for (const i of newBookImportRows_(rows, slice)) {
+  const order = newBookImportRows_(rows, slice);
+  if (batch) {
+    batch.ready = true;
+    batch.timing.setupMs = Date.now() - batch.started;
+  }
+  for (const i of order) {
     if (!slice && Date.now() - startTime > SYNOPSIS_FETCH_CONFIG.MAX_EXECUTION_MS) {
       console.log('⏱ Kobo救済: タイムアウト回避で途中終了');
       break;
@@ -88,8 +116,12 @@ function retryNotFoundSynopsisFromRakutenKoboByLimit_(limit, slice) {
     processed++;
 
     try {
-      const result = fetchBestRakutenKoboSynopsisForContext_(context);
-      if (!canWriteImportRow_(sheet, rowNumber, row, CONFIG.COL.SUMMARY, 2)) {
+      const result = fetchBestRakutenKoboSynopsisForContext_(context, batch);
+      const checkAt = Date.now();
+      const unchanged = canWriteImportRow_(sheet, rowNumber, row, CONFIG.COL.SUMMARY, 2);
+      const writeAt = Date.now();
+      if (batch) batch.timing.checkMs += writeAt - checkAt;
+      if (!unchanged) {
         skippedChanged++;
       } else if (result && result.raw) {
         writeSynopsisResult_(sheet, rowNumber, result.raw, SYNOPSIS_SOURCE.RAKUTEN_KOBO);
@@ -98,8 +130,10 @@ function retryNotFoundSynopsisFromRakutenKoboByLimit_(limit, slice) {
         writeSynopsisResult_(sheet, rowNumber, '', SYNOPSIS_SOURCE.NOT_FOUND_DONE);
         notFoundDone++;
       }
+      if (batch) batch.timing.writeMs += Date.now() - writeAt;
     } catch (e) {
-      console.error(`retryNotFoundSynopsisFromRakutenKobo row=${rowNumber} title=${context.title}:`, e);
+      if (batch) console.error('Kobo import deferred. The current book is still pending.');
+      else console.error(`retryNotFoundSynopsisFromRakutenKobo row=${rowNumber} title=${context.title}:`, e);
       // Keep the pending source and existing synopsis intact. A failed search
       // is not evidence of absence, and ERROR is outside this retry selector.
       error++;
@@ -107,10 +141,16 @@ function retryNotFoundSynopsisFromRakutenKoboByLimit_(limit, slice) {
       break;
     }
 
-    Utilities.sleep(Math.max(SYNOPSIS_FETCH_CONFIG.SLEEP_MS, SYNOPSIS_FETCH_CONFIG.KOBO_API_SLEEP_MS));
+    if (!batch) Utilities.sleep(Math.max(SYNOPSIS_FETCH_CONFIG.SLEEP_MS, SYNOPSIS_FETCH_CONFIG.KOBO_API_SLEEP_MS));
   }
 
+  const flushAt = Date.now();
   SpreadsheetApp.flush();
+  if (batch) {
+    batch.timing.writeMs += Date.now() - flushAt;
+    // The cover stage may contact Rakuten immediately after this batch.
+    waitForKoboInterval_(batch);
+  }
 
   const result = buildKoboRetryBatchResult_(processed, success, notFoundDone, skipped, error, skippedChanged);
   if (slice) return result;
@@ -166,10 +206,11 @@ function buildRakutenKoboSearchContextFromRow_(row) {
 /**
  * Kobo APIから安全に使える最良候補を取得する。
  * @param {{title: string, author: string, publisher: string, seriesKey: string, volume: number|null}} context
+ * @param {Object=} batch 新刊処理中だけ共有する検索応答と計測情報
  * @returns {{raw: string, source: string, score: number}|null}
  */
-function fetchBestRakutenKoboSynopsisForContext_(context) {
-  const records = fetchRakutenKoboCandidateRecords_(context);
+function fetchBestRakutenKoboSynopsisForContext_(context, batch) {
+  const records = fetchRakutenKoboCandidateRecords_(context, batch);
   if (!records.length) return null;
 
   records.sort((a, b) => b.score - a.score);
@@ -186,11 +227,13 @@ function fetchBestRakutenKoboSynopsisForContext_(context) {
 /**
  * Kobo APIから候補レコードを取得する。
  * @param {{title: string, author: string, publisher: string, seriesKey: string, volume: number|null}} context
+ * @param {Object=} batch
  * @returns {Array<{raw: string, source: string, score: number, itemTitle: string, keyword: string}>}
  */
-function fetchRakutenKoboCandidateRecords_(context) {
-  const credentials = getRakutenBooksApiCredentials_();
+function fetchRakutenKoboCandidateRecords_(context, batch) {
+  const credentials = (batch && batch.credentials) || getRakutenBooksApiCredentials_();
   if (!credentials) throw new Error('楽天Koboの認証設定が不足しています。');
+  if (batch) batch.credentials = credentials;
 
   const keywords = buildRakutenKoboKeywordCandidates_(context);
   const seenItemNumbers = {};
@@ -199,7 +242,7 @@ function fetchRakutenKoboCandidateRecords_(context) {
 
   for (let i = 0; i < keywords.length; i++) {
     const keyword = keywords[i];
-    const json = fetchRakutenKoboJson_(buildRakutenKoboSearchUrl_(keyword, credentials));
+    const json = fetchRakutenKoboJson_(buildRakutenKoboSearchUrl_(keyword, credentials), batch, keyword);
     const items = json && Array.isArray(json.Items) ? json.Items : [];
 
     items.forEach(wrapper => {
@@ -225,15 +268,13 @@ function fetchRakutenKoboCandidateRecords_(context) {
     // 次keywordで返る日本語版を見逃すことがある。
     // そのため、日本語候補が十分強い場合は即停止、
     // 非日本語候補だけの場合は少なくとも2keywordまで確認する。
-    if (hasPreferredJapaneseRakutenKoboRecord_(records)) {
+    if (hasPreferredJapaneseRakutenKoboRecord_(records) ||
+        (i >= 1 && records.some(record => record.score >= SYNOPSIS_FETCH_CONFIG.KOBO_EARLY_STOP_SCORE))) {
+      if (batch && i < keywords.length - 1) batch.timing.earlyStops++;
       break;
     }
 
-    if (i >= 1 && records.some(record => record.score >= SYNOPSIS_FETCH_CONFIG.KOBO_EARLY_STOP_SCORE)) {
-      break;
-    }
-
-    if (i < keywords.length - 1) {
+    if (!batch && i < keywords.length - 1) {
       Utilities.sleep(SYNOPSIS_FETCH_CONFIG.KOBO_API_SLEEP_MS);
     }
   }
@@ -258,24 +299,42 @@ function buildRakutenKoboSearchUrl_(keyword, credentials) {
 /**
  * Kobo APIからJSONを取得する。
  * @param {string} url
+ * @param {Object=} batch
+ * @param {string=} keyword
  * @returns {Object}
  */
-function fetchRakutenKoboJson_(url) {
+function fetchRakutenKoboJson_(url, batch, keyword) {
+  const timing = batch && batch.timing;
+  if (batch) {
+    timing.keywords++;
+    // The endpoint, parameters and credentials are fixed within the batch.
+    // Only exact wire keywords are equivalent. Re-score every item per book.
+    if (batch.responses.has(keyword)) {
+      timing.cacheHits++;
+      return batch.responses.get(keyword);
+    }
+  }
   const max = Math.max(1, Number(SYNOPSIS_FETCH_CONFIG.KOBO_RATE_LIMIT_RETRY_COUNT || 4));
   const sleepMs = Math.max(1000, Number(SYNOPSIS_FETCH_CONFIG.KOBO_RATE_LIMIT_SLEEP_MS || 1200));
 
   for (let attempt = 0; attempt < max; attempt++) {
-    const res = fetchUrlWithRetry_(url, buildRakutenKoboFetchOptions_());
+    if (batch) waitForKoboInterval_(batch);
+    const res = fetchUrlWithRetry_(url, buildRakutenKoboFetchOptions_(), null, false, null, timing);
+    if (batch) batch.nextAt = Date.now() + Math.max(SYNOPSIS_FETCH_CONFIG.SLEEP_MS, SYNOPSIS_FETCH_CONFIG.KOBO_API_SLEEP_MS);
     const code = res.getResponseCode();
     const text = res.getContentText('UTF-8');
+    if (batch && (code < 200 || code >= 300)) timing.lastHttpError = code;
 
     if (code === 429) {
+      if (batch) timing.http429++;
       const wait = sleepMs * (attempt + 1);
       console.warn(`RakutenKobo HTTP 429: rate limit. retry=${attempt + 1}/${max}, wait=${wait}ms`);
       if (attempt >= max - 1) {
         throw new Error('RakutenKobo HTTP 429: 次回の実行で再試行します。');
       }
+      const retryAt = Date.now();
       Utilities.sleep(wait);
+      if (batch) timing.retrySleepMs += Date.now() - retryAt;
       continue;
     }
 
@@ -283,10 +342,39 @@ function fetchRakutenKoboJson_(url) {
       throw new Error(`RakutenKobo HTTP ${code}`);
     }
 
-    return parseRakutenSearchResponse_(text, 'RakutenKobo');
+    const json = parseRakutenSearchResponse_(text, 'RakutenKobo');
+    if (batch) {
+      if (json.error || !json.Items.every(isUsableKoboSearchItem_)) {
+        throw new Error('RakutenKobo: 検索応答の形式が不正です。');
+      }
+      // Stop retaining results at the cap. Large responses still get scored.
+      if (batch.responses.size < 32 && batch.cacheChars + text.length <= 1000000) {
+        batch.responses.set(keyword, json);
+        batch.cacheChars += text.length;
+      }
+    }
+    return json;
   }
 
   throw new Error('RakutenKobo: 検索を完了できませんでした。');
+}
+
+// An empty result set is valid. A malformed product is not proof of a miss
+// for this volume or any other volume that would reuse the same response.
+function isUsableKoboSearchItem_(entry) {
+  const item = entry && entry.Item;
+  if (!item || typeof item.title !== 'string' || !item.title.trim()) return false;
+  if (item.itemNumber != null && typeof item.itemNumber !== 'string' && !Number.isFinite(item.itemNumber)) return false;
+  return ['itemCaption', 'titleKana', 'seriesName', 'author', 'publisherName', 'language']
+    .every(key => item[key] == null || typeof item[key] === 'string');
+}
+
+function waitForKoboInterval_(batch) {
+  const now = Date.now();
+  const remaining = batch.nextAt - now;
+  if (remaining <= 0) return;
+  Utilities.sleep(remaining);
+  batch.timing.paceMs += Date.now() - now;
 }
 
 /**

@@ -51,6 +51,7 @@ function fixture(books, options = {}) {
   });
   const formulas = books.map(() => Array(col.MAX).fill(''));
   const sheet = {
+    getLastRow: () => rows.length + 1,
     getMaxRows: () => rows.length + 1,
     getParent: () => ({ getId: () => options.spreadsheetId || 'fixture-spreadsheet' }),
     getSheetId: () => options.sheetId || 123,
@@ -81,9 +82,9 @@ function fixture(books, options = {}) {
     getLastDataRow: () => rows.length + 1,
     ensureSynopsisColumns_() {}, setSynopsisSourceValidation_() {}, clearLibrarySearchCache_() {},
     bumpLibraryDatasetRevision_: () => 'import-start',
-    ensureFallbackImageColumns_() {}, setFallbackImageSourceValidation_() {},
-    buildRakutenKoboKeywordCandidates_: () => ['fixture query']
+    ensureFallbackImageColumns_() {}, setFallbackImageSourceValidation_() {}
   });
+  if (!options.realKeywords) context.buildRakutenKoboKeywordCandidates_ = () => ['fixture query'];
   if (options.credentials !== false) {
     const config = vm.runInContext('SYNOPSIS_FETCH_CONFIG', context);
     properties.set(config.RAKUTEN_APP_ID_PROPERTY, 'fixture-app');
@@ -181,6 +182,198 @@ test('Kobo recovers within the rate limit retries', () => {
   assert.equal(result.error, 0);
   assert.equal(result.notFoundDone, 1);
   assert.equal(f.state.requests.length, 3);
+});
+
+// Real ranking, reads, writes and retry loops. Advance the clock rather than
+// contacting Kobo. A new slice must never inherit results from an earlier one.
+function koboBatch(n = 2) {
+  const f = fixture(Array.from({ length: n }, (_, i) => ({
+    TITLE: '月夜の図書館 ' + (i + 1), AUTHOR: '試験 著者', PUBLISHER: '夜空出版',
+    SERIES_KEY_AUTO: '月夜の図書館', SUMMARY_SOURCE: 'NOT_FOUND',
+    BOOK_UUID: '00000000-0000-4000-8000-' + String(i + 1).padStart(12, '0')
+  })), { realKeywords: true });
+  const { context: c, state } = f;
+  c.Utilities.sleep = ms => { state.sleeps.push(ms); state.now += ms; };
+  const start = state.now;
+  f.run = (after = '', limit = 20) => {
+    f.slice = { after, limit, remaining: limit, deadline: state.now + 120000, lastStart: null };
+    return c.retryNotFoundSynopsisFromRakutenKoboByLimit_(limit, f.slice);
+  };
+  f.timing = () => {
+    const raw = state.logs.filter(([s]) => s.includes('"koboImportTiming"')).at(-1)?.[0];
+    assert.ok(raw, 'expected a single aggregate Kobo timing report per slice');
+    assert.doesNotMatch(raw, /月夜|試験|fixture-|accessKey|https?:|00000000-/);
+    const info = JSON.parse(raw);
+    assert.ok(Object.entries(info).every(([k, v]) => k === 'operation' || Number.isFinite(v)));
+    return info;
+  };
+  f.elapsed = () => state.now - start;
+  return f;
+}
+
+const volume = n => ({ Item: {
+  title: '月夜の図書館 ' + n, author: '試験 著者', publisherName: '夜空出版', language: 'JA',
+  itemNumber: 'vol' + n, itemCaption: '第' + n + '巻。月の光に浮かぶ図書館で司書が古い地図を見つけ、仲間たちと秘密を探しに旅立ちます。'
+} });
+
+test('Kobo shares identical search responses, never the selected volume', () => {
+  const f = koboBatch(3);
+  f.state.response = url => new URL(url).searchParams.get('keyword') === '月夜の図書館'
+    ? ok({ Items: [volume(2), volume(1)] }) : empty;
+  const result = f.run();
+  assert.equal(result.success, 2);
+  assert.equal(result.notFoundDone, 1);
+  assert.equal(f.value(0, 'SUMMARY'), volume(1).Item.itemCaption);
+  assert.equal(f.value(1, 'SUMMARY'), volume(2).Item.itemCaption);
+  assert.equal(f.value(2, 'SUMMARY_SOURCE'), 'NOT_FOUND.');
+  assert.equal(f.state.requests.length, 4, 'three volume searches and one common series search');
+  const t = f.timing();
+  assert.equal(t.keywords, 6);
+  assert.equal(t.cacheHits, 2);
+  assert.equal(t.requests, 4);
+  assert.equal(t.ms, f.elapsed());
+});
+
+test('Kobo caches empty responses only within one run, with exact query spelling', () => {
+  const f = koboBatch(4);
+  f.context.buildRakutenKoboKeywordCandidates_ = ctx => [ctx.volume <= 2 ? 'ネコ' : 'ねこ'];
+  assert.equal(f.run('', 3).notFoundDone, 3);
+  assert.equal(f.state.requests.length, 2);
+  assert.equal(f.timing().cacheHits, 1);
+  assert.equal(f.slice.more, true);
+  assert.equal(f.run(f.slice.after).notFoundDone, 1);
+  assert.equal(f.state.requests.length, 3);
+  assert.equal(f.timing().cacheHits, 0);
+});
+
+test('Kobo counts row checks and writes toward the delay between actual responses and requests', () => {
+  const f = koboBatch(3);
+  const c = f.context, at = [];
+  c.buildRakutenKoboKeywordCandidates_ = ctx => ['keyword ' + ctx.volume];
+  const verify = c.canWriteImportRow_, write = c.writeSynopsisResult_;
+  c.canWriteImportRow_ = (...args) => { f.state.now += 250; return verify(...args); };
+  c.writeSynopsisResult_ = (...args) => { f.state.now += at.length === 2 ? 1200 : 300; return write(...args); };
+  f.state.response = () => { at.push(f.elapsed()); f.state.now += 100; return empty; };
+  f.run();
+  assert.deepEqual(at, [0, 1300, 2850]);
+  assert.deepEqual(f.state.sleeps, [650, 650]); // includes handoff to the next Rakuten stage
+  const t = f.timing();
+  assert.equal(t.fetchMs, 300);
+  assert.equal(t.paceMs, 1300);
+  assert.equal(t.checkMs, 750);
+  assert.equal(t.writeMs, 1800);
+  assert.equal(t.ms, 4150);
+});
+
+test('Kobo keeps rate-limit and network backoff separate from normal pacing', () => {
+  const f = koboBatch(1);
+  f.state.response = () => {
+    f.state.now += 80;
+    return [new Error('network'), { status: 429, body: '{}' }, ok({ Items: [volume(1)] })][f.state.requests.length - 1];
+  };
+  assert.equal(f.run().success, 1);
+  assert.deepEqual(f.state.sleeps, [500, 1200, 1200]);
+  const t = f.timing();
+  assert.equal(t.requests, 3);
+  assert.equal(t.networkRetries, 1);
+  assert.equal(t.http429, 1);
+  assert.equal(t.retrySleepMs, 1700);
+  assert.equal(t.fetchMs, 240);
+  assert.equal(t.earlyStops, 1);
+});
+
+test('Kobo never writes a cached selection over a new user edit', () => {
+  const f = koboBatch();
+  f.context.buildRakutenKoboKeywordCandidates_ = () => ['shared'];
+  f.state.response = ok({ Items: [volume(1), volume(2)] });
+  const write = f.context.writeSynopsisResult_;
+  f.context.writeSynopsisResult_ = (...args) => {
+    write(...args);
+    f.rows[1][f.col.SUMMARY - 1] = '手入力';
+  };
+  const result = f.run();
+  assert.equal(result.skippedChanged, 1);
+  assert.equal(result.success, 1);
+  assert.equal(f.value(1, 'SUMMARY'), '手入力');
+  assert.equal(f.timing().cacheHits, 1);
+});
+
+test('Kobo failure after a good keyword leaves this book eligible for a fresh request', () => {
+  const f = koboBatch(1);
+  f.state.response = () => f.state.requests.length === 1 ? empty : ok({ Items: {} });
+  assert.equal(f.run().error, 1);
+  assert.equal(f.slice.failed, true);
+  assert.equal(f.slice.after, '');
+  assert.equal(f.state.writes.length, 0);
+  assert.equal(f.timing().error, 1);
+  f.state.response = ok({ Items: [volume(1)] });
+  assert.equal(f.run().success, 1);
+  assert.equal(f.timing().cacheHits, 0);
+});
+
+test('Kobo aborts a throttled or malformed search without advancing the cursor', () => {
+  for (const response of [{ status: 429, body: '{}' }, { status: 503, body: '' },
+    ok({ error: 'transient', Items: [] }), ok({ Items: [null] }), ok({ Items: [{ Item: [] }] })]) {
+    const f = koboBatch();
+    f.state.response = response;
+    assert.equal(f.run().error, 1);
+    assert.equal(f.slice.after, '');
+    assert.equal(f.state.writes.length, 0);
+    assert.equal(f.timing().cacheHits, 0);
+    assert.equal(f.timing().lastHttpError, response.status > 299 ? response.status : 0);
+    if (response.status === 429) {
+      assert.equal(f.timing().http429, 4);
+      assert.equal(f.timing().retrySleepMs, 7200);
+      assert.equal(f.state.requests.length, 4);
+    }
+  }
+});
+
+test('oversized Kobo results are ranked normally and never retained', () => {
+  const f = koboBatch();
+  f.context.buildRakutenKoboKeywordCandidates_ = () => ['shared'];
+  f.state.response = ok({ Items: [volume(1), volume(2)], padding: 'x'.repeat(1000000) });
+  assert.equal(f.run().success, 2);
+  assert.equal(f.timing().cacheHits, 0);
+  assert.equal(f.state.requests.length, 2);
+});
+
+test('malformed Kobo items cannot finalize or contaminate other volumes sharing the query', () => {
+  for (const bad of [{}, { title: 3 }, { title: '  ' }, { title: ['月夜の図書館 1'] },
+    { ...volume(1).Item, itemCaption: [volume(1).Item.itemCaption] },
+    { ...volume(2).Item, author: {} }]) {
+    const f = koboBatch();
+    f.context.buildRakutenKoboKeywordCandidates_ = () => ['shared'];
+    f.state.response = ok({ Items: [{ Item: bad }, volume(2)] });
+    assert.equal(f.run().error, 1);
+    assert.equal(f.state.writes.length, 0);
+    assert.equal(f.slice.after, '');
+    assert.equal(f.slice.failed, true);
+    assert.equal(f.timing().cacheHits, 0);
+    f.state.response = ok({ Items: [volume(1), volume(2)] });
+    assert.equal(f.run().success, 2, 'recover using a valid response on the next slice');
+    assert.equal(f.timing().cacheHits, 1);
+  }
+});
+
+test('Kobo items may have no description', () => {
+  const f = koboBatch(1);
+  f.state.response = ok({ Items: [{ Item: { title: '別の作品' } },
+    { Item: { title: '別の作品', itemCaption: null } }, volume(1)] });
+  assert.equal(f.run().success, 1);
+});
+
+test('a Kobo cache hit neither resets the cooldown nor skips it before the next request', () => {
+  const f = koboBatch(3);
+  const at = [];
+  f.context.buildRakutenKoboKeywordCandidates_ = ctx => [ctx.volume <= 2 ? 'same' : 'other'];
+  f.state.response = () => { at.push(f.elapsed()); return empty; };
+  const verify = f.context.canWriteImportRow_;
+  f.context.canWriteImportRow_ = (...args) => { f.state.now += 300; return verify(...args); };
+  f.run();
+  assert.deepEqual(at, [0, 1200]);
+  assert.deepEqual(f.state.sleeps, [600, 900]);
+  assert.equal(f.timing().cacheHits, 1);
 });
 
 test('RakutenBooks honors Retry-After seconds for HTTP 429', () => {

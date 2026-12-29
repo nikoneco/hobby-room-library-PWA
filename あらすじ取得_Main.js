@@ -1189,9 +1189,10 @@ function getRetryAfterDelayMs_(response) {
  * @param {number=} retryCount
  * @param {boolean=} retryHttp429
  * @param {{first: Object, deadline: number}=} importFetch
+ * @param {Object=} timing Kobo単独通信の集計先。URLやレスポンスは記録しない。
  * @returns {GoogleAppsScript.URL_Fetch.HTTPResponse}
  */
-function fetchUrlWithRetry_(url, options, retryCount, retryHttp429, importFetch) {
+function fetchUrlWithRetry_(url, options, retryCount, retryHttp429, importFetch, timing) {
   const max = Math.max(1, Number(retryCount || SYNOPSIS_FETCH_CONFIG.FETCH_RETRY_COUNT || 3));
   const baseSleep = Math.max(0, Number(SYNOPSIS_FETCH_CONFIG.FETCH_RETRY_BASE_SLEEP_MS || 500));
   const retry429 = retryHttp429 === true;
@@ -1211,11 +1212,24 @@ function fetchUrlWithRetry_(url, options, retryCount, retryHttp429, importFetch)
         if (seconds < 1) break;
         response = UrlFetchApp.fetch(url, Object.assign({}, options, { timeoutSeconds: seconds }));
       } else {
-        response = UrlFetchApp.fetch(url, options || {});
+        const fetchAt = timing && Date.now();
+        try {
+          response = UrlFetchApp.fetch(url, options || {});
+        } finally {
+          if (timing) {
+            timing.requests++;
+            timing.fetchMs += Date.now() - fetchAt;
+          }
+        }
       }
     } catch (_) {
       if (i >= max - 1 || (importFetch && Date.now() + baseSleep * (i + 1) + 1000 > importFetch.deadline)) break;
+      const retryAt = timing && Date.now();
       Utilities.sleep(baseSleep * (i + 1));
+      if (timing) {
+        timing.networkRetries++;
+        timing.retrySleepMs += Date.now() - retryAt;
+      }
       continue;
     }
 

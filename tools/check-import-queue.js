@@ -86,6 +86,8 @@ test('a busy lock queues one confirmed import without sheet writes or a thrown e
   assert.equal(f.context.enrichNewBooksAfterImport_().queued, true);
   const first = f.properties.get(pendingKey);
   assert.equal(JSON.parse(first).limit, 20);
+  assert.equal(JSON.parse(first).yomiganaLimit, 30);
+  assert.equal(JSON.parse(first).initialSliceMs, 120000);
   assert.equal(JSON.parse(first).attempts, 0);
   assert.equal(f.context.enrichNewBooksAfterImport_().queued, true);
   assert.equal(f.properties.get(pendingKey), first, 'duplicate clicks share the pending batch');
@@ -369,6 +371,8 @@ test('incomplete ISBN rows block a confirmed button click without any side effec
   assert.deepEqual([...blocked.incompleteRows], [2, 3, 4, 6]);
   assert.equal(alerts[0].buttons, 'confirm');
   assert.match(alerts[0].body, /ISBN入力モードのまま.*完了通知.*入力モード終了/);
+  assert.match(alerts[0].body, /読みは最大30件、あらすじ・Kobo・書影は最大20件/);
+  assert.match(alerts[0].body, /保留中.*予約済みの上限/);
   assert.equal(alerts[1].buttons, 'notice');
   assert.match(alerts[1].title, /未完了.*4冊/);
   assert.match(alerts[1].body, /2～4行、6行[\s\S]*もう一度「新刊登録後処理」/);
@@ -450,6 +454,41 @@ test('legacy one-shot requests retain the confirmed scope and a different user c
   f.context.LockService.getDocumentLock = () => ({ tryLock: () => false });
   assert.throws(() => f.context.enrichNewBooksAfterImport_(), /予約/);
   assert.equal(f.properties.has(pendingKey), false);
+});
+
+test('new requests use the 30-reading cap without changing the other stages or the standalone five-book test', () => {
+  const f = fixture();
+  f.state.busy = false;
+  const limits = {};
+  f.context.fillMissingYomiganaForImport_ = (_, n) => { limits.yomi = n; return { changed: 0 }; };
+  f.context.batchFetchSynopsisRawByLimit_ = n => { limits.synopsis = n; return { processed: 0 }; };
+  f.context.retryNotFoundSynopsisFromRakutenKoboByLimit_ = n => { limits.kobo = n; return { processed: 0 }; };
+  f.context.retryNotFoundSynopsisFromRakutenKobo_ = () => { limits.kobo = 'standalone'; return { processed: 0 }; };
+  f.context.batchFillFallbackImageUrlsByLimit_ = n => { limits.image = n; return { processed: 0 }; };
+  assert.equal(f.context.enrichNewBooksAfterImport_().more, false);
+  assert.deepEqual(limits, { yomi: 30, synopsis: 20, kobo: 20, image: 20 });
+  f.context.enrichNewBooksAfterImportTest5_();
+  assert.deepEqual(limits, { yomi: 5, synopsis: 5, kobo: 'standalone', image: 5 });
+  assert.equal(f.properties.has(pendingKey), false);
+});
+
+test('older staged requests keep their confirmed cap and small-input deadline', () => {
+  for (const smallInput of [false, true]) {
+    const f = fixture();
+    f.state.busy = false;
+    f.properties.set(pendingKey, JSON.stringify({ id: 'old-staged', source: f.spreadsheet.getId(), limit: 20,
+      attempts: 0, stage: 0, after: '', totals: {}, slices: 0, smallInput }));
+    f.context.fillMissingYomiganaForImport_ = (_, n) => { assert.equal(n, 20); return { changed: 0 }; };
+    const run = f.context.runNewBookImportSlice_;
+    f.context.runNewBookImportSlice_ = (_sheet, request, automatic, retrying) => {
+      assert.equal(request.initialSliceMs, undefined);
+      assert.equal(request.yomiganaLimit, undefined);
+      assert.equal(request.smallInput, smallInput);
+      return run(_sheet, request, automatic, retrying);
+    };
+    assert.equal(f.context.enrichNewBooksAfterImport_().more, false);
+    assert.equal(f.properties.has(pendingKey), false);
+  }
 });
 
 console.log(`Import queue checks passed (${cases} cases).`);

@@ -222,11 +222,14 @@ function fixture({ bookCount = 50, triggerLag = 0, synopsisOnly = false, manualF
   writeEdit(stoppedEditKey, books.at(-1));
   for (let attempt = 0; attempt < 8; attempt++) propertyStore.setProperty(`${stoppedEditKey}.r${attempt}`, 1);
   function runSlice(action) {
+    const pending = context.readPendingNewBookImport_();
+    const readingLimit = pending ? (pending.yomiganaLimit ?? pending.limit) : 30;
     const before = Object.fromEntries(Object.entries(lookup).map(([stage, calls]) => [stage, calls.length]));
     const result = action();
     assert.ok(!result?.error, errors.join('\n') || String(result?.error));
     for (const [stage, calls] of Object.entries(lookup)) {
-      assert.ok(calls.length - before[stage] <= 20, `${stage} must stay within 20 candidates per execution`);
+      const limit = stage === 'yomi' ? readingLimit : 20;
+      assert.ok(calls.length - before[stage] <= limit, `${stage} must stay within ${limit} candidates per execution`);
     }
     for (const serviceLock of [scriptLock, documentLock, userLock]) assert.equal(serviceLock.hasLock(), false);
     return result;
@@ -264,9 +267,15 @@ function simulateOverlappingRetries(t) {
   return () => busy;
 }
 
-function timedImport(bookCount, costMs, triggerLag = 0) {
+function importSliceLogs(t) {
+  return t.logs.filter(line => line.startsWith('{"operation":"newBookImportSlice"')).map(JSON.parse);
+}
+
+function timedImport(bookCount, costMs, triggerLag = 0, legacy = false) {
   const t = fixture({ bookCount, triggerLag, synopsisOnly: true });
   const c = t.context;
+  if (legacy) c.saveNewBookRequest_({ id: 'legacy-request', source: c.getLibrarySpreadsheet_().getId(),
+    limit: 20, attempts: 0, stage: 0, after: '', totals: {}, slices: 0, smallInput: false });
   const busyRetries = simulateOverlappingRetries(t);
   const lookup = c.fetchSynopsisFromSources_;
   const throttle = vm.runInContext('SYNOPSIS_FETCH_CONFIG.SLEEP_MS', c);
@@ -351,7 +360,7 @@ function timedMultiStage(bookCount) {
   assert.deepEqual(t.appliedEdits, [t.books[4].uuid]);
   t.runSlice(() => t.retry(t.workers()[0]));
   assert.equal(t.workers().length, 0);
-  return { elapsed, slices };
+  return { elapsed, slices, budgets: importSliceLogs(t).map(entry => entry.budgetMs) };
 }
 
 {
@@ -361,17 +370,110 @@ function timedMultiStage(bookCount) {
     { ms: 120000, yomi: 0, synopsis: 18, kobo: 0, cover: 20 }
   ]);
   assert.equal(twenty.elapsed, 210000, '20 books with an additional 30s of trigger lag');
+  assert.deepEqual(twenty.budgets, [60000, 120000]);
   const fifty = timedMultiStage(50);
-  assert.ok(fifty.slices[0].ms <= 60000);
+  assert.ok(fifty.slices[0].ms <= 120000);
+  assert.equal(fifty.slices[0].yomi, 30);
   assert.ok(fifty.slices.slice(1).every(slice => slice.ms <= 120000));
+  assert.ok(fifty.budgets.every(budget => budget === 120000));
   console.log(`Simulated multi-stage import: 20 books ${twenty.elapsed / 1000}s (${twenty.slices.length} slices), 50 books ${fifty.elapsed / 1000}s (${fifty.slices.length} slices).`);
+}
+
+// Replay the measured catalog work and reading times for a 21-book import
+// with 30 outstanding readings across the catalog. The longer first window
+// should finish both catalog stages and all 30 readings even with watchdogs.
+{
+  const t = fixture({ bookCount: 30 });
+  const c = t.context;
+  const busyRetries = simulateOverlappingRetries(t);
+  const reading = c.fetchYomiganaFromRakutenBooksByIsbn_;
+  const synopsis = c.fetchSynopsisFromSources_;
+  const synopsisSleep = vm.runInContext('SYNOPSIS_FETCH_CONFIG.SLEEP_MS', c);
+  c.refreshSeriesKeyAutoForImport_ = () => { c.Utilities.sleep(61784); return { changed: 0 }; };
+  c.fetchYomiganaFromRakutenBooksByIsbn_ = (...args) => {
+    const id = t.lookup.yomi.length + 1;
+    const ms = id <= 20 ? 1347 + (id === 20 ? 5 : 0) : 2737 + (id === 30 ? 4 : 0);
+    c.Utilities.sleep(ms - 120);
+    return reading(...args);
+  };
+  c.fetchSynopsisFromSources_ = (...args) => {
+    c.Utilities.sleep(3585 - synopsisSleep);
+    synopsis(...args);
+    return { raw: 'あらすじ', source: 'OpenBD' };
+  };
+  t.runSlice(() => c.enrichNewBooksAfterImport_(21));
+  const firstStages = t.logs.filter(line => line.startsWith('{"operation":"newBookImportStage"')).map(JSON.parse);
+  assert.equal(firstStages[0].ms + firstStages[1].ms, 61784);
+  assert.equal(firstStages[2].stage, 'yomigana');
+  assert.equal(firstStages[2].ms, 26945 + 27374);
+  assert.equal(firstStages[2].candidates, 30);
+  assert.equal(importSliceLogs(t)[0].budgetMs, 120000);
+  assert.deepEqual(t.lookup.yomi, t.books.map(book => book.uuid));
+  assert.ok(busyRetries() > 0, 'the original first watchdog still wakes while a long button execution owns ScriptLock');
+  assert.equal(c.readPendingNewBookImport_().stage, 3);
+  t.sortCatalog();
+  while (c.readPendingNewBookImport_()) t.runSlice(() => t.retry(t.workers()[0]));
+  for (const stage of ['yomi', 'synopsis', 'cover']) assert.deepEqual(t.lookup[stage], t.books.map(book => book.uuid));
+}
+
+// The fast-path budget is decided at completion of the reading phase, so the
+// 60-second threshold does not shorten an in-flight request. Small import
+// batches retain their previously longer first window even with fast prep.
+for (const [prep, inputRows, budget, expected, legacy] of [
+  [59999, 6, 60000, 1], [60000, 6, 120000, 3], [60001, 6, 120000, 3],
+  [10000, 5, 120000, 4], [10000, 6, 60000, 3],
+  [10000, 5, 120000, 4, true], [10000, 6, 60000, 3, true]
+]) {
+  const t = fixture({ bookCount: 4, synopsisOnly: true });
+  const c = t.context;
+  const lookup = c.fetchSynopsisFromSources_;
+  const throttle = vm.runInContext('SYNOPSIS_FETCH_CONFIG.SLEEP_MS', c);
+  if (legacy) c.saveNewBookRequest_({ id: 'legacy-request', source: c.getLibrarySpreadsheet_().getId(),
+    limit: 20, attempts: 0, stage: 0, after: '', totals: {}, slices: 0, smallInput: inputRows <= 5 });
+  c.refreshSeriesKeyAutoForImport_ = () => { c.Utilities.sleep(prep); return { changed: 0 }; };
+  c.fetchSynopsisFromSources_ = isbn => {
+    lookup(isbn);
+    c.Utilities.sleep(20000 - throttle);
+    return { raw: 'あらすじ', source: 'OpenBD' };
+  };
+  t.runSlice(() => c.enrichNewBooksAfterImport_(inputRows));
+  assert.equal(importSliceLogs(t)[0].budgetMs, budget, `${prep}ms prep, ${inputRows} input rows`);
+  assert.equal(t.lookup.synopsis.length, expected);
+  while (c.readPendingNewBookImport_()) t.runSlice(() => t.retry(t.workers()[0]));
+  assert.deepEqual(t.lookup.synopsis, t.books.map(book => book.uuid));
+}
+
+// A normal manual continuation still uses the 60s manual budget; an
+// automatic continuation uses 120s. The estimate uses the current stage cap.
+{
+  const t = fixture();
+  const c = t.context;
+  t.runSlice(() => c.enrichNewBooksAfterImport_(50));
+  const first = c.readPendingNewBookImport_();
+  assert.equal(t.lookup.yomi.length, 30);
+  const reading = c.fetchYomiganaFromRakutenBooksByIsbn_;
+  c.fetchYomiganaFromRakutenBooksByIsbn_ = (...args) => { c.Utilities.sleep(15000); return reading(...args); };
+  t.runSlice(() => c.enrichNewBooksAfterImport_(1));
+  assert.equal(c.readPendingNewBookImport_().id, first.id);
+  assert.equal(importSliceLogs(t).at(-1).budgetMs, 60000);
+  assert.equal(t.lookup.yomi.length, 34);
+  t.runSlice(() => t.retry(t.workers()[0]));
+  assert.equal(importSliceLogs(t).at(-1).budgetMs, 120000);
+  assert.equal(t.lookup.yomi.length, 41);
+
+  const estimate = { limit: 20, yomiganaLimit: 30, attempts: 0, meanCandidateMs: 4000, stage: 2 };
+  assert.equal(c.newBookImportWatchdogMs_(estimate), 120000);
+  assert.equal(c.newBookImportWatchdogMs_({ ...estimate, yomiganaLimit: undefined }), 85000);
+  assert.equal(c.newBookImportWatchdogMs_({ ...estimate, stage: 3 }), 85000);
+  assert.equal(c.newBookImportWatchdogMs_({ ...estimate, attempts: 1 }), 0);
+  assert.equal(c.newBookImportWatchdogMs_({ ...estimate, meanCandidateMs: 1000 }), 0);
 }
 
 {
   const t = fixture({ bookCount: 5 });
   const c = t.context;
   const synopsis = c.batchFetchSynopsisRawByLimit_;
-  c.refreshSeriesKeyAutoForImport_ = () => { c.Utilities.sleep(59000); return { changed: 0 }; };
+  c.refreshSeriesKeyAutoForImport_ = () => { c.Utilities.sleep(119000); return { changed: 0 }; };
   c.batchFetchSynopsisRawByLimit_ = (...args) => {
     c.Utilities.sleep(1000);
     return synopsis(...args);
@@ -386,11 +488,13 @@ function timedMultiStage(bookCount) {
 
 {
   const normal = timedImport(34, () => 28000, 30000);
-  assert.deepEqual(normal.batches, [3, 4, 4, 4, 4, 4, 4, 4, 3], 'short button, longer automatic slices');
+  assert.deepEqual(normal.batches, [3, 4, 4, 4, 4, 4, 4, 4, 3], 'fast catalog preparation retains the short synopsis button slice');
   assert.equal(normal.busy, 0);
   assert.equal(normal.longest, 112000);
   assert.ok(normal.elapsed < 21 * 60000, '34 simulated lookups including 30s late starts');
   const mixed = timedImport(50, i => i % 7 ? 28000 : 52000, 30000);
+  const legacyMixed = timedImport(50, i => i % 7 ? 28000 : 52000, 30000, true);
+  assert.deepEqual(mixed, legacyMixed, 'fast preparation keeps the previously confirmed timer behavior');
   assert.equal(mixed.busy, 0);
   assert.ok(mixed.longest <= 144000, 'finish an in-flight 52s request after a 28s estimate');
   assert.ok(mixed.elapsed < 35 * 60000);
@@ -465,11 +569,11 @@ function timedMultiStage(bookCount) {
 // Even if a prolonged final lookup interrupts a full slice, the retry
 // must not repeat that same long stretch of empty readings until it stops.
 {
-  const t = fixture({ bookCount: 18 });
+  const t = fixture({ bookCount: 24 });
   const c = t.context;
   let start;
   c.fetchYomiganaFromRakutenBooksByIsbn_ = isbn => {
-    c.Utilities.sleep(isbn === t.books[17].isbn ? 250000 : 9880);
+    c.Utilities.sleep(isbn === t.books[23].isbn ? 250000 : 9880);
     return '';
   };
   const advance = c.Utilities.sleep;
@@ -479,10 +583,10 @@ function timedMultiStage(bookCount) {
   };
   start = c.Date.now();
   t.runSlice(() => c.enrichNewBooksAfterImport_());
-  assert.equal(c.readPendingNewBookImport_().after, t.books[5].uuid);
-  start = t.workers()[0].due;
+  assert.equal(c.readPendingNewBookImport_().after, t.books[11].uuid);
+  start = Math.max(c.Date.now(), t.workers()[0].due);
   assert.match(t.retry(t.workers()[0]).error, /simulated timeout/);
-  assert.equal(c.readPendingNewBookImport_().after, t.books[5].uuid);
+  assert.equal(c.readPendingNewBookImport_().after, t.books[11].uuid);
   assert.equal(c.readPendingNewBookImport_().attempts, 1);
   for (let n = 0; n < 3 && c.readPendingNewBookImport_()?.stage === 2; n++) {
     start = Math.max(c.Date.now(), t.workers()[0].due);
@@ -581,6 +685,7 @@ for (const [stage, method] of [
   assert.equal(resumed.attempts, 0);
   assert.equal(resumed.after, t.books[2].uuid);
   assert.equal(t.lookup.yomi.length, 3, 'a stopped request restarted by the button uses the 45s retry budget');
+  assert.equal(importSliceLogs(t).at(-1).budgetMs, 45000);
 }
 
 {
@@ -591,10 +696,10 @@ for (const [stage, method] of [
     return normal(isbn);
   };
   t.runSlice(() => t.context.enrichNewBooksAfterImport_());
-  assert.equal(t.lookup.yomi.length, 4, 'yield before starting the fifth slow request');
+  assert.equal(t.lookup.yomi.length, 8, 'yield once the longer initial deadline has passed');
   t.sortCatalog();
   t.runSlice(() => t.retry(t.workers()[0]));
-  assert.deepEqual(t.lookup.yomi, t.books.slice(0, 11).map(b => b.uuid));
+  assert.deepEqual(t.lookup.yomi, t.books.slice(0, 15).map(b => b.uuid));
 }
 
 // Replay the slow single-book stage timings with no savings assumed from
@@ -613,14 +718,9 @@ for (const inputRows of [0, 1, 5, 6, 50]) {
   })) c[name] = () => { c.Utilities.sleep(ms); return { changed: 0 }; };
   const result = t.runSlice(() => c.enrichNewBooksAfterImport());
   const pending = c.readPendingNewBookImport_();
-  assert.equal(result.more, inputRows > 5);
-  if (inputRows > 5) {
-    assert.equal(pending.stage, 1);
-    t.runSlice(() => t.retry(t.workers()[0]));
-  } else {
-    assert.equal(pending, null);
-    assert.equal(c.Date.now() - Date.UTC(2026, 0, 1), 110975);
-  }
+  assert.equal(result.more, false);
+  assert.equal(pending, null);
+  assert.equal(c.Date.now() - Date.UTC(2026, 0, 1), 110975);
   assert.equal(c.readPendingNewBookImport_(), null);
   assert.equal(t.messages.filter(text => text.startsWith('シリーズ ')).length, 1);
 }
@@ -671,7 +771,8 @@ for (const code of [429, 503]) {
   assert.throws(() => c.fetchSynopsisFromSources_(isbn, true), /No synopsis provider/);
   assert.throws(() => c.resolveBestFallbackImageUrlByIsbn_(isbn, true), /No cover provider/);
   t.runSlice(() => c.enrichNewBooksAfterImport_());
-  for (let i = 0; i < 2; i++) t.runSlice(() => t.retry(t.workers()[0]));
+  assert.equal(c.readPendingNewBookImport_().stage, 2);
+  t.runSlice(() => t.retry(t.workers()[0]));
   assert.equal(c.readPendingNewBookImport_().stage, 3);
   assert.equal(c.readPendingNewBookImport_().attempts, 1);
   assert.equal(t.cell(t.books[0], 'SUMMARY_SOURCE'), '');

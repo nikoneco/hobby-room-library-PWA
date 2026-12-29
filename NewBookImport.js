@@ -2,9 +2,11 @@
 
 const NEW_BOOK_IMPORT_CONFIG = {
   DEFAULT_LIMIT: 20,
+  YOMIGANA_LIMIT: 30,
   TEST_LIMIT: 5,
   LOCK_WAIT_MS: 10000,
   MANUAL_SLICE_MS: 60000,
+  INITIAL_SLICE_MS: 120000,
   SMALL_INPUT_LIMIT: 5,
   YOMIGANA_MISS_SECONDS: 6 * 60 * 60,
   AUTO_SLICE_MS: 120000,
@@ -24,8 +26,9 @@ function enrichNewBooksAfterImport() {
   const response = ui.alert(
     '新刊登録後処理',
     '書誌情報の取得と手直しは済みましたか？\nISBN入力モードのまま「OK」を押し、後処理の完了通知が出てから「入力モード終了」を選んでください。\n\n' +
-    '目録全体のシリーズとUUIDを整え、読み・あらすじ・Kobo再検索・書影を順に補完します。1回の実行で各工程を最大' +
-    NEW_BOOK_IMPORT_CONFIG.DEFAULT_LIMIT + '件まで処理し、残りは自動で続けます。保留中なら同じ処理を再開します。',
+    '目録全体のシリーズとUUIDを整え、読み・あらすじ・Kobo再検索・書影を順に補完します。新規の処理では1回の実行で読みは最大' +
+    NEW_BOOK_IMPORT_CONFIG.YOMIGANA_LIMIT + '件、あらすじ・Kobo・書影は最大' + NEW_BOOK_IMPORT_CONFIG.DEFAULT_LIMIT +
+    '件まで処理し、残りは自動で続けます。保留中なら予約済みの上限で同じ処理を再開します。',
     ui.ButtonSet.OK_CANCEL
   );
 
@@ -89,6 +92,8 @@ function enrichNewBooksAfterImport_(inputRows) {
       request = {
         id: Utilities.getUuid(), source: spreadsheet.getId(), limit: NEW_BOOK_IMPORT_CONFIG.DEFAULT_LIMIT,
         attempts: 0, stage: 0, after: '', totals: {}, slices: 0,
+        yomiganaLimit: NEW_BOOK_IMPORT_CONFIG.YOMIGANA_LIMIT,
+        initialSliceMs: NEW_BOOK_IMPORT_CONFIG.INITIAL_SLICE_MS,
         smallInput: Number.isInteger(inputRows) && inputRows >= 0 && inputRows <= NEW_BOOK_IMPORT_CONFIG.SMALL_INPUT_LIMIT
       };
       saveNewBookRequest_(request);
@@ -121,6 +126,10 @@ function readPendingNewBookImport_() {
   const request = JSON.parse(json);
   if (!request || !request.id || !request.source || !Number.isInteger(request.limit) ||
       request.limit < 1 || request.limit > NEW_BOOK_IMPORT_CONFIG.DEFAULT_LIMIT ||
+      (request.yomiganaLimit !== undefined && (!Number.isInteger(request.yomiganaLimit) ||
+       request.yomiganaLimit < 1 || request.yomiganaLimit > NEW_BOOK_IMPORT_CONFIG.YOMIGANA_LIMIT || request.stage === undefined)) ||
+      (request.initialSliceMs !== undefined && (!Number.isInteger(request.initialSliceMs) ||
+       request.initialSliceMs < 1 || request.initialSliceMs > NEW_BOOK_IMPORT_CONFIG.INITIAL_SLICE_MS || request.stage === undefined)) ||
       !Number.isInteger(request.attempts) || request.attempts < 0 ||
       (request.stage !== undefined && (!Number.isInteger(request.stage) || !IMPORT_STAGES_[request.stage] ||
        !(request.after === '' || isValidBookUuid_(request.after)) || !request.totals ||
@@ -134,6 +143,12 @@ function hasPendingNewBookImport_(request = readPendingNewBookImport_()) {
   return Boolean(request && request.attempts < NEW_BOOK_IMPORT_CONFIG.MAX_QUEUED_ATTEMPTS);
 }
 
+function newBookImportStageLimit_(request, stage) {
+  // Old pending requests have no separate reading cap. Keep the cap they
+  // were originally confirmed with, including during manual recovery.
+  return stage === 'yomigana' && request.yomiganaLimit !== undefined ? request.yomiganaLimit : request.limit;
+}
+
 // The timer is armed before starting work. Estimate how many lookups fit in
 // the next slice so a fast batch or a single very slow book need not wait
 // two full minutes. Missing estimates and retry attempts use the normal delay.
@@ -141,7 +156,8 @@ function newBookImportWatchdogMs_(request) {
   const ms = request.meanCandidateMs;
   if (request.attempts || !Number.isFinite(ms) || ms <= 0) return 0;
   const budget = NEW_BOOK_IMPORT_CONFIG.AUTO_SLICE_MS;
-  const count = Math.max(1, Math.min(request.limit, Math.floor(budget / ms)));
+  const limit = newBookImportStageLimit_(request, IMPORT_STAGES_[request.stage]);
+  const count = Math.max(1, Math.min(limit, Math.floor(budget / ms)));
   // Don't add delay when the longer budget buys no additional candidates.
   if (count <= Math.ceil(NEW_BOOK_IMPORT_CONFIG.MANUAL_SLICE_MS / ms)) return 0;
   return Math.min(budget, Math.ceil(ms * count) + NEW_BOOK_IMPORT_CONFIG.WATCHDOG_MARGIN_MS);
@@ -396,27 +412,35 @@ function runNewBookImportSlice_(sheet, request, automatic, retrying) {
   const started = Date.now();
   // A failed or interrupted execution gets the shorter window on retry,
   // including when the button restarts a stopped request.
-  const smallFirstRun = request.slices === 0 && request.smallInput === true;
+  // Pending jobs confirmed before the upgrade keep their original first
+  // budget (smallInput carried the earlier small-batch exception).
+  const initialBudget = request.initialSliceMs || (request.smallInput === true
+    ? NEW_BOOK_IMPORT_CONFIG.AUTO_SLICE_MS : NEW_BOOK_IMPORT_CONFIG.MANUAL_SLICE_MS);
   const budget = retrying ? NEW_BOOK_IMPORT_CONFIG.RETRY_SLICE_MS
-    : automatic || smallFirstRun ? NEW_BOOK_IMPORT_CONFIG.AUTO_SLICE_MS : NEW_BOOK_IMPORT_CONFIG.MANUAL_SLICE_MS;
+    : automatic ? NEW_BOOK_IMPORT_CONFIG.AUTO_SLICE_MS
+    : request.slices === 0 ? initialBudget : NEW_BOOK_IMPORT_CONFIG.MANUAL_SLICE_MS;
+  const extendedFirstRun = !retrying && !automatic && request.slices === 0 &&
+    request.initialSliceMs !== undefined && request.smallInput !== true;
+  const shortDeadline = started + NEW_BOOK_IMPORT_CONFIG.MANUAL_SLICE_MS;
   const slice = { deadline: started + budget, automatic: automatic && !retrying, importId: request.id,
-    limit: request.limit, lastStart: null, hanmotoResumeAt: request.hanmotoResumeAt || 0,
+    lastStart: null, hanmotoResumeAt: request.hanmotoResumeAt || 0,
     synopsisSampled: request.synopsisSampled === true, hanmotoSerial: request.hanmotoSerial === true };
   const result = { limit: request.limit };
   let totalCandidates = 0;
   const stages = {
     series: () => refreshSeriesKeyAutoForImport_(sheet),
     bookUuids: () => repairBookUuidsAll_(sheet),
-    yomigana: () => fillMissingYomiganaForImport_(sheet, request.limit, slice),
-    synopsis: () => batchFetchSynopsisRawByLimit_(request.limit, slice),
-    synopsisKobo: () => retryNotFoundSynopsisFromRakutenKoboByLimit_(request.limit, slice),
-    fallbackImage: () => batchFillFallbackImageUrlsByLimit_(request.limit, { retryFailed: false, slice })
+    yomigana: () => fillMissingYomiganaForImport_(sheet, slice.limit, slice),
+    synopsis: () => batchFetchSynopsisRawByLimit_(slice.limit, slice),
+    synopsisKobo: () => retryNotFoundSynopsisFromRakutenKoboByLimit_(slice.limit, slice),
+    fallbackImage: () => batchFillFallbackImageUrlsByLimit_(slice.limit, { retryFailed: false, slice })
   };
   while (request.stage < IMPORT_STAGES_.length) {
     const name = IMPORT_STAGES_[request.stage];
     // Every phase has its own cap and lookup timing. The deadline applies
     // across all phases run in this execution.
-    Object.assign(slice, { remaining: slice.limit, after: request.after, more: false });
+    const limit = newBookImportStageLimit_(request, name);
+    Object.assign(slice, { limit, remaining: limit, after: request.after, more: false });
     const at = Date.now();
     const stats = stages[name]();
     if (slice.synopsisSampled) request.synopsisSampled = true;
@@ -437,7 +461,7 @@ function runNewBookImportSlice_(sheet, request, automatic, retrying) {
     }
     result[name] = counts;
     const ms = Date.now() - at;
-    const candidates = request.limit - slice.remaining;
+    const candidates = slice.limit - slice.remaining;
     totalCandidates += candidates;
     console.log(JSON.stringify({ operation: 'newBookImportStage', stage: name, ms, counts, candidates }));
     // Only carry the estimate across a continuation of the same phase.
@@ -450,6 +474,11 @@ function runNewBookImportSlice_(sheet, request, automatic, retrying) {
     }
     request.stage++;
     request.after = '';
+    // Give slow catalog repair and reading the full initial window. When all
+    // three finish within the old 60s window, keep the earlier return and
+    // watchdog schedule for the slower network stages. Small batches still
+    // get the full 120s as before.
+    if (extendedFirstRun && name === 'yomigana' && Date.now() < shortDeadline) slice.deadline = shortDeadline;
     if (Date.now() >= slice.deadline) break;
     if (request.stage < IMPORT_STAGES_.length) {
       // Preserve completed phases if Apps Script terminates in the next one.
@@ -463,7 +492,7 @@ function runNewBookImportSlice_(sheet, request, automatic, retrying) {
   result.more = request.stage < IMPORT_STAGES_.length;
   result.stopped = request.attempts >= NEW_BOOK_IMPORT_CONFIG.MAX_QUEUED_ATTEMPTS;
   console.log(JSON.stringify({ operation: 'newBookImportSlice', ms: Date.now() - started, slices: request.slices,
-    next: IMPORT_STAGES_[request.stage] || 'done', candidates: totalCandidates, budgetMs: budget }));
+    next: IMPORT_STAGES_[request.stage] || 'done', candidates: totalCandidates, budgetMs: slice.deadline - started }));
   return result;
 }
 
